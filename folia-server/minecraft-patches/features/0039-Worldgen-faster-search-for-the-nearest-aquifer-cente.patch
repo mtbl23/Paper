@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: faster search for the nearest aquifer centers
+
+Remember the twelve centers around a column of twelve blocks, rank them with
+packed min/max instead of insertion, look for the third and fourth only when
+they are used, and reuse one MutableDouble. Ties resolve as before.
+
+The packed min/max ordering is the idea of the aquifer change in C2ME by
+ishland (LGPL-3.0); no code was taken from it.
+
+-Dopt.aquifer.off=true restores the old path. -Dopt.aquifer.check=true runs
+both for every block and throws on a difference.
+
+diff --git a/net/minecraft/world/level/levelgen/Aquifer.java b/net/minecraft/world/level/levelgen/Aquifer.java
+index 7b53acc0c5f02bc1ae27852b36b6864baa1a72de..7fe284094e5898bb121720b1fdca0afa40a5dd5e 100644
+--- a/net/minecraft/world/level/levelgen/Aquifer.java
++++ b/net/minecraft/world/level/levelgen/Aquifer.java
+@@ -127,6 +127,19 @@ public interface Aquifer {
+             {0, 0}, {-2, -1}, {-1, -1}, {0, -1}, {1, -1}, {-3, 0}, {-2, 0}, {-1, 0}, {1, 0}, {-2, 1}, {-1, 1}, {0, 1}, {1, 1}
+         };
+ 
++        // Paper start - faster aquifer
++        private static final boolean FAST = !Boolean.getBoolean("opt.aquifer.off");
++        private static final boolean CHECK = Boolean.getBoolean("opt.aquifer.check");
++        // the twelve centers around the last block, see updateNearCenters
++        private final int[] nearIndex = new int[12];
++        private final int[] nearY = new int[12];
++        private final int[] nearHorizontal = new int[12];
++        private int nearBlockX;
++        private int nearBlockZ;
++        private int nearMinY = Integer.MAX_VALUE; // no block is in range of this
++        private final MutableDouble barrierNoiseValue = new MutableDouble();
++        // Paper end - faster aquifer
++
+         private NoiseBasedAquifer(
+             final DensitySamplerSet cachingSamplers,
+             final Aquifer.Config config,
+@@ -220,6 +233,160 @@ public interface Aquifer {
+                 return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? Blocks.AIR.defaultBlockState() : Blocks.LAVA.defaultBlockState();
+             }
+ 
++            // Paper start - faster aquifer
++            if (FAST) {
++                final BlockState fastState = this.computeSubstanceFast(blockX, blockY, blockZ, density);
++                if (!CHECK) {
++                    return fastState;
++                }
++                io.papermc.paper.optcheck.OptCheck.count("aquifer");
++                final boolean fastUpdate = this.shouldScheduleFluidUpdate;
++                final BlockState expectedState = this.computeSubstanceVanilla(blockX, blockY, blockZ, density);
++                if (fastState != expectedState || fastUpdate != this.shouldScheduleFluidUpdate) {
++                    io.papermc.paper.optcheck.OptCheck.fail("aquifer", 
++                        "Aquifer mismatch at " + blockX + ", " + blockY + ", " + blockZ + ": expected " + expectedState + " " + this.shouldScheduleFluidUpdate
++                            + ", got " + fastState + " " + fastUpdate
++                    );
++                }
++                return expectedState;
++            }
++            return this.computeSubstanceVanilla(blockX, blockY, blockZ, density);
++        }
++
++        /**
++         * Remembers the twelve aquifer centers around a block. They are the same for a column of twelve blocks, for which only
++         * the vertical distance changes. Sorting by "distance, then latest visited first" on one packed number gives the same
++         * order as the insertion with {@code >=} in {@link #computeSubstanceVanilla}, without unpredictable branches (the
++         * packed min/max ordering is the idea of the aquifer change in C2ME by ishland; the code is not taken from it).
++         */
++        private void updateNearCenters(final int blockX, final int blockY, final int blockZ) {
++            final int xAnchor = gridX(blockX + -5);
++            final int yAnchor = gridY(blockY + 1);
++            final int zAnchor = gridZ(blockZ + -5);
++            int slot = 11;
++            for (int x1 = 0; x1 <= 1; x1++) {
++                for (int y1 = -1; y1 <= 1; y1++) {
++                    for (int z1 = 0; z1 <= 1; z1++) {
++                        final int gridX = xAnchor + x1;
++                        final int gridY = yAnchor + y1;
++                        final int gridZ = zAnchor + z1;
++                        final int index = this.getIndex(gridX, gridY, gridZ);
++                        long location = this.aquiferLocationCache[index];
++                        if (location == Long.MAX_VALUE) {
++                            final RandomSource random = this.positionalRandomFactory.at(gridX, gridY, gridZ);
++                            location = BlockPos.asLong(
++                                fromGridX(gridX, random.nextInt(10)), fromGridY(gridY, random.nextInt(9)), fromGridZ(gridZ, random.nextInt(10))
++                            );
++                            this.aquiferLocationCache[index] = location;
++                        }
++                        final int dx = BlockPos.getX(location) - blockX;
++                        final int dz = BlockPos.getZ(location) - blockZ;
++                        // later visited centers get the lower slot, so that they win ties
++                        this.nearIndex[slot] = index;
++                        this.nearY[slot] = BlockPos.getY(location);
++                        this.nearHorizontal[slot] = (dx * dx + dz * dz) << 4 | slot;
++                        slot--;
++                    }
++                }
++            }
++            this.nearBlockX = blockX;
++            this.nearBlockZ = blockZ;
++            this.nearMinY = fromGridY(yAnchor, 0) - 1;
++        }
++
++        private @Nullable BlockState computeSubstanceFast(final int blockX, final int blockY, final int blockZ, final double density) {
++            final int cellY = blockY - this.nearMinY;
++            if (blockX != this.nearBlockX || blockZ != this.nearBlockZ || cellY < 0 || cellY >= 12) {
++                this.updateNearCenters(blockX, blockY, blockZ);
++            }
++
++            final int[] nearIndex = this.nearIndex;
++            final int[] nearY = this.nearY;
++            final int[] nearHorizontal = this.nearHorizontal;
++            int closest1 = Integer.MAX_VALUE;
++            int closest2 = Integer.MAX_VALUE;
++            for (int i = 0; i < 12; i++) {
++                final int dy = nearY[i] - blockY;
++                final int key = nearHorizontal[i] + (dy * dy << 4);
++                closest2 = Math.min(closest2, Math.max(closest1, key));
++                closest1 = Math.min(closest1, key);
++            }
++
++            final int distanceSqr1 = closest1 >> 4;
++            final int distanceSqr2 = closest2 >> 4;
++            Aquifer.FluidStatus closestStatus1 = this.getAquiferStatus(nearIndex[closest1 & 15]);
++            double similarity12 = similarity(distanceSqr1, distanceSqr2);
++            BlockState fluidState = closestStatus1.at(blockY);
++            BlockState actualFluidState = SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? Blocks.AIR.defaultBlockState() : fluidState;
++            if (similarity12 <= 0.0) {
++                this.shouldScheduleFluidUpdate = similarity12 >= FLOWING_UPDATE_SIMULARITY
++                    && !closestStatus1.equals(this.getAquiferStatus(nearIndex[closest2 & 15]));
++                return actualFluidState;
++            }
++
++            if (fluidState.is(Blocks.WATER) && this.globalFluidPicker.computeFluid(blockX, blockY - 1, blockZ).at(blockY - 1).is(Blocks.LAVA)) {
++                this.shouldScheduleFluidUpdate = true;
++                return actualFluidState;
++            }
++
++            final MutableDouble barrierNoiseValue = this.barrierNoiseValue;
++            barrierNoiseValue.setValue(Double.NaN);
++            Aquifer.FluidStatus closestStatus2 = this.getAquiferStatus(nearIndex[closest2 & 15]);
++            double barrier12 = similarity12 * this.calculatePressure(blockX, blockY, blockZ, barrierNoiseValue, closestStatus1, closestStatus2);
++            if (density + barrier12 > 0.0) {
++                this.shouldScheduleFluidUpdate = false;
++                return null;
++            }
++
++            // the third and fourth are only needed from here on
++            int closest3 = Integer.MAX_VALUE;
++            int closest4 = Integer.MAX_VALUE;
++            for (int i = 0; i < 12; i++) {
++                final int dy = nearY[i] - blockY;
++                final int key = nearHorizontal[i] + (dy * dy << 4);
++                if (key > closest2) {
++                    closest4 = Math.min(closest4, Math.max(closest3, key));
++                    closest3 = Math.min(closest3, key);
++                }
++            }
++            final int distanceSqr3 = closest3 >> 4;
++            Aquifer.FluidStatus closestStatus3 = this.getAquiferStatus(nearIndex[closest3 & 15]);
++            double similarity13 = similarity(distanceSqr1, distanceSqr3);
++            if (similarity13 > 0.0) {
++                double barrier13 = similarity12
++                    * similarity13
++                    * this.calculatePressure(blockX, blockY, blockZ, barrierNoiseValue, closestStatus1, closestStatus3);
++                if (density + barrier13 > 0.0) {
++                    this.shouldScheduleFluidUpdate = false;
++                    return null;
++                }
++            }
++
++            double similarity23 = similarity(distanceSqr2, distanceSqr3);
++            if (similarity23 > 0.0) {
++                double barrier23 = similarity12
++                    * similarity23
++                    * this.calculatePressure(blockX, blockY, blockZ, barrierNoiseValue, closestStatus2, closestStatus3);
++                if (density + barrier23 > 0.0) {
++                    this.shouldScheduleFluidUpdate = false;
++                    return null;
++                }
++            }
++
++            boolean mayFlow12 = !closestStatus1.equals(closestStatus2);
++            boolean mayFlow23 = similarity23 >= FLOWING_UPDATE_SIMULARITY && !closestStatus2.equals(closestStatus3);
++            boolean mayFlow13 = similarity13 >= FLOWING_UPDATE_SIMULARITY && !closestStatus1.equals(closestStatus3);
++            this.shouldScheduleFluidUpdate = mayFlow12
++                || mayFlow23
++                || mayFlow13
++                || similarity13 >= FLOWING_UPDATE_SIMULARITY
++                    && similarity(distanceSqr1, closest4 >> 4) >= FLOWING_UPDATE_SIMULARITY
++                    && !closestStatus1.equals(this.getAquiferStatus(nearIndex[closest4 & 15]));
++            return actualFluidState;
++        }
++
++        private @Nullable BlockState computeSubstanceVanilla(final int blockX, final int blockY, final int blockZ, final double density) {
++            // Paper end - faster aquifer
+             int xAnchor = gridX(blockX + -5);
+             int yAnchor = gridY(blockY + 1);
+             int zAnchor = gridZ(blockZ + -5);

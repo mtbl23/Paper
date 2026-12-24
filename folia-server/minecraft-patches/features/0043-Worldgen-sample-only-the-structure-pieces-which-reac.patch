@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: sample only the structure pieces which reach a
+ column
+
+A piece or junction whose horizontal distance is outside its reach adds
+exactly zero for every block of the column, so it is left out.
+
+-Dopt.beardifier.off=true restores the old path. -Dopt.beardifier.check=true
+compares the bits of every value and throws on a difference.
+
+diff --git a/net/minecraft/world/level/levelgen/Beardifier.java b/net/minecraft/world/level/levelgen/Beardifier.java
+index 7e2c64b1962fa36e006c0cd4a4f1df4616f419d8..6a6b2efd11d25ea7f8f110234a1b964b6385860c 100644
+--- a/net/minecraft/world/level/levelgen/Beardifier.java
++++ b/net/minecraft/world/level/levelgen/Beardifier.java
+@@ -132,6 +132,12 @@ public class Beardifier implements DensitySampler {
+ 
+                 for (int x = minX; x <= maxX; x++) {
+                     int blockX = volume.blockX(x);
++                    // Paper start - look only at the pieces which can reach the column
++                    if (COLUMN_FILTER) {
++                        this.sampleColumn(outputBuffer, volume, x, z, minY, maxY);
++                        continue;
++                    }
++                    // Paper end - look only at the pieces which can reach the column
+ 
+                     for (int y = minY; y <= maxY; y++) {
+                         int index = volume.indexUnchecked(x, y, z);
+@@ -151,9 +157,76 @@ public class Beardifier implements DensitySampler {
+     // Paper start - optimise chunk generation
+     // Avoid indirection through the list iterator and use arrays
+     private float sampleValueUnchecked(final int blockX, final int blockY, final int blockZ) {
+-        float noiseValue = 0.0F;
++        // Paper start - look only at the pieces which can reach the column
++        return sampleValue(this.piecesArray, this.piecesArray.length, this.junctionsArray, this.junctionsArray.length, blockX, blockY, blockZ);
++    }
++
++    private static final boolean COLUMN_FILTER = !Boolean.getBoolean("opt.beardifier.off");
++    private static final boolean COLUMN_CHECK = Boolean.getBoolean("opt.beardifier.check");
++    private Beardifier.Rigid @Nullable [] columnPieces;
++    private JigsawJunction @Nullable [] columnJunctions;
++
++    /**
++     * Whether the piece can add anything but zero to some block of the column. The kernel of the beards ends twelve blocks from the
++     * box, a buried piece reaches less than six blocks and an encapsulated one less than twelve (see the functions below).
++     */
++    private static boolean reaches(final Beardifier.Rigid rigid, final int blockX, final int blockZ) {
++        final BoundingBox box = rigid.box();
++        final int reach = rigid.terrainAdjustment() == TerrainAdjustment.BURY ? 6 : 12;
++        return blockX > box.minX() - reach && blockX < box.maxX() + reach && blockZ > box.minZ() - reach && blockZ < box.maxZ() + reach;
++    }
+ 
++    private void sampleColumn(final DensityBuffer outputBuffer, final DensityVolume volume, final int x, final int z, final int minY, final int maxY) {
++        final int blockX = volume.blockX(x);
++        final int blockZ = volume.blockZ(z);
++        if (this.columnPieces == null) {
++            this.columnPieces = new Beardifier.Rigid[this.piecesArray.length];
++            this.columnJunctions = new JigsawJunction[this.junctionsArray.length];
++        }
++        final Beardifier.Rigid[] pieces = this.columnPieces;
++        final JigsawJunction[] junctions = this.columnJunctions;
++        int pieceCount = 0;
+         for (final Beardifier.Rigid rigid : this.piecesArray) {
++            if (rigid.terrainAdjustment() != TerrainAdjustment.NONE && reaches(rigid, blockX, blockZ)) {
++                pieces[pieceCount++] = rigid;
++            }
++        }
++        int junctionCount = 0;
++        for (final JigsawJunction junction : this.junctionsArray) {
++            if (isInKernelRange(blockX - junction.getSourceX() + 12) && isInKernelRange(blockZ - junction.getSourceZ() + 12)) {
++                junctions[junctionCount++] = junction;
++            }
++        }
++        if (pieceCount == 0 && junctionCount == 0 && !COLUMN_CHECK) {
++            return; // the buffer already holds zeros
++        }
++        if (COLUMN_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("beardifier");
++        }
++        for (int y = minY; y <= maxY; y++) {
++            final int blockY = volume.blockY(y);
++            final float value = sampleValue(pieces, pieceCount, junctions, junctionCount, blockX, blockY, blockZ);
++            if (COLUMN_CHECK && Float.floatToRawIntBits(value) != Float.floatToRawIntBits(this.sampleValueUnchecked(blockX, blockY, blockZ))) {
++                io.papermc.paper.optcheck.OptCheck.fail("beardifier", "Beardifier mismatch at " + blockX + ", " + blockY + ", " + blockZ);
++            }
++            outputBuffer.set(volume.indexUnchecked(x, y, z), value);
++        }
++    }
++
++    private static float sampleValue(
++        final Beardifier.Rigid[] pieces,
++        final int pieceCount,
++        final JigsawJunction[] junctions,
++        final int junctionCount,
++        final int blockX,
++        final int blockY,
++        final int blockZ
++    ) {
++        float noiseValue = 0.0F;
++
++        for (int i = 0; i < pieceCount; ++i) {
++            final Beardifier.Rigid rigid = pieces[i];
++        // Paper end - look only at the pieces which can reach the column
+             final BoundingBox box = rigid.box();
+             final int groundLevelDelta = rigid.groundLevelDelta();
+             final int dx = Math.max(0, Math.max(box.minX() - blockX, blockX - box.maxX()));
+@@ -190,7 +263,10 @@ public class Beardifier implements DensitySampler {
+             }
+         }
+ 
+-        for (final JigsawJunction junction : this.junctionsArray) {
++        // Paper start - look only at the pieces which can reach the column
++        for (int i = 0; i < junctionCount; ++i) {
++            final JigsawJunction junction = junctions[i];
++        // Paper end - look only at the pieces which can reach the column
+             final int dx = blockX - junction.getSourceX();
+             final int dy = blockY - junction.getSourceGroundY();
+             final int dz = blockZ - junction.getSourceZ();

@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: search the biome tree on flat bounds
+
+Keep the parameter bounds of all children of a node in one array and stop
+adding up a distance once the first three parameters already lose. Visits the
+nodes in the same order and finds the same leaf.
+
+-Dopt.biomeTree.off=true restores the old path. -Dopt.biomeTree.check=true
+runs both and throws on a difference.
+
+diff --git a/net/minecraft/world/level/biome/Climate.java b/net/minecraft/world/level/biome/Climate.java
+index 54b608c5d2e36c5dec0fc2cbb1c074da946f6d7a..26f5885d5becf34c1092f2e626779a3ca21d25fd 100644
+--- a/net/minecraft/world/level/biome/Climate.java
++++ b/net/minecraft/world/level/biome/Climate.java
+@@ -284,6 +284,62 @@ public class Climate {
+             }
+         }
+ 
++        // the same search on the bounds of all children in one array, instead of seven objects per child
++        private static final boolean FLAT = !Boolean.getBoolean("opt.biomeTree.off");
++        private static final boolean CHECK = Boolean.getBoolean("opt.biomeTree.check");
++        private static final long SMALL = 1L << 24;
++
++        /**
++         * Below this size the sum of the squares cannot overflow, so a partial sum is a lower bound of the distance. The bounds of the
++         * root cover all nodes.
++         */
++        private boolean canUseFlat(final long[] params) {
++            for (int i = 0; i < 7; ++i) {
++                final Climate.Parameter bounds = this.root.parameterSpace[i];
++                if (Math.abs(params[i]) >= SMALL || Math.abs(bounds.min()) >= SMALL || Math.abs(bounds.max()) >= SMALL) {
++                    return false;
++                }
++            }
++            return true;
++        }
++
++        private static long flatDistance(final long[] bounds, final int index, final long target) {
++            final long above = target - bounds[index + 1];
++            final long below = bounds[index] - target;
++            final long distance = above > 0L ? above : Math.max(below, 0L);
++            return distance * distance;
++        }
++
++        private void findNearestFlat(final long[] params, final ca.spottedleaf.moonrise.patches.chunk_gen.climate_rtree.RTreeLeafDistance<T> suggested, final Climate.RTree.SubTree<T> node) {
++            final Climate.RTree.Node<T>[] children = node.children;
++            final long[] bounds = node.childBounds;
++            final long p0 = params[0];
++            final long p1 = params[1];
++            final long p2 = params[2];
++            final long p3 = params[3];
++            final long p4 = params[4];
++            final long p5 = params[5];
++            final long p6 = params[6];
++            for (int i = 0, base = 0; i < children.length; ++i, base += 14) {
++                long distance = flatDistance(bounds, base, p0) + flatDistance(bounds, base + 2, p1) + flatDistance(bounds, base + 4, p2);
++                if (distance >= suggested.distance) {
++                    continue;
++                }
++                distance += flatDistance(bounds, base + 6, p3) + flatDistance(bounds, base + 8, p4)
++                    + flatDistance(bounds, base + 10, p5) + flatDistance(bounds, base + 12, p6);
++                if (distance >= suggested.distance) {
++                    continue;
++                }
++                final Climate.RTree.Node<T> child = children[i];
++                if (child instanceof Climate.RTree.Leaf<T> leaf) {
++                    suggested.leaf = leaf;
++                    suggested.distance = distance;
++                } else {
++                    this.findNearestFlat(params, suggested, (Climate.RTree.SubTree<T>)child);
++                }
++            }
++        }
++
+         private static void toParameterArray(final Climate.TargetPoint target, final long[] params) {
+             params[0] = target.temperature();
+             params[1] = target.humidity();
+@@ -311,7 +367,24 @@ public class Climate {
+                 ret.distance = ret.leaf.distance(params);
+             }
+ 
+-            this.findNearest0(params, ret, ((Climate.RTree.SubTree<T>)this.root));
++            if (FLAT && this.canUseFlat(params)) {
++                final Climate.RTree.Leaf<T> previousLeaf = ret.leaf;
++                final long previousDistance = ret.distance;
++                this.findNearestFlat(params, ret, ((Climate.RTree.SubTree<T>)this.root));
++                if (CHECK) {
++                    io.papermc.paper.optcheck.OptCheck.count("biomeTree");
++                    final Climate.RTree.Leaf<T> leaf = ret.leaf;
++                    final long distance = ret.distance;
++                    ret.leaf = previousLeaf;
++                    ret.distance = previousDistance;
++                    this.findNearest0(params, ret, ((Climate.RTree.SubTree<T>)this.root));
++                    if (leaf != ret.leaf || distance != ret.distance) {
++                        io.papermc.paper.optcheck.OptCheck.fail("biomeTree", "Biome search mismatch at " + target + ": expected " + ret.leaf + ", got " + leaf);
++                    }
++                }
++            } else {
++                this.findNearest0(params, ret, ((Climate.RTree.SubTree<T>)this.root));
++            }
+ 
+             return ret.leaf.value;
+         }
+@@ -520,6 +593,7 @@ public class Climate {
+ 
+         private static final class SubTree<T> extends Climate.RTree.Node<T> {
+             private final Climate.RTree.Node<T>[] children;
++            private final long[] childBounds; // Paper - optimise chunk generation - min and max of the seven parameters of every child
+ 
+             public SubTree(final List<? extends Climate.RTree.Node<T>> children) {
+                 this(Climate.RTree.buildParameterSpace(children), children);
+@@ -528,6 +602,16 @@ public class Climate {
+             public SubTree(final List<Climate.Parameter> parameterSpace, final List<? extends Climate.RTree.Node<T>> children) {
+                 super(parameterSpace);
+                 this.children = children.toArray(new Climate.RTree.Node[0]);
++                // Paper start - optimise chunk generation
++                this.childBounds = new long[this.children.length * 14];
++                int index = 0;
++                for (final Climate.RTree.Node<T> child : this.children) {
++                    for (int i = 0; i < 7; ++i) {
++                        this.childBounds[index++] = child.parameterSpace[i].min();
++                        this.childBounds[index++] = child.parameterSpace[i].max();
++                    }
++                }
++                // Paper end - optimise chunk generation
+             }
+ 
+             @Override

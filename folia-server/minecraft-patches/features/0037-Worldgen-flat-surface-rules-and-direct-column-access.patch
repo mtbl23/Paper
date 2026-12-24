@@ -1,0 +1,676 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: flat surface rules and direct column access
+
+Compile the material rule tree into one list of instructions instead of a
+tree of lambdas, and run the surface loop on the chunk sections directly.
+Same conditions in the same order, same writes in the same order.
+
+-Dopt.surfaceRules.off=true and -Dopt.surfaceColumn.off=true restore the
+old paths. -Dopt.surfaceRules.check=true evaluates both rule forms for
+every block and throws on a difference.
+
+diff --git a/net/minecraft/world/level/levelgen/PositionalRandomFactory.java b/net/minecraft/world/level/levelgen/PositionalRandomFactory.java
+index 0e6ce5959bc89b023de451c5fa8c12de1696897c..ad03c16ee9fed952342eac0fe574e109a8962541 100644
+--- a/net/minecraft/world/level/levelgen/PositionalRandomFactory.java
++++ b/net/minecraft/world/level/levelgen/PositionalRandomFactory.java
+@@ -20,6 +20,13 @@ public interface PositionalRandomFactory {
+ 
+     RandomSource at(final int x, final int y, final int z);
+ 
++    /**
++     * The same value as {@code at(x, y, z).nextFloat()}.
++     */
++    default float firstFloatAt(final int x, final int y, final int z) {
++        return this.at(x, y, z).nextFloat();
++    }
++
+     @VisibleForTesting
+     void parityConfigString(StringBuilder sb);
+ }
+diff --git a/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java b/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
+index fe3f1777546504cab9c9d1fcf7d5c2efe59d100a..654971322a425ad8e08cc6162d2b19e49e7577b0 100644
+--- a/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
++++ b/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
+@@ -125,6 +125,19 @@ public class XoroshiroRandomSource implements RandomSource {
+             return new XoroshiroRandomSource(randomSeed, this.seedHi);
+         }
+ 
++        @Override
++        public float firstFloatAt(final int x, final int y, final int z) {
++            // the first output of Xoroshiro128PlusPlus only depends on its seed, so no random source is needed
++            long lo = Mth.getSeed(x, y, z) ^ this.seedLo;
++            long hi = this.seedHi;
++            if ((lo | hi) == 0L) {
++                lo = -7046029254386353131L;
++                hi = 7640891576956012809L;
++            }
++            final long first = Long.rotateLeft(lo + hi, 17) + lo;
++            return (float)(first >>> 64 - 24) * FLOAT_UNIT;
++        }
++
+         @Override
+         public RandomSource fromHashOf(final String name) {
+             RandomSupport.Seed128bit seed = RandomSupport.seedFromHashOf(name);
+diff --git a/net/minecraft/world/level/levelgen/material/DirectSurfaceColumn.java b/net/minecraft/world/level/levelgen/material/DirectSurfaceColumn.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae8e901a36b76d7957f9f629be260334af4b3013
+--- /dev/null
++++ b/net/minecraft/world/level/levelgen/material/DirectSurfaceColumn.java
+@@ -0,0 +1,153 @@
++package net.minecraft.world.level.levelgen.material;
++
++import java.util.EnumSet;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.level.chunk.ProtoChunk;
++import net.minecraft.world.level.chunk.status.ChunkStatus;
++import net.minecraft.world.level.dimension.DimensionType;
++import net.minecraft.world.level.levelgen.Heightmap;
++import net.minecraft.world.level.levelgen.material.rule.RuleEvaluator;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The per-column loop of {@link MaterialSystem#buildSurface}, reading and writing the chunk sections directly.
++ *
++ * <p>The column is read once before the loop. That is safe because the loop goes down, writes only the block it stands on
++ * and looks only at blocks below it. Writes do what {@link ProtoChunk#setBlockState} does for a chunk which is still
++ * generating its terrain: the section write (which keeps all block counters) and the two world generation heightmaps.</p>
++ */
++final class DirectSurfaceColumn {
++    static final boolean ENABLED = !Boolean.getBoolean("opt.surfaceColumn.off");
++
++    private static final BlockState VOID_AIR = Blocks.VOID_AIR.defaultBlockState();
++    private static final BlockState AIR = Blocks.AIR.defaultBlockState();
++    private static final EnumSet<Heightmap.Types> WORLDGEN_HEIGHTMAPS = EnumSet.of(Heightmap.Types.OCEAN_FLOOR_WG, Heightmap.Types.WORLD_SURFACE_WG);
++
++    private final ProtoChunk chunk;
++    private final LevelChunkSection[] sections;
++    private final Heightmap worldSurface;
++    private final Heightmap oceanFloor;
++    private final int chunkMinY;
++    private final int minY;
++    private final int maxY;
++    private final BlockState[] states; // index 0 is the block below the chunk
++    private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++
++    private DirectSurfaceColumn(final ProtoChunk chunk, final Heightmap worldSurface, final Heightmap oceanFloor, final int minY, final int maxY) {
++        this.chunk = chunk;
++        this.sections = chunk.getSections();
++        this.worldSurface = worldSurface;
++        this.oceanFloor = oceanFloor;
++        this.chunkMinY = chunk.getMinY();
++        this.minY = Math.max(minY, chunk.getMinY());
++        this.maxY = Math.min(maxY, chunk.getMaxY());
++        this.states = new BlockState[(this.sections.length << 4) + 2];
++    }
++
++    static @Nullable DirectSurfaceColumn create(final ChunkAccess chunk, final int minY, final int maxY) {
++        if (!ENABLED || chunk.getClass() != ProtoChunk.class) {
++            return null;
++        }
++        final ProtoChunk protoChunk = (ProtoChunk)chunk;
++        if (protoChunk.getPersistedStatus().isOrAfter(ChunkStatus.INITIALIZE_LIGHT)
++            || !protoChunk.getPersistedStatus().heightmapsAfter().equals(WORLDGEN_HEIGHTMAPS)
++            || !protoChunk.hasPrimedHeightmap(Heightmap.Types.WORLD_SURFACE_WG)
++            || !protoChunk.hasPrimedHeightmap(Heightmap.Types.OCEAN_FLOOR_WG)) {
++            return null;
++        }
++        return new DirectSurfaceColumn(
++            protoChunk,
++            protoChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE_WG),
++            protoChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR_WG),
++            minY,
++            maxY
++        );
++    }
++
++    /**
++     * Reads the blocks from the bottom of the chunk up to and including {@code height}.
++     */
++    private void read(final int x, final int z, final int height) {
++        final BlockState[] states = this.states;
++        states[0] = VOID_AIR;
++        final int column = x | z << 4;
++        final int top = height - this.chunkMinY; // can be one above the chunk
++        for (int sectionIndex = 0, base = 0; sectionIndex < this.sections.length && base <= top; ++sectionIndex, base += 16) {
++            final LevelChunkSection section = this.sections[sectionIndex];
++            final int count = Math.min(top - base, 15);
++            if (section.hasOnlyAir()) {
++                for (int y = 0; y <= count; ++y) {
++                    states[1 + base + y] = AIR;
++                }
++            } else {
++                final net.minecraft.world.level.chunk.PalettedContainer<BlockState> container = section.getStates();
++                for (int y = 0; y <= count; ++y) {
++                    states[1 + base + y] = container.get(column | y << 8);
++                }
++            }
++        }
++        if (top >= this.sections.length << 4) {
++            states[1 + top] = VOID_AIR;
++        }
++    }
++
++    private void write(final int x, final int y, final int z, final int blockX, final int blockZ, final BlockState state) {
++        this.sections[y - this.chunkMinY >> 4].setBlockState(x, y & 15, z, state, false);
++        this.worldSurface.update(x, y, z, state);
++        this.oceanFloor.update(x, y, z, state);
++        if (!state.getFluidState().isEmpty()) {
++            this.chunk.markPosForPostProcessing(this.pos.set(blockX, y, blockZ));
++        }
++    }
++
++    void apply(final MaterialRuleContext context, final RuleEvaluator rule, final int blockX, final int blockZ, final int height) {
++        final int x = blockX & 15;
++        final int z = blockZ & 15;
++        this.read(x, z, height);
++        final BlockState[] states = this.states;
++        final int endY = this.chunkMinY;
++        final int offset = 1 - endY;
++        final int minY = this.minY;
++        final int maxY = this.maxY;
++        int stoneAboveDepth = 0;
++        int waterHeight = Integer.MIN_VALUE;
++        int nextCeilingStoneY = Integer.MAX_VALUE;
++
++        for (int y = height; y >= endY; y--) {
++            final BlockState old = states[y + offset];
++            if (old.isAir()) {
++                stoneAboveDepth = 0;
++                waterHeight = Integer.MIN_VALUE;
++            } else if (!old.getFluidState().isEmpty()) {
++                if (waterHeight == Integer.MIN_VALUE) {
++                    waterHeight = y + 1;
++                }
++            } else {
++                if (nextCeilingStoneY >= y) {
++                    nextCeilingStoneY = DimensionType.WAY_BELOW_MIN_Y;
++
++                    for (int lookaheadY = y - 1; lookaheadY >= endY - 1; lookaheadY--) {
++                        final BlockState next = states[lookaheadY + offset];
++                        if (next.isAir() || !next.getFluidState().isEmpty()) {
++                            nextCeilingStoneY = lookaheadY + 1;
++                            break;
++                        }
++                    }
++                }
++
++                stoneAboveDepth++;
++                context.updateY(stoneAboveDepth, y - nextCeilingStoneY + 1, waterHeight, y);
++                if (y >= minY && y <= maxY) {
++                    final BlockState state = rule.tryApply(blockX, y, blockZ);
++                    if (state != null) {
++                        this.write(x, y, z, blockX, blockZ, state);
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java b/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..30b368713580b71b718adc5c3321fbe8e70f2cb7
+--- /dev/null
++++ b/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java
+@@ -0,0 +1,322 @@
++package net.minecraft.world.level.levelgen.material;
++
++import io.papermc.paper.world.worldgen.OptionallyFlatBedrockCondition;
++import java.util.Arrays;
++import java.util.function.DoubleSupplier;
++import net.minecraft.SharedConstants;
++import net.minecraft.core.Holder;
++import net.minecraft.core.HolderSet;
++import net.minecraft.resources.Identifier;
++import net.minecraft.util.Mth;
++import net.minecraft.util.RandomSource;
++import net.minecraft.world.level.biome.Biome;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.levelgen.PositionalRandomFactory;
++import net.minecraft.world.level.levelgen.material.condition.AbovePreliminarySurfaceCondition;
++import net.minecraft.world.level.levelgen.material.condition.BiomeCondition;
++import net.minecraft.world.level.levelgen.material.condition.ConditionEvaluator;
++import net.minecraft.world.level.levelgen.material.condition.HoleCondition;
++import net.minecraft.world.level.levelgen.material.condition.MaterialCondition;
++import net.minecraft.world.level.levelgen.material.condition.NoiseThresholdCondition;
++import net.minecraft.world.level.levelgen.material.condition.NotCondition;
++import net.minecraft.world.level.levelgen.material.condition.SteepCondition;
++import net.minecraft.world.level.levelgen.material.condition.StoneDepthCondition;
++import net.minecraft.world.level.levelgen.material.condition.VerticalGradientCondition;
++import net.minecraft.world.level.levelgen.material.condition.WaterCondition;
++import net.minecraft.world.level.levelgen.material.condition.YCondition;
++import net.minecraft.world.level.levelgen.material.rule.BlockRule;
++import net.minecraft.world.level.levelgen.material.rule.ConditionRule;
++import net.minecraft.world.level.levelgen.material.rule.MaterialRule;
++import net.minecraft.world.level.levelgen.material.rule.OreVeinRule;
++import net.minecraft.world.level.levelgen.material.rule.RuleEvaluator;
++import net.minecraft.world.level.levelgen.material.rule.SequenceRule;
++import net.minecraft.world.level.levelgen.placement.CaveSurface;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * A material rule tree compiled into one flat list of instructions instead of a tree of lambdas.
++ *
++ * <p>A sequence returns the first non-null result of its children, and a condition only guards the rule below it. Written
++ * out in order, "the condition is false" and "the rule returned null" therefore both mean "carry on after the guarded
++ * rule", so every condition needs only the index to jump to when it is false. The conditions are evaluated in the same
++ * order, and exactly as often, as by the tree.</p>
++ *
++ * <p>The per-block result caches of the tree conditions are not needed: every compiled condition is reached at most once
++ * per block. Values shared between conditions (biome, noise, minimum surface level) are still cached by the context.</p>
++ *
++ * <p>Rules and conditions this class does not know are compiled the normal way and called from the program.</p>
++ */
++final class FlatMaterialRule implements RuleEvaluator {
++    static final boolean ENABLED = !Boolean.getBoolean("opt.surfaceRules.off");
++    static final boolean CHECK = Boolean.getBoolean("opt.surfaceRules.check");
++
++    private static final int STRIDE = 6;
++    // slots of an instruction: opcode, jump target when false, negate (0/1), then three operands
++    private static final int END = 0;
++    private static final int BLOCK = 1;
++    private static final int RULE = 2;
++    private static final int ORE_VEIN = 3;
++    private static final int CONDITION = 4;
++    private static final int STONE_DEPTH_ABOVE = 5;
++    private static final int STONE_DEPTH_BELOW = 6;
++    private static final int WATER = 7;
++    private static final int ABOVE_Y = 8;
++    private static final int BIOME = 9;
++    private static final int NOISE = 10;
++    private static final int GRADIENT = 11;
++    private static final int ABOVE_PRELIMINARY_SURFACE = 12;
++    private static final int HOLE = 13;
++    private static final int STEEP = 14;
++
++    private final MaterialRuleContext context;
++    private int[] code = new int[64 * STRIDE];
++    private Object[] refs = new Object[64];
++    private int length; // in instructions
++
++    private FlatMaterialRule(final MaterialRuleContext context) {
++        this.context = context;
++    }
++
++    static RuleEvaluator compile(final MaterialRule rule, final MaterialRuleContext context) {
++        final FlatMaterialRule program = new FlatMaterialRule(context);
++        program.addRule(rule);
++        program.add(END, null, 0, 0, 0);
++        return program;
++    }
++
++    private int add(final int opcode, final @Nullable Object ref, final int a, final int b, final int c) {
++        final int index = this.length++;
++        if (index == this.refs.length) {
++            this.refs = Arrays.copyOf(this.refs, index * 2);
++            this.code = Arrays.copyOf(this.code, index * 2 * STRIDE);
++        }
++        final int base = index * STRIDE;
++        this.code[base] = opcode;
++        this.code[base + 1] = 0;
++        this.code[base + 2] = 0;
++        this.code[base + 3] = a;
++        this.code[base + 4] = b;
++        this.code[base + 5] = c;
++        this.refs[index] = ref;
++        return index;
++    }
++
++    private void addRule(final MaterialRule rule) {
++        switch (rule) {
++            case MaterialRule.HolderHolder holder -> this.addRule(holder.holder().value());
++            case SequenceRule sequence -> {
++                for (final MaterialRule child : sequence.sequence()) {
++                    this.addRule(child);
++                }
++            }
++            case ConditionRule condition -> {
++                final int start = this.length;
++                final int result = this.addCondition(condition.ifTrue());
++                final int guard = this.length - 1;
++                this.addRule(condition.thenRun());
++                if (result == ALWAYS_FALSE) {
++                    // compiled all the same: compiling can sample densities, which must happen as before
++                    this.length = start;
++                } else if (result == UNKNOWN) {
++                    this.code[guard * STRIDE + 1] = this.length;
++                }
++            }
++            case BlockRule block -> this.add(BLOCK, block.resultState(), 0, 0, 0);
++            case OreVeinRule vein when !SharedConstants.DEBUG_DISABLE_ORE_VEINS && !SharedConstants.DEBUG_ORE_VEINS ->
++                this.add(ORE_VEIN, new OreVein(vein, this.context), 0, 0, 0);
++            default -> this.add(RULE, rule.compile(this.context), 0, 0, 0);
++        }
++    }
++
++    private static final int ALWAYS_FALSE = 0;
++    private static final int ALWAYS_TRUE = 1;
++    private static final int UNKNOWN = 2;
++
++    /**
++     * Adds exactly one instruction when the result is {@link #UNKNOWN}, and none otherwise.
++     */
++    private int addCondition(final MaterialCondition condition) {
++        switch (condition) {
++            case MaterialCondition.HolderHolder holder -> {
++                return this.addCondition(holder.holder().value());
++            }
++            case NotCondition not -> {
++                final int result = this.addCondition(not.target());
++                if (result != UNKNOWN) {
++                    return result == ALWAYS_TRUE ? ALWAYS_FALSE : ALWAYS_TRUE;
++                }
++                this.code[(this.length - 1) * STRIDE + 2] ^= 1;
++            }
++            case BiomeCondition biome -> {
++                final java.util.Set<Holder<Biome>> possibleBiomes = this.context.possibleBiomes();
++                if (possibleBiomes != null) {
++                    if (biome.canNeverMatch(possibleBiomes)) {
++                        return ALWAYS_FALSE;
++                    }
++                    if (biome.willAlwaysMatch(possibleBiomes)) {
++                        return ALWAYS_TRUE;
++                    }
++                }
++                this.add(BIOME, new BiomeTest(biome.biomes()), 0, 0, 0);
++            }
++            case StoneDepthCondition depth -> this.add(
++                depth.surfaceType() == CaveSurface.CEILING ? STONE_DEPTH_BELOW : STONE_DEPTH_ABOVE,
++                null, 1 + depth.offset(), depth.addSurfaceDepth() ? 1 : 0, depth.secondaryDepthRange()
++            );
++            case WaterCondition water -> this.add(WATER, null, water.offset(), water.surfaceDepthMultiplier(), water.addStoneDepth() ? 1 : 0);
++            case YCondition y -> this.add(
++                ABOVE_Y, null, this.context.resolveAnchorY(y.anchor()), y.surfaceDepthMultiplier(), y.addStoneDepth() ? 1 : 0
++            );
++            case NoiseThresholdCondition noise -> this.add(
++                NOISE, new NoiseTest(this.context.getNoiseSampler(noise.noise(), noise.is3d()), noise.minThreshold(), noise.maxThreshold()), 0, 0, 0
++            );
++            case VerticalGradientCondition gradient -> this.add(
++                GRADIENT,
++                this.context.getOrCreateRandomFactory(gradient.randomName()),
++                this.context.resolveAnchorY(gradient.trueAtAndBelow()),
++                this.context.resolveAnchorY(gradient.falseAtAndAbove()),
++                0
++            );
++            case OptionallyFlatBedrockCondition bedrock -> {
++                // same as OptionallyFlatBedrockCondition#compile
++                final int trueAtAndBelow = this.context.resolveAnchorY(bedrock.trueAtAndBelow());
++                final int falseAtAndAbove = this.context.resolveAnchorY(bedrock.falseAtAndAbove());
++                final boolean flat = this.context.context.level().paperConfig().environment.generateFlatBedrock;
++                final int flatY = bedrock.isRoof() ? Math.max(falseAtAndAbove, trueAtAndBelow) - 1 : Math.min(falseAtAndAbove, trueAtAndBelow);
++                this.add(
++                    GRADIENT,
++                    this.context.getOrCreateRandomFactory(bedrock.randomName()),
++                    flat ? flatY : trueAtAndBelow,
++                    flat ? flatY : falseAtAndAbove,
++                    0
++                );
++            }
++            case AbovePreliminarySurfaceCondition ignored -> this.add(ABOVE_PRELIMINARY_SURFACE, null, 0, 0, 0);
++            case HoleCondition ignored -> this.add(HOLE, null, 0, 0, 0);
++            case SteepCondition ignored -> this.add(STEEP, null, 0, 0, 0);
++            default -> this.add(CONDITION, condition.compile(this.context), 0, 0, 0);
++        }
++        return UNKNOWN;
++    }
++
++    @Override
++    public @Nullable BlockState tryApply(final int blockX, final int blockY, final int blockZ) {
++        final MaterialRuleContext context = this.context;
++        final int[] code = this.code;
++        final Object[] refs = this.refs;
++        int pc = 0;
++        while (true) {
++            final int base = pc * STRIDE;
++            final int a = code[base + 3];
++            final int b = code[base + 4];
++            final int c = code[base + 5];
++            final boolean result;
++            switch (code[base]) {
++                case END -> {
++                    return null;
++                }
++                case BLOCK -> {
++                    return (BlockState)refs[pc];
++                }
++                case RULE -> {
++                    final BlockState state = ((RuleEvaluator)refs[pc]).tryApply(blockX, blockY, blockZ);
++                    if (state != null) {
++                        return state;
++                    }
++                    pc++;
++                    continue;
++                }
++                case ORE_VEIN -> {
++                    final BlockState state = ((OreVein)refs[pc]).apply(blockX, blockY, blockZ, context.densityIndex());
++                    if (state != null) {
++                        return state;
++                    }
++                    pc++;
++                    continue;
++                }
++                case CONDITION -> result = ((ConditionEvaluator)refs[pc]).test();
++                case STONE_DEPTH_ABOVE -> result = context.stoneDepthAbove() <= this.maxStoneDepth(a, b, c);
++                case STONE_DEPTH_BELOW -> result = context.stoneDepthBelow() <= this.maxStoneDepth(a, b, c);
++                case WATER -> result = context.waterHeight() == Integer.MIN_VALUE
++                    || blockY + (c != 0 ? context.stoneDepthAbove() : 0) >= context.waterHeight() + a + context.surfaceDepth() * b;
++                case ABOVE_Y -> result = blockY + (c != 0 ? context.stoneDepthAbove() : 0) >= a + context.surfaceDepth() * b;
++                case BIOME -> result = ((BiomeTest)refs[pc]).test(context.getBiome());
++                case NOISE -> result = ((NoiseTest)refs[pc]).test();
++                case GRADIENT -> result = blockY <= a
++                    || blockY < b
++                    && ((PositionalRandomFactory)refs[pc]).firstFloatAt(blockX, blockY, blockZ) < Mth.map((double)blockY, (double)a, (double)b, 1.0, 0.0);
++                case ABOVE_PRELIMINARY_SURFACE -> result = blockY >= context.getMinSurfaceLevel();
++                case HOLE -> result = context.surfaceDepth() <= 0;
++                case STEEP -> result = context.surfaceGradientX() <= -4 || context.surfaceGradientZ() >= 4;
++                default -> throw new IllegalStateException("Unknown opcode " + code[base]);
++            }
++            pc = result == (code[base + 2] == 0) ? pc + 1 : code[base + 1];
++        }
++    }
++
++    private int maxStoneDepth(final int offset, final int addSurfaceDepth, final int secondaryDepthRange) {
++        final int surfaceDepth = addSurfaceDepth != 0 ? this.context.surfaceDepth() : 0;
++        final int secondary = secondaryDepthRange == 0
++            ? 0
++            : (int)Mth.map(this.context.getSurfaceSecondary(), -1.0, 1.0, 0.0, secondaryDepthRange);
++        return offset + surfaceDepth + secondary;
++    }
++
++    private static final class BiomeTest {
++        private final HolderSet<Biome> biomes;
++        private @Nullable Holder<Biome> lastBiome;
++        private boolean lastResult;
++
++        private BiomeTest(final HolderSet<Biome> biomes) {
++            this.biomes = biomes;
++        }
++
++        private boolean test(final Holder<Biome> biome) {
++            if (biome != this.lastBiome) {
++                this.lastResult = this.biomes.contains(biome);
++                this.lastBiome = biome;
++            }
++            return this.lastResult;
++        }
++    }
++
++    private record NoiseTest(DoubleSupplier noise, double minThreshold, double maxThreshold) {
++        private boolean test() {
++            final double value = this.noise.getAsDouble();
++            return value >= this.minThreshold && value <= this.maxThreshold;
++        }
++    }
++
++    /**
++     * Same as {@link OreVeinRule#compile}, without a random source for blocks which the first roll already rules out.
++     */
++    private static final class OreVein {
++        private final OreVeinRule rule;
++        private final MaterialRuleContext.PrefilledDensity density;
++        private final MaterialRuleContext.PrefilledDensity richness;
++        private final MaterialRules.DensityGetter fillerGap;
++        private final PositionalRandomFactory randomFactory;
++
++        private OreVein(final OreVeinRule rule, final MaterialRuleContext context) {
++            this.rule = rule;
++            this.density = context.prefillDensity(rule.density());
++            this.richness = context.prefillDensity(rule.richness());
++            this.fillerGap = context.getDensitiesInChunk(rule.fillerGap(), false);
++            this.randomFactory = context.getOrCreateRandomFactory(Identifier.withDefaultNamespace("ore"));
++        }
++
++        private @Nullable BlockState apply(final int blockX, final int blockY, final int blockZ, final int densityIndex) {
++            final float density = this.density.get(densityIndex);
++            if (density <= 0.0F || this.randomFactory.firstFloatAt(blockX, blockY, blockZ) > density) {
++                return null;
++            }
++            final RandomSource random = this.randomFactory.at(blockX, blockY, blockZ);
++            random.nextFloat(); // the roll above
++            final float richness = this.richness.get(densityIndex);
++            if (random.nextFloat() < richness && this.fillerGap.get() < 0.0F) {
++                return random.nextFloat() < this.rule.rawOreChance() ? this.rule.rawOreBlock() : this.rule.oreBlock();
++            }
++            return this.rule.fillerBlock();
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+index 45a42f68a2aff0f2dae5c7a1abca8c8c1ff81639..efb09401e2b706f9a642ccbce45b93a08e89b396 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+@@ -45,6 +45,7 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+     private int surfaceGradientX;
+     private int surfaceGradientZ;
+     private int surfaceDepth;
++    private int densityColumn; // Paper - flat surface rules - index of the lowest block of the column in the expected volume, or -1
+     private long lastSurfaceDepth2Update = this.lastUpdateXZ - 1L;
+     private double surfaceSecondary;
+     private long lastMinSurfaceLevelUpdate = this.lastUpdateXZ - 1L;
+@@ -101,6 +102,7 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+         this.surfaceGradientX = surfaceGradientX;
+         this.surfaceGradientZ = surfaceGradientZ;
+         this.surfaceDepth = this.system.getSurfaceDepth(blockX, blockZ);
++        this.densityColumn = this.expectedVolume.indexOfBlock(blockX, this.expectedVolume.minBlockY(), blockZ); // Paper - flat surface rules
+     }
+ 
+     void updateY(final int stoneDepthAbove, final int stoneDepthBelow, final int waterHeight, final int blockY) {
+@@ -228,6 +230,42 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+         }
+     }
+ 
++    // Paper start - flat surface rules
++    /**
++     * {@link #getDensitiesInChunk} with prefill, for callers which read several densities for the same block.
++     */
++    PrefilledDensity prefillDensity(final DensityFunction function) {
++        final DensitySampler.Bound sampler = this.densitySamplers.get(function);
++        final DensityBuffer buffer = this.allocator == null ? DensityBuffer.createUnpooled(this.expectedVolume.size()) : this.allocator.allocate(this.expectedVolume.size());
++        sampler.sampleVolume(buffer, this.expectedVolume);
++        return new PrefilledDensity(sampler, buffer);
++    }
++
++    /**
++     * The index of the current block in a prefilled density, or -1.
++     */
++    int densityIndex() {
++        final int relativeY = this.blockY - this.expectedVolume.minBlockY();
++        return this.densityColumn == -1 || relativeY < 0 || relativeY >= this.expectedVolume.sizeY() ? -1 : this.densityColumn + relativeY;
++    }
++
++    final class PrefilledDensity {
++        private final DensitySampler.Bound sampler;
++        private final DensityBuffer buffer;
++
++        private PrefilledDensity(final DensitySampler.Bound sampler, final DensityBuffer buffer) {
++            this.sampler = sampler;
++            this.buffer = buffer;
++        }
++
++        float get(final int densityIndex) {
++            return densityIndex == -1
++                ? this.sampler.sampleValue(MaterialRuleContext.this.blockX, MaterialRuleContext.this.blockY, MaterialRuleContext.this.blockZ)
++                : this.buffer.get(densityIndex);
++        }
++    }
++    // Paper end - flat surface rules
++
+     public @Nullable Set<Holder<Biome>> possibleBiomes() {
+         return this.possibleBiomes;
+     }
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+index b339467cb268a023dd160d011bcc9ee94875fe01..a6b885bcec67f9ee2127c57779bb5de2f9c8acb9 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialSystem.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+@@ -144,7 +144,11 @@ public class MaterialSystem {
+             this, randomState, narrowedVolume, noiseChunk.cachingSamplers(), biomeManager::getBiome, generationContext, possibleBiomes
+         );
+         context.moonrise$setDensityBufferAllocator(BUFFERS_FOR_BUILD_SURFACE.get().acquire()); // Paper - optimise chunk generation - provide a buffer allocator to significantly reduce memory allocations
+-        RuleEvaluator rule = ruleSource.compile(context);
++        RuleEvaluator rule = FlatMaterialRule.ENABLED && !FlatMaterialRule.CHECK ? FlatMaterialRule.compile(ruleSource, context) : ruleSource.compile(context);
++        if (FlatMaterialRule.CHECK) {
++            rule = checkedRule(rule, FlatMaterialRule.compile(ruleSource, context));
++        }
++        final DirectSurfaceColumn directColumn = DirectSurfaceColumn.create(protoChunk, minY, maxY);
+         BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
+ 
+         for (int x = 0; x < 16; x++) {
+@@ -167,6 +171,9 @@ public class MaterialSystem {
+                 int nextCeilingStoneY = Integer.MAX_VALUE;
+                 int endY = protoChunk.getMinY();
+ 
++                if (directColumn != null) {
++                    directColumn.apply(context, rule, blockX, blockZ, height);
++                } else
+                 for (int y = height; y >= endY; y--) {
+                     BlockState old = column.getBlock(y);
+                     if (old.isAir()) {
+@@ -209,6 +216,21 @@ public class MaterialSystem {
+         BUFFERS_FOR_BUILD_SURFACE.get().release(); // Paper - optimise chunk generation
+     }
+ 
++    // -Dopt.surfaceRules.check=true
++    private static RuleEvaluator checkedRule(final RuleEvaluator expected, final RuleEvaluator actual) {
++        return (blockX, blockY, blockZ) -> {
++            io.papermc.paper.optcheck.OptCheck.count("surfaceRules");
++            final BlockState expectedState = expected.tryApply(blockX, blockY, blockZ);
++            final BlockState actualState = actual.tryApply(blockX, blockY, blockZ);
++            if (expectedState != actualState) {
++                io.papermc.paper.optcheck.OptCheck.fail("surfaceRules", 
++                    "Surface rule mismatch at " + blockX + ", " + blockY + ", " + blockZ + ": expected " + expectedState + ", got " + actualState
++                );
++            }
++            return expectedState;
++        };
++    }
++
+     private static int getSurfaceGradientX(final ChunkAccess protoChunk, final int x, final int z) {
+         return protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, Math.min(x + 1, 15), z)
+             - protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, Math.max(x - 1, 0), z);
+diff --git a/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java b/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
+index 8da4604be7c0715fee6eaeb5e39a12393c70890c..8aa1d88133f6921a9ee8542d898da022d28fb554 100644
+--- a/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
++++ b/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
+@@ -41,7 +41,7 @@ public record BiomeCondition(HolderSet<Biome> biomes) implements MaterialConditi
+         };
+     }
+ 
+-    private boolean canNeverMatch(final Set<Holder<Biome>> possibleBiomes) {
++    public boolean canNeverMatch(final Set<Holder<Biome>> possibleBiomes) {
+         for (Holder<Biome> biome : this.biomes) {
+             if (possibleBiomes.contains(biome)) {
+                 return false;
+@@ -51,7 +51,7 @@ public record BiomeCondition(HolderSet<Biome> biomes) implements MaterialConditi
+         return true;
+     }
+ 
+-    private boolean willAlwaysMatch(final Set<Holder<Biome>> possibleBiomes) {
++    public boolean willAlwaysMatch(final Set<Holder<Biome>> possibleBiomes) {
+         for (Holder<Biome> possibleBiome : possibleBiomes) {
+             if (!this.biomes.contains(possibleBiome)) {
+                 return false;

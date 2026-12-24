@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: faster ore placement
+
+Remember which targets accept the last block state, check the height once per
+row, use one block getter and one position consumer instead of one per block
+or modifier, and look sections up without a map (acquire and release do
+nothing in Paper). Same blocks in the same order, same random numbers.
+
+-Dopt.oreFeature.off=true restores the old path.
+
+diff --git a/net/minecraft/world/level/chunk/BulkSectionAccess.java b/net/minecraft/world/level/chunk/BulkSectionAccess.java
+index 84733ae2f3543089a675d82542e77123044de477..4cabbcaffe83653fdb35fe0a55f3aae042096b98 100644
+--- a/net/minecraft/world/level/chunk/BulkSectionAccess.java
++++ b/net/minecraft/world/level/chunk/BulkSectionAccess.java
+@@ -11,7 +11,8 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class BulkSectionAccess implements AutoCloseable {
+     private final LevelAccessor level;
+-    private final Long2ObjectMap<LevelChunkSection> acquiredSections = new Long2ObjectOpenHashMap<>();
++    private static final boolean DIRECT = !Boolean.getBoolean("opt.oreFeature.off"); // Paper - faster ore placement
++    private final Long2ObjectMap<LevelChunkSection> acquiredSections = DIRECT ? it.unimi.dsi.fastutil.longs.Long2ObjectMaps.emptyMap() : new Long2ObjectOpenHashMap<>(); // Paper - faster ore placement
+     private @Nullable LevelChunkSection lastSection;
+     private long lastSectionKey;
+ 
+@@ -24,6 +25,14 @@ public class BulkSectionAccess implements AutoCloseable {
+         if (sectionIndex >= 0 && sectionIndex < this.level.getSectionsCount()) {
+             long sectionKey = SectionPos.asLong(pos);
+             if (this.lastSection == null || this.lastSectionKey != sectionKey) {
++                // Paper start - faster ore placement - acquire and release do nothing, so there is nothing to remember the sections for
++                if (DIRECT) {
++                    this.lastSectionKey = sectionKey;
++                    return this.lastSection = this.level
++                        .getChunk(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()))
++                        .getSection(sectionIndex);
++                }
++                // Paper end - faster ore placement
+                 this.lastSection = this.acquiredSections.computeIfAbsent(sectionKey, key -> {
+                     ChunkAccess chunk = this.level.getChunk(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()));
+                     LevelChunkSection result = chunk.getSection(sectionIndex);
+diff --git a/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java b/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
+index bff272eb3478bb0edac30051dbf9da6173c46658..b35a178be78d6336ed6cad0378475b75a7c1ba0b 100644
+--- a/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
+@@ -78,7 +78,7 @@ public abstract class AbstractOreFeature implements Feature {
+         return false;
+     }
+ 
+-    private static boolean shouldSkipAirCheck(final RandomSource random, final float discardChanceOnAirExposure) {
++    protected static boolean shouldSkipAirCheck(final RandomSource random, final float discardChanceOnAirExposure) {
+         return discardChanceOnAirExposure <= 0.0F || !(discardChanceOnAirExposure >= 1.0F) && random.nextFloat() >= discardChanceOnAirExposure;
+     }
+ }
+diff --git a/net/minecraft/world/level/levelgen/feature/OreFeature.java b/net/minecraft/world/level/levelgen/feature/OreFeature.java
+index e6aee6a38f45b47413aa3bbddf3632bc0c6a93f5..c39b65cdf50bc012594842cc0f354a2c2c886191 100644
+--- a/net/minecraft/world/level/levelgen/feature/OreFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/OreFeature.java
+@@ -64,6 +64,115 @@ public class OreFeature extends AbstractOreFeature {
+         return false;
+     }
+ 
++    // Paper start - faster ore placement
++    private static final boolean FAST = !Boolean.getBoolean("opt.oreFeature.off");
++    // whether every target only looks at the block state, so that its answer can be remembered (and no random number is used for it)
++    private final boolean stateOnlyTargets = this.targetStates.size() <= 32 && this.targetStates.stream().allMatch(target -> {
++        final Class<?> type = target.target().getClass();
++        return type == net.minecraft.world.level.levelgen.structure.templatesystem.TagMatchTest.class
++            || type == net.minecraft.world.level.levelgen.structure.templatesystem.BlockMatchTest.class
++            || type == net.minecraft.world.level.levelgen.structure.templatesystem.BlockStateMatchTest.class
++            || type == net.minecraft.world.level.levelgen.structure.templatesystem.AlwaysTrueTest.class;
++    });
++
++    /**
++     * The placement loop of {@link #doPlace}. Visits the same blocks in the same order; the matching targets are remembered for
++     * the last block state, because an ore blob mostly meets the same one. The spheres of a blob overlap a lot, so the blocks which
++     * were already tested are kept as one bit row per x and y, and are skipped before the distance is computed. Every block is
++     * inside the box of sizeXZ, sizeY and sizeXZ blocks, because the radius of a sphere is smaller than maxRadius in place.
++     */
++    private boolean placeFast(
++        final WorldGenLevel level,
++        final RandomSource random,
++        final double[] data,
++        final int xStart,
++        final int yStart,
++        final int zStart,
++        final int sizeXZ,
++        final int sizeY
++    ) {
++        final List<BlockReplacement> targets = this.targetStates;
++        final int targetCount = targets.size();
++        final BlockPos.MutableBlockPos orePos = new BlockPos.MutableBlockPos();
++        final long[] tested = new long[sizeXZ * sizeY];
++        BlockState lastState = null;
++        int lastMatches = 0; // bit i: targets.get(i) accepts lastState
++        int placed = 0;
++
++        try (BulkSectionAccess sectionGetter = new BulkSectionAccess(level)) {
++            final java.util.function.Function<BlockPos, BlockState> blockGetter = sectionGetter::getBlockState;
++            for (int i = 0; i < this.size; i++) {
++                final double r = data[i * 4 + 3];
++                if (r < 0.0) {
++                    continue;
++                }
++                final double xx = data[i * 4 + 0];
++                final double yy = data[i * 4 + 1];
++                final double zz = data[i * 4 + 2];
++                final int xMin = Math.max(Mth.floor(xx - r), xStart);
++                final int yMin = Math.max(Mth.floor(yy - r), yStart);
++                final int zMin = Math.max(Mth.floor(zz - r), zStart);
++                final int xMax = Math.max(Mth.floor(xx + r), xMin);
++                final int yMax = Math.max(Mth.floor(yy + r), yMin);
++                final int zMax = Math.max(Mth.floor(zz + r), zMin);
++
++                final long rowMask = -1L >>> Long.SIZE - 1 - (zMax - zMin) << zMin - zStart; // the blocks from zMin to zMax
++                for (int x = xMin; x <= xMax; x++) {
++                    final double xd = (x + 0.5 - xx) / r;
++                    final double xdSqr = xd * xd;
++                    if (!(xdSqr < 1.0)) {
++                        continue;
++                    }
++                    for (int y = yMin; y <= yMax; y++) {
++                        final double yd = (y + 0.5 - yy) / r;
++                        final double xydSqr = xdSqr + yd * yd;
++                        if (!(xydSqr < 1.0) || level.isOutsideBuildHeight(y)) {
++                            continue;
++                        }
++                        final int row = x - xStart + (y - yStart) * sizeXZ;
++                        for (long untested = ~tested[row] & rowMask; untested != 0L; untested &= untested - 1L) {
++                            final int relativeZ = Long.numberOfTrailingZeros(untested);
++                            final int z = zStart + relativeZ;
++                            final double zd = (z + 0.5 - zz) / r;
++                            if (!(xydSqr + zd * zd < 1.0)) {
++                                continue;
++                            }
++                            tested[row] |= 1L << relativeZ;
++                            orePos.set(x, y, z);
++                            if (!level.ensureCanWrite(orePos)) {
++                                continue;
++                            }
++                            final LevelChunkSection section = sectionGetter.getSection(orePos);
++                            if (section == null) {
++                                continue;
++                            }
++                            final BlockState state = section.getBlockState(x & 15, y & 15, z & 15);
++                            if (state != lastState) {
++                                lastState = state;
++                                lastMatches = 0;
++                                for (int target = 0; target < targetCount; target++) {
++                                    if (targets.get(target).target().test(state, orePos, random)) {
++                                        lastMatches |= 1 << target;
++                                    }
++                                }
++                            }
++                            for (int matches = lastMatches; matches != 0; matches &= matches - 1) {
++                                if (shouldSkipAirCheck(random, this.discardChanceOnAirExposure) || !isAdjacentToAir(blockGetter, orePos)) {
++                                    section.setBlockState(x & 15, y & 15, z & 15, targets.get(Integer.numberOfTrailingZeros(matches)).state(), false);
++                                    placed++;
++                                    break;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        return placed > 0;
++    }
++    // Paper end - faster ore placement
++
+     protected boolean doPlace(
+         final WorldGenLevel level,
+         final RandomSource random,
+@@ -80,7 +189,6 @@ public class OreFeature extends AbstractOreFeature {
+         final int sizeY
+     ) {
+         int placed = 0;
+-        BitSet tested = new BitSet(sizeXZ * sizeY * sizeXZ);
+         BlockPos.MutableBlockPos orePos = new BlockPos.MutableBlockPos();
+         double[] data = new double[this.size * 4];
+ 
+@@ -117,6 +225,13 @@ public class OreFeature extends AbstractOreFeature {
+             }
+         }
+ 
++        // Paper start - faster ore placement
++        if (FAST && this.stateOnlyTargets && sizeXZ <= Long.SIZE) {
++            return this.placeFast(level, random, data, xStart, yStart, zStart, sizeXZ, sizeY);
++        }
++        // Paper end - faster ore placement
++        BitSet tested = new BitSet(sizeXZ * sizeY * sizeXZ); // Paper - faster ore placement - moved down
++
+         try (BulkSectionAccess sectionGetter = new BulkSectionAccess(level)) {
+             for (int i = 0; i < this.size; i++) {
+                 double r = data[i * 4 + 3];
+diff --git a/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java b/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
+index 3cf1bef05f295c19a25abd2da318f081ce9bb51f..9d5009402f4f1665a8304679d30c98523df80027 100644
+--- a/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
++++ b/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
+@@ -49,11 +49,12 @@ public class FeaturePlacer {
+             this.positions.add(origin);
+             this.modifierIndices.add(0);
+ 
++            final java.util.function.Consumer<BlockPos> modifiedPositionsAdder = this.modifiedPositions::add; // Paper - one instance for all modifiers
+             for (; !this.positions.isEmpty(); this.modifiedPositions.clear()) {
+                 BlockPos pos = this.positions.removeLast();
+                 int modifierIndex = this.modifierIndices.removeInt(this.modifierIndices.size() - 1);
+                 PlacementModifier modifier = placement.get(modifierIndex);
+-                modifier.modify(context, random, pos, this.modifiedPositions::add);
++                modifier.modify(context, random, pos, modifiedPositionsAdder); // Paper - one instance for all modifiers
+                 int nextModifierIndex = modifierIndex + 1;
+                 if (nextModifierIndex < placement.size()) {
+                     for (int i = this.modifiedPositions.size() - 1; i >= 0; i--) {

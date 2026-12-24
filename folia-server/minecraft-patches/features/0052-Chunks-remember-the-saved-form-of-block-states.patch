@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:33:31 -0500
+Subject: [PATCH] Chunks: remember the saved form of block states
+
+Every entry of every palette went through the block state codec, by
+registry name and property names, for each section which was loaded or
+saved. The palettes now remember the tag for each state and the state for
+each tag. Tags with an error are not remembered, and the number of
+remembered tags is limited. Tags are copied on the way in and out.
+
+-Dopt.paletteStateCache.off=true restores the old path.
+-Dopt.paletteStateCache.check=true runs the codec too and throws on a
+difference.
+
+diff --git a/net/minecraft/world/level/block/state/PaletteStateCodec.java b/net/minecraft/world/level/block/state/PaletteStateCodec.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..55e860321affa4e64ea2c4555633630e7b119849
+--- /dev/null
++++ b/net/minecraft/world/level/block/state/PaletteStateCodec.java
+@@ -0,0 +1,82 @@
++package net.minecraft.world.level.block.state;
++
++import com.mojang.datafixers.util.Pair;
++import com.mojang.serialization.Codec;
++import com.mojang.serialization.DataResult;
++import com.mojang.serialization.DynamicOps;
++import java.util.concurrent.ConcurrentHashMap;
++import net.minecraft.nbt.NbtOps;
++import net.minecraft.nbt.Tag;
++
++/**
++ * {@link BlockState#CODEC} for the palettes of chunks, which remembers the tag of every state it has seen. The blocks and their
++ * states never change while the server runs, so neither does a result. Only results without any error are kept.
++ */
++public final class PaletteStateCodec implements Codec<BlockState> {
++    private static final boolean ENABLED = !Boolean.getBoolean("opt.paletteStateCache.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.paletteStateCache.check");
++    /** There can be many tags for the same state, for example with properties which do not exist. */
++    private static final int MAX_DECODED = 1 << 16;
++
++    public static final Codec<BlockState> INSTANCE = ENABLED ? new PaletteStateCodec() : BlockState.CODEC;
++
++    private final ConcurrentHashMap<Tag, BlockState> decoded = new ConcurrentHashMap<>();
++    private final ConcurrentHashMap<BlockState, Tag> encoded = new ConcurrentHashMap<>();
++
++    private PaletteStateCodec() {}
++
++    @Override
++    public <T> DataResult<Pair<BlockState, T>> decode(final DynamicOps<T> ops, final T input) {
++        if (ops != NbtOps.INSTANCE) {
++            return BlockState.CODEC.decode(ops, input);
++        }
++        final BlockState known = this.decoded.get((Tag)input);
++        if (known != null && !CHECK) {
++            return DataResult.success(Pair.of(known, input));
++        }
++        if (known != null) {
++            io.papermc.paper.optcheck.OptCheck.count("paletteStateCache.decode");
++        }
++        final DataResult<Pair<BlockState, T>> ret = BlockState.CODEC.decode(ops, input);
++        if (ret.isSuccess()) {
++            final BlockState state = ret.getOrThrow().getFirst();
++            if (known != null && known != state) {
++                io.papermc.paper.optcheck.OptCheck.fail("paletteStateCache", "Block state mismatch for " + input + ": expected " + state + ", got " + known);
++            }
++            if (known == null && this.decoded.size() < MAX_DECODED) {
++                this.decoded.put(((Tag)input).copy(), state); // the tag is not ours
++            }
++        } else if (known != null) {
++            io.papermc.paper.optcheck.OptCheck.fail("paletteStateCache", "Block state mismatch for " + input + ": expected an error, got " + known);
++        }
++        return ret;
++    }
++
++    @Override
++    public <T> DataResult<T> encode(final BlockState input, final DynamicOps<T> ops, final T prefix) {
++        if (ops != NbtOps.INSTANCE || prefix != ops.empty()) {
++            return BlockState.CODEC.encode(input, ops, prefix);
++        }
++        final Tag known = this.encoded.get(input);
++        if (known != null && !CHECK) {
++            return DataResult.success((T)known.copy()); // the tag of the chunk can be changed
++        }
++        if (known != null) {
++            io.papermc.paper.optcheck.OptCheck.count("paletteStateCache.encode");
++        }
++        final DataResult<T> ret = BlockState.CODEC.encode(input, ops, prefix);
++        if (ret.isSuccess()) {
++            final Tag tag = (Tag)ret.getOrThrow();
++            if (known != null && !known.equals(tag)) {
++                io.papermc.paper.optcheck.OptCheck.fail("paletteStateCache", "Block state mismatch for " + input + ": expected " + tag + ", got " + known);
++            }
++            this.encoded.putIfAbsent(input, tag.copy());
++        }
++        return ret;
++    }
++
++    @Override
++    public String toString() {
++        return BlockState.CODEC.toString();
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/PalettedContainerFactory.java b/net/minecraft/world/level/chunk/PalettedContainerFactory.java
+index cd20a791b101548367ed53080f78e78bc7aa5d39..8b27a39f80096d6b757a7e5b8a0c11a24f404071 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainerFactory.java
++++ b/net/minecraft/world/level/chunk/PalettedContainerFactory.java
+@@ -29,7 +29,7 @@ public record PalettedContainerFactory(
+         return new PalettedContainerFactory(
+             blockStateStrategy,
+             defaultBlockState,
+-            PalettedContainer.codecRW(BlockState.CODEC, blockStateStrategy, defaultBlockState, null), // Paper - Anti-Xray
++            PalettedContainer.codecRW(net.minecraft.world.level.block.state.PaletteStateCodec.INSTANCE, blockStateStrategy, defaultBlockState, null), // Paper - Anti-Xray
+             biomeStrategy,
+             defaultBiome,
+             PalettedContainer.codecRO(biomes.holderByNameCodec(), biomeStrategy, defaultBiome)
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index f40a1d56d7c5e47d20bce5fe7ea0e29a1afeadec..866f264771e592488269fc11811a985aad6b53ab 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -190,7 +190,7 @@ public record SerializableChunkData(
+                 LevelChunkSection section;
+                 if (y >= levelHeight.getMinSectionY() && y <= levelHeight.getMaxSectionY()) {
+                     final BlockState[] presetBlockStates = serverLevel.chunkPacketBlockController.getPresetBlockStates(serverLevel, chunkPos, y); // Paper - Anti-Xray - Add preset block states
+-                    final Codec<PalettedContainer<BlockState>> antiXrayBlockStateCodec = presetBlockStates == null ? blockStatesCodec : PalettedContainer.codecRW(BlockState.CODEC, containerFactory.blockStatesStrategy(), net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), presetBlockStates); // Paper - Anti-Xray
++                    final Codec<PalettedContainer<BlockState>> antiXrayBlockStateCodec = presetBlockStates == null ? blockStatesCodec : PalettedContainer.codecRW(net.minecraft.world.level.block.state.PaletteStateCodec.INSTANCE, containerFactory.blockStatesStrategy(), net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), presetBlockStates); // Paper - Anti-Xray
+                     PalettedContainer<BlockState> blocks = sectionTag.getCompound("block_states")
+                         .map(
+                             container -> antiXrayBlockStateCodec.parse(NbtOps.INSTANCE, container) // Paper - Anti-Xray

@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:39:51 -0500
+Subject: [PATCH] Worldgen: search the biomes of a column once
+
+The biome of each of the 1536 quarts of an overworld chunk was a search
+in the tree of 7593 parameter points, although only the depth changes
+within a column. The distance to a point is a part for its range of depth
+and a part for the rest, and there are only a few ranges of depth. So one
+search for each range gives the only points which can be the closest one
+anywhere in the column. With equal distances the previous result, and then
+the first point in the order of the tree is taken, as before.
+
+Columns in which something else changes too use the tree as before.
+
+-Dopt.biomeColumns.off=true restores the old path.
+-Dopt.biomeColumns.check=true runs both and throws on a difference.
+
+diff --git a/net/minecraft/world/level/biome/Climate.java b/net/minecraft/world/level/biome/Climate.java
+index 26f5885d5becf34c1092f2e626779a3ca21d25fd..41a1beec0e55756de0400a4bd57ecf7c794c8597 100644
+--- a/net/minecraft/world/level/biome/Climate.java
++++ b/net/minecraft/world/level/biome/Climate.java
+@@ -166,6 +166,13 @@ public class Climate {
+             return this.values;
+         }
+ 
++        // Paper start - search the biomes of a column once
++        /** Same results as {@link #findValue}, for one thread; null if there is no faster way for these parameters. */
++        public Climate.RTree.@Nullable Columns<T> columns(final int columns) {
++            return this.index.columns(columns);
++        }
++        // Paper end - search the biomes of a column once
++
+         // Paper start - optimise chunk generation
+         private static final boolean DEBUG_PARAM_LOOKUP = false;
+         // Paper end - optimise chunk generation
+@@ -392,7 +399,190 @@ public class Climate {
+ 
+         private RTree(final Climate.RTree.Node<T> root) {
+             this.root = root;
++            this.setSearchOrder(root, 0); // Paper - search the biomes of a column once
++        }
++
++        // Paper start - search the biomes of a column once
++        private static final boolean COLUMNS = !Boolean.getBoolean("opt.biomeColumns.off");
++        private static final boolean COLUMNS_CHECK = Boolean.getBoolean("opt.biomeColumns.check");
++        private static final int DEPTH = 4; // the index of the parameter
++        private static final int MAX_GROUPS = 8;
++        private volatile Climate.RTree.@Nullable Node<T>[] depthGroups; // empty if there are too many
++
++        private int setSearchOrder(final Climate.RTree.Node<T> node, final int next) {
++            if (node instanceof Climate.RTree.Leaf<T> leaf) {
++                leaf.searchOrder = next;
++                return next + 1;
++            }
++            int ret = next;
++            for (final Climate.RTree.Node<T> child : ((Climate.RTree.SubTree<T>)node).children) {
++                ret = this.setSearchOrder(child, ret);
++            }
++            return ret;
++        }
++
++        /** One tree for each range of depth which the leaves have. */
++        private Climate.RTree.Node<T>[] getDepthGroups() {
++            Climate.RTree.Node<T>[] ret = this.depthGroups;
++            if (ret == null) {
++                final java.util.Map<Climate.Parameter, List<Climate.RTree.Leaf<T>>> byDepth = new java.util.LinkedHashMap<>();
++                this.collectLeaves(this.root, byDepth);
++                ret = byDepth.size() > MAX_GROUPS ? new Climate.RTree.Node[0]
++                    : byDepth.values().stream().map(leaves -> build(7, leaves, CHILDREN_PER_NODE)).toArray(Climate.RTree.Node[]::new);
++                this.depthGroups = ret;
++            }
++            return ret;
++        }
++
++        private void collectLeaves(final Climate.RTree.Node<T> node, final java.util.Map<Climate.Parameter, List<Climate.RTree.Leaf<T>>> byDepth) {
++            if (node instanceof Climate.RTree.Leaf<T> leaf) {
++                byDepth.computeIfAbsent(leaf.parameterSpace[DEPTH], key -> new ArrayList<>()).add(leaf);
++                return;
++            }
++            for (final Climate.RTree.Node<T> child : ((Climate.RTree.SubTree<T>)node).children) {
++                this.collectLeaves(child, byDepth);
++            }
++        }
++
++        /**
++         * Finds the biomes of columns in which only the depth changes, which is all of them in the overworld and the nether.
++         *
++         * <p>The distance of a leaf is a part for its range of depth and a part for everything else. The second one is the same for the
++         * whole column, so of all leaves with the same range of depth only the closest one of the column can ever be the result. There
++         * are only a few of these ranges.</p>
++         *
++         * <p>{@link #moonrise$findNearest} returns the previous result if nothing is closer, and of several leaves with the smallest
++         * distance the first one in the order of the tree. So does this.</p>
++         */
++        public static final class Columns<T> {
++            private final Climate.RTree<T> tree;
++            private final Climate.RTree.Node<T>[] groups;
++            private final long[] keys; // the five other parameters of each column
++            private final byte[] states; // 0: nothing known, 1: has a key, 2: has the closest leaves
++            private final Climate.RTree.Leaf<T>[] leaves; // for each column and group
++            private final long[] distances;
++            private final Climate.RTree.Leaf<T>[] previous; // for each group, to start the search with
++            private final long[] params = new long[7];
++            private Climate.RTree.@Nullable Leaf<T> best;
++            private long bestDistance;
++
++            private Columns(final Climate.RTree<T> tree, final Climate.RTree.Node<T>[] groups, final int columns) {
++                this.tree = tree;
++                this.groups = groups;
++                this.keys = new long[columns * 5];
++                this.states = new byte[columns];
++                this.leaves = new Climate.RTree.Leaf[columns * groups.length];
++                this.distances = new long[columns * groups.length];
++                this.previous = new Climate.RTree.Leaf[groups.length];
++            }
++
++            public T find(final int column, final Climate.TargetPoint target) {
++                final int key = column * 5;
++                final boolean same = this.states[column] != 0
++                    && this.keys[key] == target.temperature()
++                    && this.keys[key + 1] == target.humidity()
++                    && this.keys[key + 2] == target.continentalness()
++                    && this.keys[key + 3] == target.erosion()
++                    && this.keys[key + 4] == target.weirdness();
++                if (!same) {
++                    this.keys[key] = target.temperature();
++                    this.keys[key + 1] = target.humidity();
++                    this.keys[key + 2] = target.continentalness();
++                    this.keys[key + 3] = target.erosion();
++                    this.keys[key + 4] = target.weirdness();
++                    this.states[column] = 1;
++                    return this.tree.moonrise$findNearest(target);
++                }
++
++                final long[] params = this.params;
++                toParameterArray(target, params);
++                if (!this.tree.canUseFlat(params)) {
++                    return this.tree.moonrise$findNearest(target);
++                }
++                final int groups = this.groups.length;
++                if (this.states[column] == 1) {
++                    for (int group = 0; group < groups; ++group) {
++                        this.findClosest(column, group);
++                    }
++                    this.states[column] = 2;
++                    params[DEPTH] = target.depth();
++                }
++
++                Climate.RTree.Leaf<T> leaf = null;
++                long distance = Long.MAX_VALUE;
++                for (int i = column * groups, end = i + groups; i < end; ++i) {
++                    final Climate.RTree.Leaf<T> candidate = this.leaves[i];
++                    final long candidateDistance = this.distances[i] + Mth.square(candidate.parameterSpace[DEPTH].distance(target.depth()));
++                    if (candidateDistance < distance || candidateDistance == distance && candidate.searchOrder < leaf.searchOrder) {
++                        leaf = candidate;
++                        distance = candidateDistance;
++                    }
++                }
++
++                final ca.spottedleaf.moonrise.patches.chunk_gen.climate_rtree.RTreeLeafDistance<T> last = this.tree.lastReturned.get();
++                if (last.leaf != null && last.leaf != leaf && last.leaf.distance(params) == distance) {
++                    leaf = last.leaf;
++                }
++                if (COLUMNS_CHECK) {
++                    io.papermc.paper.optcheck.OptCheck.count("biomeColumns");
++                    this.tree.moonrise$findNearest(target);
++                    if (last.leaf != leaf || last.distance != distance) {
++                        io.papermc.paper.optcheck.OptCheck.fail("biomeColumns", "Biome column mismatch at " + target + ": expected " + last.leaf + ", got " + leaf);
++                    }
++                }
++                last.leaf = leaf;
++                last.distance = distance;
++                return leaf.value;
++            }
++
++            private void findClosest(final int column, final int group) {
++                final Climate.RTree.Node<T> root = this.groups[group];
++                final long[] params = this.params;
++                params[DEPTH] = root.parameterSpace[DEPTH].min(); // the same for all of them, so this part is 0
++                if (root instanceof Climate.RTree.Leaf<T> leaf) {
++                    this.best = leaf;
++                    this.bestDistance = leaf.distance(params);
++                } else {
++                    this.best = this.previous[group];
++                    this.bestDistance = this.best == null ? Long.MAX_VALUE : this.best.distance(params);
++                    this.search((Climate.RTree.SubTree<T>)root);
++                }
++                this.previous[group] = this.best;
++                this.leaves[column * this.groups.length + group] = this.best;
++                this.distances[column * this.groups.length + group] = this.bestDistance;
++            }
++
++            private void search(final Climate.RTree.SubTree<T> node) {
++                final Climate.RTree.Node<T>[] children = node.children;
++                final long[] bounds = node.childBounds;
++                final long[] params = this.params;
++                for (int i = 0, base = 0; i < children.length; ++i, base += 14) {
++                    long distance = flatDistance(bounds, base, params[0]) + flatDistance(bounds, base + 2, params[1]) + flatDistance(bounds, base + 4, params[2]);
++                    if (distance > this.bestDistance) {
++                        continue;
++                    }
++                    distance += flatDistance(bounds, base + 6, params[3]) + flatDistance(bounds, base + 10, params[5]) + flatDistance(bounds, base + 12, params[6]);
++                    if (distance > this.bestDistance) {
++                        continue;
++                    }
++                    if (!(children[i] instanceof Climate.RTree.Leaf<T> leaf)) {
++                        this.search((Climate.RTree.SubTree<T>)children[i]);
++                    } else if (distance < this.bestDistance || leaf.searchOrder < this.best.searchOrder) {
++                        this.best = leaf;
++                        this.bestDistance = distance;
++                    }
++                }
++            }
++        }
++
++        private Climate.RTree.@Nullable Columns<T> columns(final int columns) {
++            if (!COLUMNS || !FLAT || !(this.root instanceof Climate.RTree.SubTree<T>)) {
++                return null;
++            }
++            final Climate.RTree.Node<T>[] groups = this.getDepthGroups();
++            return groups.length == 0 ? null : new Climate.RTree.Columns<>(this, groups, columns);
+         }
++        // Paper end - search the biomes of a column once
+ 
+         public static <T> Climate.RTree<T> create(final List<Pair<Climate.ParameterPoint, T>> values) {
+             return create(values, 19);
+@@ -541,6 +731,7 @@ public class Climate {
+ 
+         public static final class Leaf<T> extends Climate.RTree.Node<T> { // Paper - optimise chunk generation - public
+             private final T value;
++            private int searchOrder; // Paper - search the biomes of a column once
+ 
+             private Leaf(final Climate.ParameterPoint parameterPoint, final T value) {
+                 super(parameterPoint.parameterSpace());
+diff --git a/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java b/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
+index 7cbc170c4184ec7289bc1a52ceb9152c9fac267a..1c8f73d73076f984e8a2641973e2f1f6677105d3 100644
+--- a/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
++++ b/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
+@@ -87,6 +87,18 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+         sampler.erosion().sampleVolume(erosion, volume);
+         sampler.depth().sampleVolume(depth, volume);
+         sampler.weirdness().sampleVolume(ridges, volume);
++        // Paper start - search the biomes of a column once
++        final Climate.RTree.Columns<Holder<Biome>> columns = this.parameters().columns(quartSizeX * quartSizeZ);
++        if (columns != null) {
++            return (quartX, quartY, quartZ) -> {
++                final int index = volume.indexUnchecked(quartX - minQuartX, quartY - minQuartY, quartZ - minQuartZ);
++                return columns.find(
++                    quartX - minQuartX + (quartZ - minQuartZ) * quartSizeX,
++                    Climate.target(temperature.get(index), vegetation.get(index), continents.get(index), erosion.get(index), depth.get(index), ridges.get(index))
++                );
++            };
++        }
++        // Paper end - search the biomes of a column once
+         return (quartX, quartY, quartZ) -> {
+             int index = volume.indexUnchecked(quartX - minQuartX, quartY - minQuartY, quartZ - minQuartZ);
+             return this.getNoiseBiome(

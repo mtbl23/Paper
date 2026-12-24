@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: interpolate the four columns of a density cell side
+ by side
+
+Every column adds up its values in the same order as before, so the rounding
+is the same.
+
+-Dopt.interpolation.off=true restores the old path.
+
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+index 69e7106a9006f8b3f48f201d2d0c996e83d8e6be..b656569adfb44a7568b53b60e055cd726fec9e79 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+@@ -147,6 +147,50 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+             }
+         }
+ 
++        // Paper start - fill the four columns of a full cell side by side
++        private static final boolean SIDE_BY_SIDE = !Boolean.getBoolean("opt.interpolation.off");
++
++        /**
++         * The x loop of {@link #fillCell} for x from 0 to 3. Every column adds up its own values in the same order as there, so
++         * the rounding is the same; the four sums just do not wait for each other.
++         */
++        private void fillFourColumns(
++            final float[] output,
++            final int outputIndex,
++            final int columnStride,
++            final int y0,
++            final int count,
++            final float v00_,
++            final float v01_,
++            final float v10_,
++            final float v11_
++        ) {
++            float bottom = Mth.lerp(0 * this.cellSizeXzInv, v00_, v10_);
++            final float step0 = (Mth.lerp(0 * this.cellSizeXzInv, v01_, v11_) - bottom) * this.cellSizeYInv;
++            float value0 = bottom + step0 * y0;
++            bottom = Mth.lerp(1 * this.cellSizeXzInv, v00_, v10_);
++            final float step1 = (Mth.lerp(1 * this.cellSizeXzInv, v01_, v11_) - bottom) * this.cellSizeYInv;
++            float value1 = bottom + step1 * y0;
++            bottom = Mth.lerp(2 * this.cellSizeXzInv, v00_, v10_);
++            final float step2 = (Mth.lerp(2 * this.cellSizeXzInv, v01_, v11_) - bottom) * this.cellSizeYInv;
++            float value2 = bottom + step2 * y0;
++            bottom = Mth.lerp(3 * this.cellSizeXzInv, v00_, v10_);
++            final float step3 = (Mth.lerp(3 * this.cellSizeXzInv, v01_, v11_) - bottom) * this.cellSizeYInv;
++            float value3 = bottom + step3 * y0;
++
++            for (int index = outputIndex, end = outputIndex + count; index < end; index++) {
++                output[index] = value0;
++                output[index + columnStride] = value1;
++                output[index + columnStride * 2] = value2;
++                output[index + columnStride * 3] = value3;
++                value0 += step0;
++                value1 += step1;
++                value2 += step2;
++                value3 += step3;
++            }
++        }
++        // Paper end - fill the four columns of a full cell side by side
++
+         private void fillCell(
+             final DensityBuffer outputBuffer,
+             final DensityVolume outputVolume,
+@@ -181,6 +225,23 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+                 float v10_ = Mth.lerp(alphaZ, v100, v101);
+                 float v11_ = Mth.lerp(alphaZ, v110, v111);
+ 
++                // Paper start - fill the four columns of a full cell side by side
++                if (SIDE_BY_SIDE && x0 == 0 && x1 == 3) {
++                    this.fillFourColumns(
++                        outputBuffer.values,
++                        outputVolume.indexUnchecked(cellOutputX, cellOutputY + y0, outputZ),
++                        outputVolume.sizeY(),
++                        y0,
++                        y1 - y0 + 1,
++                        v00_,
++                        v01_,
++                        v10_,
++                        v11_
++                    );
++                    continue;
++                }
++                // Paper end - fill the four columns of a full cell side by side
++
+                 for (int x = x0; x <= x1; x++) {
+                     int outputX = cellOutputX + x;
+                     float alphaX = x * this.cellSizeXzInv;

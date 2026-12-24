@@ -1,0 +1,2715 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 05:58:07 -0500
+Subject: [PATCH] Worldgen: evaluate the terrain density by cell and only where
+ it is needed
+
+The final density was written out as one number for each of the 98304
+blocks of a chunk, through several buffers of that size, and every noise
+in it was evaluated at every corner of every interpolation cell. Now the
+corners give a lower and an upper bound for each cell. Cells of all stone
+and of all air are done with that. The others are evaluated one column at
+a time with the same operations in the same order, so with the same bits.
+
+The noise at the corners is evaluated for the ranges of each column which
+are used: not the caves above the ground, not the terrain in the caves,
+not the noodle caves in stone which has none, nothing high in the sky.
+
+Densities which are not made of the known functions, and chunks which are
+blended with old terrain, get their values as before.
+
+-Dopt.terrainCells.off=true restores the old path.
+-Dopt.terrainCells.check=true evaluates every block as before too and
+throws on a difference.
+
+diff --git a/net/minecraft/world/level/levelgen/Aquifer.java b/net/minecraft/world/level/levelgen/Aquifer.java
+index 7fe284094e5898bb121720b1fdca0afa40a5dd5e..65b3d0913777762e67394bd3b2b5e86817992647 100644
+--- a/net/minecraft/world/level/levelgen/Aquifer.java
++++ b/net/minecraft/world/level/levelgen/Aquifer.java
+@@ -35,6 +35,13 @@ public interface Aquifer {
+             public boolean shouldScheduleFluidUpdate() {
+                 return false;
+             }
++
++            // Paper start - evaluate the terrain density only where it is needed
++            @Override
++            public int skipSamplingAboveY() {
++                return Integer.MIN_VALUE;
++            }
++            // Paper end - evaluate the terrain density only where it is needed
+         };
+     }
+ 
+@@ -42,6 +49,13 @@ public interface Aquifer {
+ 
+     boolean shouldScheduleFluidUpdate();
+ 
++    // Paper start - evaluate the terrain density only where it is needed
++    /** Above this y a density which is not above zero always gives what the global fluid picker says. */
++    default int skipSamplingAboveY() {
++        return Integer.MAX_VALUE;
++    }
++    // Paper end - evaluate the terrain density only where it is needed
++
+     record Config(
+         DensityFunction barrierNoise,
+         DensityFunction fluidLevelFloodednessNoise,
+@@ -175,6 +189,13 @@ public interface Aquifer {
+             this.skipSamplingAboveY = fromGridY(skipSamplingAboveGridY, 11) - 1;
+         }
+ 
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public int skipSamplingAboveY() {
++            return this.skipSamplingAboveY;
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         private int surfaceLevel(final int blockX, final int blockZ) {
+             int quantizedX = QuartPos.toBlock(QuartPos.fromBlock(blockX));
+             int quantizedZ = QuartPos.toBlock(QuartPos.fromBlock(blockZ));
+diff --git a/net/minecraft/world/level/levelgen/Beardifier.java b/net/minecraft/world/level/levelgen/Beardifier.java
+index 6a6b2efd11d25ea7f8f110234a1b964b6385860c..0dbf34da98466213545aab2179ae8df03602c21b 100644
+--- a/net/minecraft/world/level/levelgen/Beardifier.java
++++ b/net/minecraft/world/level/levelgen/Beardifier.java
+@@ -213,6 +213,54 @@ public class Beardifier implements DensitySampler {
+         }
+     }
+ 
++    // Paper start - evaluate the terrain density only where it is needed
++    private int preparedPieces;
++    private int preparedJunctions;
++    private int preparedX;
++    private int preparedZ;
++
++    /** Outside of this box every value is zero, and everywhere if there is none. */
++    public @Nullable BoundingBox affectedBox() {
++        return this.affectedBox;
++    }
++
++    /** Selects a column for {@link #samplePreparedColumn}; returns false if it holds nothing but zeros. */
++    public boolean prepareColumn(final int blockX, final int blockZ) {
++        final BoundingBox box = this.affectedBox;
++        if (box == null || blockX < box.minX() || blockX > box.maxX() || blockZ < box.minZ() || blockZ > box.maxZ()) {
++            return false;
++        }
++        if (this.columnPieces == null) {
++            this.columnPieces = new Beardifier.Rigid[this.piecesArray.length];
++            this.columnJunctions = new JigsawJunction[this.junctionsArray.length];
++        }
++        int pieceCount = 0;
++        for (final Beardifier.Rigid rigid : this.piecesArray) {
++            if (rigid.terrainAdjustment() != TerrainAdjustment.NONE && reaches(rigid, blockX, blockZ)) {
++                this.columnPieces[pieceCount++] = rigid;
++            }
++        }
++        int junctionCount = 0;
++        for (final JigsawJunction junction : this.junctionsArray) {
++            if (isInKernelRange(blockX - junction.getSourceX() + 12) && isInKernelRange(blockZ - junction.getSourceZ() + 12)) {
++                this.columnJunctions[junctionCount++] = junction;
++            }
++        }
++        this.preparedPieces = pieceCount;
++        this.preparedJunctions = junctionCount;
++        this.preparedX = blockX;
++        this.preparedZ = blockZ;
++        return pieceCount != 0 || junctionCount != 0;
++    }
++
++    /** The value of a block of the last column given to {@link #prepareColumn}, which must be in the box as well. */
++    public float samplePreparedColumn(final int blockY) {
++        return sampleValue(
++            this.columnPieces, this.preparedPieces, this.columnJunctions, this.preparedJunctions, this.preparedX, blockY, this.preparedZ
++        );
++    }
++    // Paper end - evaluate the terrain density only where it is needed
++
+     private static float sampleValue(
+         final Beardifier.Rigid[] pieces,
+         final int pieceCount,
+diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+index cd2dd4b7d9b1907a20323ddacd87a39b93d59edf..2b458265473aeaaf1348ff64534b83763a66b59b 100644
+--- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
++++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+@@ -47,6 +47,7 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
+ import net.minecraft.world.level.dimension.DimensionType;
+ import net.minecraft.world.level.levelgen.blending.Blender;
+ import net.minecraft.world.level.levelgen.carver.WorldCarver;
++import net.minecraft.world.level.levelgen.densityfunction.op.DensityCells; // Paper - evaluate the terrain density only where it is needed
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySamplerSet;
+@@ -473,6 +474,26 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+             fillers[i] = new net.minecraft.world.level.chunk.EmptySectionFiller(sections[i]);
+         }
+ 
++        // Paper start - evaluate the terrain density only where it is needed
++        if (TERRAIN_CELLS && !SharedConstants.DEBUG_AQUIFERS && defaultBlock.getFluidState().isEmpty()) {
++            // the global fluid is air from the sea level up, see createFluidPicker
++            final int openAbove = Math.max(aquifer.skipSamplingAboveY(), Math.max(settings.seaLevel(), -54) - 1);
++            try (DensityCells cells = DensityCells.create(finalDensity, volume, openAbove, null)) {
++                if (cells != null) {
++                    if (TERRAIN_CELLS_CHECK) {
++                        checkCells(cells, finalDensity, volume, openAbove);
++                    }
++                    this.fillFromCells(cells, aquifer, volume, chunk, fillers, defaultBlock, oceanFloor, worldSurface);
++                    return;
++                }
++            } finally {
++                for (final net.minecraft.world.level.chunk.EmptySectionFiller filler : fillers) {
++                    filler.finish();
++                }
++            }
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         try (ScopedDensityBuffer densityBuffer = finalDensity.sampleVolume(volume)) {
+             for (int z = 0; z < volume.sizeZ(); z++) {
+                 final int blockZ = volume.blockZ(z);
+@@ -519,6 +540,108 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+     }
+     // Paper end - direct terrain fill
+ 
++    // Paper start - evaluate the terrain density only where it is needed
++    private static final boolean TERRAIN_CELLS = !Boolean.getBoolean("opt.terrainCells.off");
++    private static final boolean TERRAIN_CELLS_CHECK = Boolean.getBoolean("opt.terrainCells.check");
++
++    /** The loop of {@link #fillEmptyChunk}, in the same order, with the cells of {@link DensityCells}. */
++    private void fillFromCells(
++        final DensityCells cells,
++        final Aquifer aquifer,
++        final DensityVolume volume,
++        final ChunkAccess chunk,
++        final net.minecraft.world.level.chunk.EmptySectionFiller[] fillers,
++        final BlockState defaultBlock,
++        final Heightmap oceanFloor,
++        final Heightmap worldSurface
++    ) {
++        final BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
++        final int cellSizeY = cells.cellSizeY();
++        final float[] densities = new float[cellSizeY];
++        final int minSectionY = chunk.getMinSectionY();
++        for (int z = 0; z < volume.sizeZ(); z++) {
++            final int blockZ = volume.blockZ(z);
++
++            for (int x = 0; x < volume.sizeX(); x++) {
++                final int blockX = volume.blockX(x);
++                final int column = x | z << 4;
++                boolean aboveOceanFloor = true;
++                boolean aboveWorldSurface = true;
++
++                for (int cellY = cells.cellsY() - 1; cellY >= 0; cellY--) {
++                    final byte type = cells.type(x, cellY, z);
++                    if (type == DensityCells.OPEN) {
++                        continue;
++                    }
++                    final boolean solid = type == DensityCells.SOLID;
++                    if (!solid) {
++                        cells.sample(densities, x, cellY, z);
++                    }
++                    final int minBlockY = volume.minBlockY() + cellY * cellSizeY;
++                    final net.minecraft.world.level.chunk.EmptySectionFiller filler = fillers[(minBlockY >> 4) - minSectionY];
++                    for (int y = cellSizeY - 1; y >= 0; y--) {
++                        final int blockY = minBlockY + y;
++                        BlockState state = solid ? null : aquifer.computeSubstance(blockX, blockY, blockZ, densities[y]);
++                        if (state == null) {
++                            state = defaultBlock;
++                        }
++                        if (state != AIR) {
++                            filler.set((blockY & 15) << 8 | column, state);
++                            if (aboveOceanFloor) {
++                                oceanFloor.update(x, blockY, z, state);
++                                aboveOceanFloor = blockY - 1 > oceanFloor.getFirstAvailable(x, z) - 2;
++                            }
++                            if (aboveWorldSurface) {
++                                worldSurface.update(x, blockY, z, state);
++                                aboveWorldSurface = blockY - 1 > worldSurface.getFirstAvailable(x, z) - 2;
++                            }
++                            if (!solid && !state.getFluidState().isEmpty() && aquifer.shouldScheduleFluidUpdate()) {
++                                blockPos.set(blockX, blockY, blockZ);
++                                chunk.markPosForPostProcessing(blockPos);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    private static void checkCells(
++        final DensityCells cells, final DensitySampler.Bound finalDensity, final DensityVolume volume, final int openAbove
++    ) {
++        io.papermc.paper.optcheck.OptCheck.count("terrainCells");
++        final int cellSizeY = cells.cellSizeY();
++        final float[] densities = new float[cellSizeY];
++        try (ScopedDensityBuffer buffer = finalDensity.sampleVolume(volume)) {
++            for (int z = 0; z < volume.sizeZ(); z++) {
++                for (int x = 0; x < volume.sizeX(); x++) {
++                    for (int cellY = 0; cellY < cells.cellsY(); cellY++) {
++                        final byte type = cells.type(x, cellY, z);
++                        if (type == DensityCells.MIXED) {
++                            cells.sample(densities, x, cellY, z);
++                        }
++                        for (int y = 0; y < cellSizeY; y++) {
++                            final int blockY = volume.blockY(cellY * cellSizeY + y);
++                            final float expected = buffer.get(volume.indexUnchecked(x, cellY * cellSizeY + y, z));
++                            final boolean matches = switch (type) {
++                                case DensityCells.SOLID -> expected > 0.0F;
++                                case DensityCells.OPEN -> expected <= 0.0F && blockY > openAbove;
++                                default -> densities[y] == expected;
++                            };
++                            if (!matches) {
++                                io.papermc.paper.optcheck.OptCheck.fail("terrainCells", 
++                                    "Terrain density mismatch at " + volume.blockX(x) + ", " + blockY + ", " + volume.blockZ(z) + ": expected " + expected
++                                        + ", got " + densities[y] + " in a cell of type " + type
++                                );
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    // Paper end - evaluate the terrain density only where it is needed
++
+     private void doFill(final NoiseChunk noiseChunk, final ChunkAccess chunk) {
+         Heightmap oceanFloor = chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR_WG);
+         Heightmap worldSurface = chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE_WG);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/CachingDensitySampler.java b/net/minecraft/world/level/levelgen/densityfunction/CachingDensitySampler.java
+index 4c093aed0b39ead8350daf5b0c805b5851ea3a4f..1c700939d3d8421b4712153d10fb3587a3608262 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/CachingDensitySampler.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/CachingDensitySampler.java
+@@ -6,6 +6,28 @@ public record CachingDensitySampler(int id, DensitySampler input) implements Den
+         context.sampleVolumeCached(this.id, this.input, outputBuffer, volume);
+     }
+ 
++    // Paper start - evaluate the terrain density only where it is needed
++    @Override
++    public void sampleColumns(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges) {
++        context.sampleColumnsCached(this.id, this.input, outputBuffer, volume, ranges);
++    }
++
++    @Override
++    public boolean isCheap() {
++        return this.input.isCheap();
++    }
++
++    @Override
++    public boolean sampleBounds(final SamplerContext context, final DensityBuffer lower, final DensityBuffer upper, final DensityVolume volume) {
++        return this.input.sampleBounds(context, lower, upper, volume);
++    }
++
++    @Override
++    public float maxMagnitude() {
++        return this.input.maxMagnitude();
++    }
++    // Paper end - evaluate the terrain density only where it is needed
++
+     @Override
+     public float sampleValue(final SamplerContext context, final int blockX, final int blockY, final int blockZ) {
+         return context.sampleValueCached(this.id, this.input, blockX, blockY, blockZ);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/ColumnRanges.java b/net/minecraft/world/level/levelgen/densityfunction/ColumnRanges.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..404b49d6d07f254e70237f535af53e0bbb4d8dd2
+--- /dev/null
++++ b/net/minecraft/world/level/levelgen/densityfunction/ColumnRanges.java
+@@ -0,0 +1,105 @@
++package net.minecraft.world.level.levelgen.densityfunction;
++
++import java.util.Arrays;
++
++/**
++ * One range of y indices, {@code from} inclusive and {@code to} exclusive, for every column of a {@link DensityVolume}. The
++ * column index is {@code x + z * sizeX}. A column which is not needed has {@code from >= to}.
++ */
++public final class ColumnRanges {
++    public final int[] from;
++    public final int[] to;
++
++    public ColumnRanges(final int columns) {
++        this.from = new int[columns];
++        this.to = new int[columns];
++        Arrays.fill(this.from, Integer.MAX_VALUE);
++    }
++
++    public static ColumnRanges full(final int columns, final int sizeY) {
++        final ColumnRanges ret = new ColumnRanges(columns);
++        Arrays.fill(ret.from, 0);
++        Arrays.fill(ret.to, sizeY);
++        return ret;
++    }
++
++    public ColumnRanges copy() {
++        final ColumnRanges ret = new ColumnRanges(this.from.length);
++        System.arraycopy(this.from, 0, ret.from, 0, this.from.length);
++        System.arraycopy(this.to, 0, ret.to, 0, this.to.length);
++        return ret;
++    }
++
++    public int columns() {
++        return this.from.length;
++    }
++
++    public boolean isEmpty(final int column) {
++        return this.from[column] >= this.to[column];
++    }
++
++    public boolean isEmpty() {
++        for (int column = 0; column < this.from.length; column++) {
++            if (!this.isEmpty(column)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    public boolean contains(final int column, final int y) {
++        return y >= this.from[column] && y < this.to[column];
++    }
++
++    /** Widens the range of the column so that it holds {@code y}. */
++    public void include(final int column, final int y) {
++        this.include(column, y, y + 1);
++    }
++
++    public void include(final int column, final int from, final int to) {
++        if (from >= to) {
++            return;
++        }
++        if (this.isEmpty(column)) {
++            this.from[column] = from;
++            this.to[column] = to;
++        } else {
++            this.from[column] = Math.min(this.from[column], from);
++            this.to[column] = Math.max(this.to[column], to);
++        }
++    }
++
++    /**
++     * The part of {@code wanted} which has to be added to this so that this holds all of it and still is one range per column,
++     * or null if this holds it already. Where both ends are missing the part is the whole new range.
++     */
++    public ColumnRanges missing(final ColumnRanges wanted) {
++        ColumnRanges ret = null;
++        for (int column = 0; column < this.from.length; column++) {
++            if (wanted.isEmpty(column)) {
++                continue;
++            }
++            final int wantedFrom = wanted.from[column];
++            final int wantedTo = wanted.to[column];
++            final int from;
++            final int to;
++            if (this.isEmpty(column)) {
++                from = wantedFrom;
++                to = wantedTo;
++            } else {
++                final boolean below = wantedFrom < this.from[column];
++                final boolean above = wantedTo > this.to[column];
++                if (!below && !above) {
++                    continue;
++                }
++                from = below ? wantedFrom : this.to[column];
++                to = above ? wantedTo : this.from[column];
++            }
++            if (ret == null) {
++                ret = new ColumnRanges(this.from.length);
++            }
++            ret.include(column, from, to);
++        }
++        return ret;
++    }
++}
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/DensitySampler.java b/net/minecraft/world/level/levelgen/densityfunction/DensitySampler.java
+index c2fabcf2f68375c4c61123741632106ac0eb6430..b12c187a9e84cc7b0cbabf655b8cc1ff3f6b5a2b 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/DensitySampler.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/DensitySampler.java
+@@ -22,6 +22,43 @@ public interface DensitySampler {
+ 
+     float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ);
+ 
++    // Paper start - evaluate the terrain density only where it is needed
++    /**
++     * {@link #sampleVolume} for some of the points: the points in the ranges get exactly the value they get there, the other
++     * points any value.
++     */
++    default void sampleColumns(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges) {
++        this.sampleVolume(context, outputBuffer, volume);
++    }
++
++    /** Whether {@link #sampleVolume} costs next to nothing: no noise which depends on y. */
++    default boolean isCheap() {
++        return false;
++    }
++
++    /**
++     * Fills in a lower and an upper bound of the value of every point, without looking at anything expensive.
++     *
++     * @return false if there is no such bound, the buffers are undefined then
++     */
++    default boolean sampleBounds(final SamplerContext context, final DensityBuffer lower, final DensityBuffer upper, final DensityVolume volume) {
++        if (!this.isCheap()) {
++            return false;
++        }
++        this.sampleVolume(context, lower, volume);
++        upper.copyFrom(lower);
++        return true;
++    }
++
++    /**
++     * A number which no value exceeds in magnitude, or infinity. Unlike {@link DensityFunction#range()} this has to hold for
++     * every input: that range is a guess for the usual noises.
++     */
++    default float maxMagnitude() {
++        return Float.POSITIVE_INFINITY;
++    }
++    // Paper end - evaluate the terrain density only where it is needed
++
+     default DensitySampler.Bound bind(final SamplerContext context) {
+         return new DensitySampler.Bound(this, context);
+     }
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java b/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
+index b4520b2b9942ce5e16eb7290b1aa79dfb9e46189..deb51daea63e69d0104c572248a3fcb24ff1509c 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
+@@ -60,12 +60,13 @@ public class SamplerContext {
+         if (cell == null) {
+             input.sampleVolume(this, outputBuffer, volume);
+         } else {
+-            if (cell.buffer == null || !volume.equals(cell.volume)) {
++            if (cell.buffer == null || cell.ranges != null || !volume.equals(cell.volume)) { // Paper - evaluate the terrain density only where it is needed
+                 if (cell.buffer != null) {
+                     cell.buffer.close();
+                 }
+ 
+                 cell.volume = volume;
++                cell.ranges = null; // Paper - evaluate the terrain density only where it is needed
+                 cell.buffer = this.acquireBuffer(volume);
+                 input.sampleVolume(this, cell.buffer, volume);
+             }
+@@ -74,6 +75,50 @@ public class SamplerContext {
+         }
+     }
+ 
++    // Paper start - evaluate the terrain density only where it is needed
++    void sampleColumnsCached(
++        final int cacheId, final DensitySampler input, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++    ) {
++        final SamplerContext.CacheCell cell = this.getCacheCell(cacheId);
++        if (cell == null) {
++            input.sampleColumns(this, outputBuffer, volume, ranges);
++            return;
++        }
++        this.fillCell(cell, input, volume, ranges);
++        outputBuffer.copyFrom(cell.buffer);
++    }
++
++    /** Makes the cell hold the values of at least these ranges of the volume. */
++    private void fillCell(final SamplerContext.CacheCell cell, final DensitySampler input, final DensityVolume volume, final ColumnRanges ranges) {
++        if (cell.buffer == null || !volume.equals(cell.volume)) {
++            if (cell.buffer != null) {
++                cell.buffer.close();
++            }
++            cell.volume = volume;
++            cell.ranges = ranges.copy();
++            cell.buffer = this.acquireBuffer(volume);
++            input.sampleColumns(this, cell.buffer, volume, ranges);
++            return;
++        }
++        final ColumnRanges missing = cell.ranges == null ? null : cell.ranges.missing(ranges);
++        if (missing == null) {
++            return;
++        }
++        try (ScopedDensityBuffer buffer = this.acquireBuffer(volume)) {
++            input.sampleColumns(this, buffer, volume, missing);
++            for (int column = 0; column < missing.columns(); column++) {
++                if (!missing.isEmpty(column)) {
++                    final int from = missing.from[column];
++                    final int to = missing.to[column];
++                    final int index = column * volume.sizeY();
++                    System.arraycopy(buffer.values, index + from, cell.buffer.values, index + from, to - from);
++                    cell.ranges.include(column, from, to);
++                }
++            }
++        }
++    }
++    // Paper end - evaluate the terrain density only where it is needed
++
+     float sampleValueCached(final int cacheId, final DensitySampler input, final int blockX, final int blockY, final int blockZ) {
+         SamplerContext.CacheCell cell = this.getCacheCell(cacheId);
+         if (cell == null) {
+@@ -88,6 +133,18 @@ public class SamplerContext {
+         if (cell.buffer != null && cell.volume != null) {
+             int index = cell.volume.indexOfBlock(blockX, blockY, blockZ);
+             if (index != -1) {
++                // Paper start - evaluate the terrain density only where it is needed
++                if (cell.ranges != null) {
++                    // the value has to come from the volume all the same: a single point is rounded in another way
++                    final int column = index / cell.volume.sizeY();
++                    final int indexY = index - column * cell.volume.sizeY();
++                    if (!cell.ranges.contains(column, indexY)) {
++                        final ColumnRanges point = new ColumnRanges(cell.ranges.columns());
++                        point.include(column, indexY);
++                        this.fillCell(cell, input, cell.volume, point);
++                    }
++                }
++                // Paper end - evaluate the terrain density only where it is needed
+                 return cell.buffer.get(index);
+             }
+         }
+@@ -129,6 +186,7 @@ public class SamplerContext {
+     private static class CacheCell {
+         private @Nullable DensityVolume volume;
+         private @Nullable ScopedDensityBuffer buffer;
++        private @Nullable ColumnRanges ranges; // Paper - evaluate the terrain density only where it is needed - what the buffer holds, null for everything
+         private long valueKey;
+         private float value = Float.NaN;
+     }
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/ConstantFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/ConstantFunction.java
+index b46205f228ee1e06fa80d44bc34c75b0d262ce96..394d112509cd492c01b8dac59ac34436e0d37b57 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/ConstantFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/ConstantFunction.java
+@@ -42,6 +42,18 @@ public record ConstantFunction(float value) implements DensityFunction {
+     }
+ 
+     public record Sampler(float value) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public boolean isCheap() {
++            return true;
++        }
++
++        @Override
++        public float maxMagnitude() {
++            return Math.abs(this.value);
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             outputBuffer.fill(this.value);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
+index d556f6231a43e31a22239b27702da0f836685642..4542552f63444a5882202be4ae04c915d17cb4ac 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
+@@ -75,9 +75,16 @@ public record GradientFunction(Direction.Axis axis, TilingMode tiling, int fromC
+         return this;
+     }
+ 
+-    private record ClampedSampler(
++    public record ClampedSampler(
+         @Override Direction.Axis axis, int fromCoordinate, int minCoordinate, int maxCoordinate, float fromValue, float coordinateFactor
+     ) implements GradientFunction.GradientSampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public boolean isCheap() {
++            return true;
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             GradientFunction.GradientSampler.sampleVolume(this, outputBuffer, volume);
+@@ -95,7 +102,7 @@ public record GradientFunction(Direction.Axis axis, TilingMode tiling, int fromC
+         }
+     }
+ 
+-    private interface GradientSampler extends DensitySampler {
++    public interface GradientSampler extends DensitySampler {
+         static void sampleVolume(final GradientFunction.GradientSampler sampler, final DensityBuffer output, final DensityVolume volume) {
+             switch (sampler.axis()) {
+                 case X:
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
+index 3d1453a90f743a2ed21c7f4bd10a9099db4d9c28..072fcb7be48495236285e8023275f9b252776e0b 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.densityfunction.generator;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+@@ -83,6 +84,21 @@ public record NoiseFunction(
+     }
+ 
+     public record Sampler(Noise noise, double xzScale, double yScale) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            outputBuffer.fill(0.0F);
++            this.noise.addToColumns(outputBuffer, volume, ranges, this.xzScale, this.yScale, 1.0F);
++        }
++
++        @Override
++        public float maxMagnitude() {
++            return this.noise.maxMagnitude();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             outputBuffer.fill(0.0F);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
+index f54ddd8943e503f251e0db5c6dd0edb8f5ca700e..cb536a82ba4473bd2633e257aca16a640c1f84ea 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.densityfunction.op;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.mojang.logging.LogUtils;
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+@@ -152,6 +153,46 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record AddSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            try (ScopedDensityBuffer rightBuffer = context.acquireBuffer(volume)) {
++                this.right.sampleColumns(context, rightBuffer, volume, ranges);
++
++                for (int i = 0; i < outputBuffer.size(); i++) {
++                    outputBuffer.addTo(i, rightBuffer.get(i));
++                }
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap() && this.right.isCheap();
++        }
++
++        @Override
++        public boolean sampleBounds(final SamplerContext context, final DensityBuffer lower, final DensityBuffer upper, final DensityVolume volume) {
++            if (this.isCheap()) {
++                this.sampleVolume(context, lower, volume);
++                upper.copyFrom(lower);
++                return true;
++            }
++            final float right = this.right.maxMagnitude();
++            if (right == Float.POSITIVE_INFINITY || !this.left.sampleBounds(context, lower, upper, volume)) {
++                return false;
++            }
++            for (int i = 0; i < lower.size(); i++) {
++                lower.addTo(i, -right);
++                upper.addTo(i, right);
++            }
++            return true;
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -172,6 +213,24 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstAddSampler(DensitySampler left, float right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.addTo(i, this.right);
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -188,6 +247,24 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstDivSampler(float left, DensitySampler right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.right.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, this.left / outputBuffer.get(i));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.right.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.right.sampleVolume(context, outputBuffer, volume);
+@@ -204,6 +281,26 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstMaxSampler(DensitySampler left, float right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                if (this.right > outputBuffer.get(i)) {
++                    outputBuffer.set(i, this.right);
++                }
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -222,6 +319,26 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstMinSampler(DensitySampler left, float right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                if (this.right < outputBuffer.get(i)) {
++                    outputBuffer.set(i, this.right);
++                }
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -240,6 +357,36 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstMulSampler(DensitySampler left, float right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, outputBuffer.get(i) * this.right);
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap();
++        }
++
++        @Override
++        public boolean sampleBounds(final SamplerContext context, final DensityBuffer lower, final DensityBuffer upper, final DensityVolume volume) {
++            if (!(this.right > 0.0F) || !this.left.sampleBounds(context, lower, upper, volume)) {
++                return false;
++            }
++            for (int i = 0; i < lower.size(); i++) {
++                lower.set(i, lower.get(i) * this.right);
++                upper.set(i, upper.get(i) * this.right);
++            }
++            return true;
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -256,6 +403,24 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record ConstSubSampler(float left, DensitySampler right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.right.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, this.left - outputBuffer.get(i));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.right.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.right.sampleVolume(context, outputBuffer, volume);
+@@ -272,6 +437,28 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record DivSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            try (ScopedDensityBuffer rightBuffer = context.acquireBuffer(volume)) {
++                this.right.sampleColumns(context, rightBuffer, volume, ranges);
++
++                for (int i = 0; i < outputBuffer.size(); i++) {
++                    outputBuffer.set(i, outputBuffer.get(i) / rightBuffer.get(i));
++                }
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap() && this.right.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -293,6 +480,40 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record MaxSampler(DensitySampler left, DensitySampler right, float rightMaxValue) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            try (ScopedDensityBuffer rightBuffer = context.acquireBuffer(volume)) {
++                this.right.sampleColumns(context, rightBuffer, volume, ranges);
++
++                for (int i = 0; i < outputBuffer.size(); i++) {
++                    float rightValue = rightBuffer.get(i);
++                    if (rightValue > outputBuffer.get(i)) {
++                        outputBuffer.set(i, rightValue);
++                    }
++                }
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap() && this.right.isCheap();
++        }
++
++        @Override
++        public boolean sampleBounds(final SamplerContext context, final DensityBuffer lower, final DensityBuffer upper, final DensityVolume volume) {
++            if (this.left.sampleBounds(context, lower, upper, volume)) {
++                upper.fill(Float.POSITIVE_INFINITY); // whatever the right side is
++                return true;
++            }
++            return false;
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -317,6 +538,40 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record MinSampler(DensitySampler left, DensitySampler right, float rightMinValue) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            try (ScopedDensityBuffer rightBuffer = context.acquireBuffer(volume)) {
++                this.right.sampleColumns(context, rightBuffer, volume, ranges);
++
++                for (int i = 0; i < outputBuffer.size(); i++) {
++                    float rightValue = rightBuffer.get(i);
++                    if (rightValue < outputBuffer.get(i)) {
++                        outputBuffer.set(i, rightValue);
++                    }
++                }
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap() && this.right.isCheap();
++        }
++
++        @Override
++        public boolean sampleBounds(final SamplerContext context, final DensityBuffer lower, final DensityBuffer upper, final DensityVolume volume) {
++            if (this.left.sampleBounds(context, lower, upper, volume)) {
++                lower.fill(Float.NEGATIVE_INFINITY); // whatever the right side is
++                return true;
++            }
++            return false;
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -341,6 +596,28 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record MulSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            try (ScopedDensityBuffer rightBuffer = context.acquireBuffer(volume)) {
++                this.right.sampleColumns(context, rightBuffer, volume, ranges);
++
++                for (int i = 0; i < outputBuffer.size(); i++) {
++                    outputBuffer.set(i, outputBuffer.get(i) * rightBuffer.get(i));
++                }
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap() && this.right.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+@@ -362,6 +639,28 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+     }
+ 
+     public record SubSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.left.sampleColumns(context, outputBuffer, volume, ranges);
++
++            try (ScopedDensityBuffer rightBuffer = context.acquireBuffer(volume)) {
++                this.right.sampleColumns(context, rightBuffer, volume, ranges);
++
++                for (int i = 0; i < outputBuffer.size(); i++) {
++                    outputBuffer.addTo(i, -rightBuffer.get(i));
++                }
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.left.isCheap() && this.right.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.left.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction.java
+index 8ef43ef0cdf5a31a00b4a99046d5e4490aabd457..c8c93ca5431fcdd82e0bb065310d89bb6371c08e 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.densityfunction.op;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import net.minecraft.util.Interval;
+@@ -43,6 +44,29 @@ public record BlendDensityFunction(DensityFunction input) implements DensityFunc
+     }
+ 
+     private record Sampler(DensitySampler input) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            if (isBlending(context)) {
++                this.sampleVolume(context, outputBuffer, volume);
++            } else {
++                this.input.sampleColumns(context, outputBuffer, volume, ranges);
++            }
++        }
++
++        @Override
++        public boolean sampleBounds(final SamplerContext context, final DensityBuffer lower, final DensityBuffer upper, final DensityVolume volume) {
++            return !isBlending(context) && this.input.sampleBounds(context, lower, upper, volume);
++        }
++
++        private static boolean isBlending(final SamplerContext context) {
++            final Blender blender = context.getField(Blender.CONTEXT_KEY);
++            return blender != null && !blender.isEmpty();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java
+index c3cc591f4640a0a4484464dbd6b2583f2b6a394b..d697e9e9137bd116b0d17eb74b6df1e6caa55b75 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/ClampFunction.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.densityfunction.op;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.mojang.serialization.DataResult;
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+@@ -57,6 +58,29 @@ public record ClampFunction(DensityFunction input, float min, float max) impleme
+     }
+ 
+     public record Sampler(DensitySampler input, float min, float max) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, Mth.clamp(outputBuffer.get(i), this.min, this.max));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.input.isCheap();
++        }
++
++        @Override
++        public float maxMagnitude() {
++            return Math.max(Math.abs(this.min), Math.abs(this.max));
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/DensityCells.java b/net/minecraft/world/level/levelgen/densityfunction/op/DensityCells.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..610542e05fc702ba00c9959200d5b41e758be235
+--- /dev/null
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/DensityCells.java
+@@ -0,0 +1,819 @@
++package net.minecraft.world.level.levelgen.densityfunction.op;
++
++import java.util.ArrayList;
++import java.util.List;
++import net.minecraft.core.Direction;
++import net.minecraft.util.Mth;
++import net.minecraft.world.level.levelgen.Beardifier;
++import net.minecraft.world.level.levelgen.densityfunction.CachingDensitySampler;
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges;
++import net.minecraft.world.level.levelgen.densityfunction.ContextBoundSampler;
++import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
++import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
++import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
++import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
++import net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction;
++import net.minecraft.world.level.levelgen.densityfunction.generator.GradientFunction;
++import net.minecraft.world.level.levelgen.structure.BoundingBox;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The final density of a chunk, or another density made in the same way, by interpolation cell instead of as one number for each
++ * of its blocks.
++ *
++ * <p>Such a density is made of functions which are known at the corners of cells and interpolated in between, so the corners
++ * give a lower and an upper bound for a whole cell. Most cells are all stone or all air by that alone. The others are evaluated
++ * one column of a cell at a time, with the operations of {@link DensitySampler#sampleVolume} in the same order, so that every
++ * value is the same to the last bit. The noise at the corners is evaluated only for the cells which need it.</p>
++ */
++public final class DensityCells implements AutoCloseable {
++    /** The density is not above zero anywhere in the cell, and its value does not matter. */
++    public static final byte OPEN = 0;
++    /** The density is above zero everywhere in the cell. */
++    public static final byte SOLID = 1;
++    /** The value has to be looked at. */
++    public static final byte MIXED = 2;
++
++    // Far more than what the rounding of the interpolation and of the few operations after it can add up to.
++    private static final float RELATIVE_SLACK = 1.0E-4F;
++    private static final float ABSOLUTE_SLACK = 1.0E-4F;
++
++    private static final int MAX_CELL_SIZE_Y = 16;
++
++    private final SamplerContext context;
++    private final DensityVolume volume;
++    private final List<ScopedDensityBuffer> buffers = new ArrayList<>();
++    private int cellSizeXz;
++    private int cellSizeY;
++    private DensityVolume corners;
++    private int cellsX;
++    private int cellsY;
++    private int cellsZ;
++    private DensityCells.Node root;
++    private @Nullable Beardifier beardifier;
++    private byte[] types;
++    private ColumnRanges notOpen;
++    private final java.util.IdentityHashMap<DensitySampler, DensityCells.Node> nodes = new java.util.IdentityHashMap<>();
++
++    private DensityCells(final SamplerContext context, final DensityVolume volume) {
++        this.context = context;
++        this.volume = volume;
++    }
++
++    /**
++     * @param openAbove above this y the value of a density which is not above zero does not matter
++     * @param cells the cells which will be looked at, all if null
++     * @return null if the density is not made of the functions which are known here
++     */
++    public static @Nullable DensityCells create(
++        final DensitySampler.Bound density, final DensityVolume volume, final int openAbove, final @Nullable ColumnRanges cells
++    ) {
++        if (volume.stepBlockX() != 1 || volume.stepBlockY() != 1 || volume.stepBlockZ() != 1) {
++            return null;
++        }
++        final DensityCells ret = new DensityCells(density.context(), volume);
++        boolean success = false;
++        try {
++            success = ret.compileRoot(density.sampler()) && ret.corners != null;
++            if (success) {
++                ret.prepare(openAbove, cells);
++            }
++        } finally {
++            if (!success) {
++                ret.close();
++            }
++        }
++        return success ? ret : null;
++    }
++
++    private boolean compileRoot(DensitySampler sampler) {
++        if (sampler instanceof BinaryFunction.AddSampler(DensitySampler left, DensitySampler right)
++            && right instanceof ContextBoundSampler bound && bound.key() == Beardifier.CONTEXT_KEY) {
++            final DensitySampler beard = this.context.getFieldOrDefault(bound.key(), bound.fallbackSampler());
++            if (beard instanceof Beardifier beardifier) {
++                this.beardifier = beardifier.affectedBox() == null || !this.volume.intersects(beardifier.affectedBox()) ? null : beardifier;
++            } else if (!(beard instanceof ConstantFunction.Sampler(float value)) || value != 0.0F) {
++                return false;
++            }
++            sampler = left;
++        }
++        this.root = this.compile(sampler);
++        return this.root != null;
++    }
++
++    private @Nullable Node compile(final DensitySampler sampler) {
++        if (sampler instanceof CachingDensitySampler(int ignored, DensitySampler input)) {
++            return this.compile(input); // every node is evaluated once per cell and column at most, there is nothing to reuse
++        }
++        Node node = this.nodes.get(sampler);
++        if (node == null) {
++            node = this.compileNew(sampler);
++            this.nodes.put(sampler, node);
++        }
++        return node;
++    }
++
++    private @Nullable Node compileNew(final DensitySampler sampler) {
++        switch (sampler) {
++            case InterpolatedFunction.Sampler interpolated -> {
++                return this.useCells(interpolated.cellSizeXz(), interpolated.cellSizeY()) ? new Interpolated(interpolated) : null;
++            }
++            case ConstantFunction.Sampler(float value) -> {
++                return new Constant(value);
++            }
++            case UnaryFunction.SqueezeSampler(DensitySampler input) -> {
++                final Node node = this.compile(input);
++                return node == null ? null : new Squeeze(node);
++            }
++            case UnaryFunction.AbsSampler(DensitySampler input) -> {
++                final Node node = this.compile(input);
++                return node == null ? null : new Abs(node);
++            }
++            case BinaryFunction.ConstMulSampler(DensitySampler input, float factor) -> {
++                final Node node = this.compile(input);
++                return node == null || !(factor > 0.0F) ? null : new ConstMul(node, factor);
++            }
++            case BinaryFunction.ConstAddSampler(DensitySampler input, float added) -> {
++                final Node node = this.compile(input);
++                return node == null ? null : new ConstAdd(node, added);
++            }
++            case BinaryFunction.ConstSubSampler(float minuend, DensitySampler input) -> {
++                final Node node = this.compile(input);
++                return node == null ? null : new ConstSub(node, minuend);
++            }
++            case UnaryFunction.NegateSampler(DensitySampler input) -> {
++                final Node node = this.compile(input);
++                return node == null ? null : new Negate(node);
++            }
++            case ClampFunction.Sampler(DensitySampler input, float min, float max) -> {
++                final Node node = this.compile(input);
++                return node == null ? null : new Clamp(node, min, max);
++            }
++            case GradientFunction.ClampedSampler gradient when gradient.axis() == Direction.Axis.Y -> {
++                return new GradientY(gradient);
++            }
++            case BinaryFunction.AddSampler(DensitySampler left, DensitySampler right) -> {
++                return this.compileBinary(BinaryFunction.Type.ADD, left, right);
++            }
++            case BinaryFunction.MinSampler(DensitySampler left, DensitySampler right, float ignored) -> {
++                return this.compileBinary(BinaryFunction.Type.MIN, left, right);
++            }
++            case BinaryFunction.MaxSampler(DensitySampler left, DensitySampler right, float ignored) -> {
++                return this.compileBinary(BinaryFunction.Type.MAX, left, right);
++            }
++            case RangeChoiceFunction.Sampler choice -> {
++                return this.compileChoice(choice.input(), choice.minInclusive(), choice.maxExclusive(), this.compile(choice.whenInRange()), this.compile(choice.whenOutOfRange()));
++            }
++            case RangeChoiceFunction.ConstSampler choice -> {
++                return this.compileChoice(choice.input(), choice.minInclusive(), choice.maxExclusive(), new Constant(choice.whenInRange()), new Constant(choice.whenOutOfRange()));
++            }
++            default -> {
++                return null;
++            }
++        }
++    }
++
++    private @Nullable Node compileChoice(
++        final DensitySampler input, final float minInclusive, final float maxExclusive, final @Nullable Node whenInRange, final @Nullable Node whenOutOfRange
++    ) {
++        final Node node = whenInRange == null || whenOutOfRange == null ? null : this.compile(input);
++        return node == null ? null : new RangeChoice(node, minInclusive, maxExclusive, whenInRange, whenOutOfRange);
++    }
++
++    private @Nullable Node compileBinary(final BinaryFunction.Type type, final DensitySampler left, final DensitySampler right) {
++        final Node leftNode = this.compile(left);
++        final Node rightNode = leftNode == null ? null : this.compile(right);
++        return rightNode == null ? null : new Binary(type, leftNode, rightNode);
++    }
++
++    /** All interpolated functions must use the same cells, and the chunk must be made of whole ones. */
++    private boolean useCells(final int sizeXz, final int sizeY) {
++        if (this.corners != null) {
++            return this.cellSizeXz == sizeXz && this.cellSizeY == sizeY;
++        }
++        final DensityVolume volume = this.volume;
++        if (sizeXz < 2 || sizeY < 2 || MAX_CELL_SIZE_Y % sizeY != 0
++            || volume.sizeX() % sizeXz != 0 || volume.sizeY() % sizeY != 0 || volume.sizeZ() % sizeXz != 0
++            || Math.floorMod(volume.minBlockX(), sizeXz) != 0 || Math.floorMod(volume.minBlockY(), sizeY) != 0 || Math.floorMod(volume.minBlockZ(), sizeXz) != 0) {
++            return false;
++        }
++        this.cellSizeXz = sizeXz;
++        this.cellSizeY = sizeY;
++        this.cellsX = volume.sizeX() / sizeXz;
++        this.cellsY = volume.sizeY() / sizeY;
++        this.cellsZ = volume.sizeZ() / sizeXz;
++        // the volume of InterpolatedFunction, which matters: values are cached by volume
++        this.corners = new DensityVolume(
++            this.cellsX + 1, this.cellsY + 1, this.cellsZ + 1, volume.minBlockX(), volume.minBlockY(), volume.minBlockZ(), sizeXz, sizeY, sizeXz
++        );
++        return true;
++    }
++
++    private int cellColumns() {
++        return this.cellsX * this.cellsZ;
++    }
++
++    private ScopedDensityBuffer acquire(final DensityVolume volume) {
++        final ScopedDensityBuffer ret = this.context.acquireBuffer(volume);
++        this.buffers.add(ret);
++        return ret;
++    }
++
++    private void prepare(final int openAbove, final @Nullable ColumnRanges cells) {
++        final int cellColumns = this.cellColumns();
++        this.types = new byte[cellColumns * this.cellsY];
++        this.notOpen = new ColumnRanges(cellColumns);
++        final boolean[] bearded = this.beardedCells();
++
++        // the open cells far above the ground first, they need no exact density
++        final int firstOpen = Math.clamp(Math.floorDiv((long)openAbove - this.volume.minBlockY(), this.cellSizeY) + 1L, 0, this.cellsY);
++        final float[] upper = cells == null && firstOpen < this.cellsY ? this.root.prepareUpperBound() : null;
++        final ColumnRanges needed;
++        if (upper == null) {
++            needed = cells == null ? ColumnRanges.full(cellColumns, this.cellsY) : cells;
++        } else {
++            needed = new ColumnRanges(cellColumns);
++            for (int column = 0; column < cellColumns; column++) {
++                needed.include(column, 0, firstOpen);
++                for (int y = firstOpen; y < this.cellsY; y++) {
++                    final int cell = column * this.cellsY + y;
++                    if (!(upper[cell] < -ABSOLUTE_SLACK) || bearded != null && bearded[cell]) {
++                        needed.include(column, y);
++                    }
++                }
++            }
++        }
++
++        this.root.prepare(needed);
++        for (int column = 0; column < cellColumns; column++) {
++            for (int y = needed.from[column]; y < needed.to[column]; y++) {
++                final int cell = column * this.cellsY + y;
++                if (bearded != null && bearded[cell]) {
++                    this.types[cell] = MIXED;
++                } else if (this.root.lower[cell] > ABSOLUTE_SLACK) {
++                    this.types[cell] = SOLID;
++                } else if (!(this.root.upper[cell] < -ABSOLUTE_SLACK) || y < firstOpen) {
++                    this.types[cell] = MIXED;
++                }
++                if (this.types[cell] != OPEN) {
++                    this.notOpen.include(column, y);
++                }
++            }
++        }
++    }
++
++    /** Ranges which hold all cells which are not {@link #OPEN}. */
++    public ColumnRanges notOpen() {
++        return this.notOpen;
++    }
++
++    private boolean @Nullable [] beardedCells() {
++        if (this.beardifier == null) {
++            return null;
++        }
++        final BoundingBox box = this.beardifier.affectedBox();
++        final boolean[] ret = new boolean[this.cellColumns() * this.cellsY];
++        final int minCellY = Math.max(0, Math.floorDiv(box.minY() - this.volume.minBlockY(), this.cellSizeY));
++        final int maxCellY = Math.min(this.cellsY - 1, Math.floorDiv(box.maxY() - this.volume.minBlockY(), this.cellSizeY));
++        for (int z = 0; z < this.volume.sizeZ(); z++) {
++            for (int x = 0; x < this.volume.sizeX(); x++) {
++                if (this.beardifier.prepareColumn(this.volume.blockX(x), this.volume.blockZ(z))) {
++                    final int column = x / this.cellSizeXz + z / this.cellSizeXz * this.cellsX;
++                    for (int y = minCellY; y <= maxCellY; y++) {
++                        ret[column * this.cellsY + y] = true;
++                    }
++                }
++            }
++        }
++        return ret;
++    }
++
++    public int cellSizeY() {
++        return this.cellSizeY;
++    }
++
++    public int cellsY() {
++        return this.cellsY;
++    }
++
++    /** What is known about the density of the cell; x and z are those of a block in it, relative to the volume. */
++    public byte type(final int x, final int cellY, final int z) {
++        return this.types[(x / this.cellSizeXz + z / this.cellSizeXz * this.cellsX) * this.cellsY + cellY];
++    }
++
++    /** Writes the density of the blocks at x, z in a cell which is not {@link #OPEN}, from the bottom to the top. */
++    public void sample(final float[] output, final int x, final int cellY, final int z) {
++        final int cellX = x / this.cellSizeXz;
++        final int cellZ = z / this.cellSizeXz;
++        this.root.sample(output, (cellX + cellZ * this.cellsX) * this.cellsY + cellY, cellX, cellY, cellZ, x - cellX * this.cellSizeXz, z - cellZ * this.cellSizeXz);
++        if (this.beardifier != null && this.beardifier.prepareColumn(this.volume.blockX(x), this.volume.blockZ(z))) {
++            final BoundingBox box = this.beardifier.affectedBox();
++            for (int y = 0; y < this.cellSizeY; y++) {
++                final int blockY = this.volume.minBlockY() + cellY * this.cellSizeY + y;
++                if (blockY >= box.minY() && blockY <= box.maxY()) {
++                    output[y] += this.beardifier.samplePreparedColumn(blockY);
++                }
++            }
++        }
++    }
++
++    @Override
++    public void close() {
++        for (final ScopedDensityBuffer buffer : this.buffers) {
++            buffer.close();
++        }
++        this.buffers.clear();
++    }
++
++    private abstract class Node {
++        // bounds of every cell which was prepared
++        protected float[] lower;
++        protected float[] upper;
++        private @Nullable ColumnRanges prepared;
++
++        /** Makes sure that these cells can be sampled and have bounds. */
++        protected final void prepare(final ColumnRanges cells) {
++            ColumnRanges all = cells;
++            if (this.prepared != null) {
++                if (this.prepared.missing(cells) == null) {
++                    return;
++                }
++                all = this.prepared.copy();
++                for (int column = 0; column < cells.columns(); column++) {
++                    all.include(column, cells.from[column], cells.to[column]);
++                }
++            }
++            this.prepared = all;
++            this.prepareCells(all);
++        }
++
++        protected abstract void prepareCells(ColumnRanges cells);
++
++        /** An upper bound of every cell from what costs little, or null. */
++        protected float @Nullable [] prepareUpperBound() {
++            return null;
++        }
++
++        protected abstract void sample(float[] output, int cell, int cellX, int cellY, int cellZ, int x, int z);
++
++        protected final void allocateBounds() {
++            this.lower = new float[DensityCells.this.types.length];
++            this.upper = new float[DensityCells.this.types.length];
++        }
++    }
++
++    private final class Constant extends Node {
++        private final float value;
++
++        private Constant(final float value) {
++            this.value = value;
++        }
++
++        @Override
++        protected void prepareCells(final ColumnRanges cells) {
++            this.allocateBounds();
++            java.util.Arrays.fill(this.lower, this.value);
++            java.util.Arrays.fill(this.upper, this.value);
++        }
++
++        @Override
++        protected void sample(final float[] output, final int cell, final int cellX, final int cellY, final int cellZ, final int x, final int z) {
++            java.util.Arrays.fill(output, 0, DensityCells.this.cellSizeY, this.value);
++        }
++    }
++
++    private final class Interpolated extends Node {
++        private final InterpolatedFunction.Sampler sampler;
++        private float[] values;
++
++        private Interpolated(final InterpolatedFunction.Sampler sampler) {
++            this.sampler = sampler;
++        }
++
++        @Override
++        protected void prepareCells(final ColumnRanges cells) {
++            final DensityVolume corners = DensityCells.this.corners;
++            this.allocateBounds();
++            if (cells.isEmpty()) {
++                return;
++            }
++            final ColumnRanges ranges = new ColumnRanges(corners.sizeX() * corners.sizeZ());
++            for (int z = 0; z < DensityCells.this.cellsZ; z++) {
++                for (int x = 0; x < DensityCells.this.cellsX; x++) {
++                    final int column = x + z * DensityCells.this.cellsX;
++                    if (!cells.isEmpty(column)) {
++                        final int corner = x + z * corners.sizeX();
++                        final int from = cells.from[column];
++                        final int to = cells.to[column] + 1;
++                        ranges.include(corner, from, to);
++                        ranges.include(corner + 1, from, to);
++                        ranges.include(corner + corners.sizeX(), from, to);
++                        ranges.include(corner + corners.sizeX() + 1, from, to);
++                    }
++                }
++            }
++            final ScopedDensityBuffer buffer = DensityCells.this.acquire(corners);
++            this.sampler.input().sampleColumns(DensityCells.this.context, buffer, corners, ranges);
++            this.values = buffer.values;
++            this.fillBounds(cells, this.values, this.values, this.lower, this.upper);
++        }
++
++        @Override
++        protected float @Nullable [] prepareUpperBound() {
++            final DensityVolume corners = DensityCells.this.corners;
++            try (ScopedDensityBuffer lowerCorners = DensityCells.this.context.acquireBuffer(corners);
++                 ScopedDensityBuffer upperCorners = DensityCells.this.context.acquireBuffer(corners)) {
++                if (!this.sampler.input().sampleBounds(DensityCells.this.context, lowerCorners, upperCorners, corners)) {
++                    return null;
++                }
++                final float[] ret = new float[DensityCells.this.types.length];
++                this.fillBounds(ColumnRanges.full(DensityCells.this.cellColumns(), DensityCells.this.cellsY), null, upperCorners.values, null, ret);
++                return ret;
++            }
++        }
++
++        private void fillBounds(
++            final ColumnRanges cells, final float @Nullable [] lowerCorners, final float[] upperCorners, final float @Nullable [] lower, final float[] upper
++        ) {
++            final DensityVolume corners = DensityCells.this.corners;
++            for (int z = 0; z < DensityCells.this.cellsZ; z++) {
++                for (int x = 0; x < DensityCells.this.cellsX; x++) {
++                    final int column = x + z * DensityCells.this.cellsX;
++                    final int c00 = corners.indexUnchecked(x, 0, z);
++                    final int c10 = corners.indexUnchecked(x + 1, 0, z);
++                    final int c01 = corners.indexUnchecked(x, 0, z + 1);
++                    final int c11 = corners.indexUnchecked(x + 1, 0, z + 1);
++                    for (int y = cells.from[column]; y < cells.to[column]; y++) {
++                        final int cell = column * DensityCells.this.cellsY + y;
++                        final float max = Math.max(max4(upperCorners, c00 + y, c10 + y, c01 + y, c11 + y), max4(upperCorners, c00 + y + 1, c10 + y + 1, c01 + y + 1, c11 + y + 1));
++                        if (lower == null) {
++                            upper[cell] = max;
++                            continue;
++                        }
++                        final float min = Math.min(min4(lowerCorners, c00 + y, c10 + y, c01 + y, c11 + y), min4(lowerCorners, c00 + y + 1, c10 + y + 1, c01 + y + 1, c11 + y + 1));
++                        final float slack = Math.max(Math.abs(min), Math.abs(max)) * RELATIVE_SLACK + ABSOLUTE_SLACK;
++                        lower[cell] = min - slack;
++                        upper[cell] = max + slack;
++                    }
++                }
++            }
++        }
++
++        private static float max4(final float[] values, final int a, final int b, final int c, final int d) {
++            return Math.max(Math.max(values[a], values[b]), Math.max(values[c], values[d]));
++        }
++
++        private static float min4(final float[] values, final int a, final int b, final int c, final int d) {
++            return Math.min(Math.min(values[a], values[b]), Math.min(values[c], values[d]));
++        }
++
++        /** See {@link InterpolatedFunction}, for one column of a whole cell. */
++        @Override
++        protected void sample(final float[] output, final int cell, final int cellX, final int cellY, final int cellZ, final int x, final int z) {
++            final float[] values = this.values;
++            final int strideZ = DensityCells.this.corners.sizeY() * DensityCells.this.corners.sizeX();
++            final int c00 = DensityCells.this.corners.indexUnchecked(cellX, cellY, cellZ);
++            final int c10 = c00 + DensityCells.this.corners.sizeY();
++            final float alphaZ = z * this.sampler.cellSizeXzInv();
++            final float v00_ = Mth.lerp(alphaZ, values[c00], values[c00 + strideZ]);
++            final float v01_ = Mth.lerp(alphaZ, values[c00 + 1], values[c00 + strideZ + 1]);
++            final float v10_ = Mth.lerp(alphaZ, values[c10], values[c10 + strideZ]);
++            final float v11_ = Mth.lerp(alphaZ, values[c10 + 1], values[c10 + strideZ + 1]);
++            final float alphaX = x * this.sampler.cellSizeXzInv();
++            final float v_0_ = Mth.lerp(alphaX, v00_, v10_);
++            final float v_1_ = Mth.lerp(alphaX, v01_, v11_);
++            final float valueStep = (v_1_ - v_0_) * this.sampler.cellSizeYInv();
++            float value = v_0_ + valueStep * 0;
++            for (int y = 0; y < DensityCells.this.cellSizeY; y++) {
++                output[y] = value;
++                value += valueStep;
++            }
++        }
++    }
++
++    private abstract class Unary extends Node {
++        protected final Node input;
++
++        private Unary(final Node input) {
++            this.input = input;
++        }
++
++        /** Never decreasing for the input, or at least the bounds are mapped by {@link #prepareCells} itself. */
++        protected abstract float apply(float value);
++
++        @Override
++        protected void prepareCells(final ColumnRanges cells) {
++            this.input.prepare(cells);
++            this.allocateBounds();
++            for (int cell = 0; cell < this.lower.length; cell++) {
++                this.lower[cell] = this.apply(this.input.lower[cell]);
++                this.upper[cell] = this.apply(this.input.upper[cell]);
++            }
++        }
++
++        @Override
++        protected void sample(final float[] output, final int cell, final int cellX, final int cellY, final int cellZ, final int x, final int z) {
++            this.input.sample(output, cell, cellX, cellY, cellZ, x, z);
++            for (int y = 0; y < DensityCells.this.cellSizeY; y++) {
++                output[y] = this.apply(output[y]);
++            }
++        }
++    }
++
++    private final class Squeeze extends Unary {
++        private Squeeze(final Node input) {
++            super(input);
++        }
++
++        @Override
++        protected float apply(final float value) {
++            return UnaryFunction.SqueezeSampler.apply(value);
++        }
++
++        @Override
++        protected float @Nullable [] prepareUpperBound() {
++            final float[] ret = this.input.prepareUpperBound();
++            if (ret != null) {
++                for (int cell = 0; cell < ret.length; cell++) {
++                    ret[cell] = this.apply(ret[cell]);
++                }
++            }
++            return ret;
++        }
++    }
++
++    private final class ConstMul extends Unary {
++        private final float factor;
++
++        private ConstMul(final Node input, final float factor) {
++            super(input);
++            this.factor = factor;
++        }
++
++        @Override
++        protected float apply(final float value) {
++            return value * this.factor;
++        }
++    }
++
++    private final class ConstAdd extends Unary {
++        private final float added;
++
++        private ConstAdd(final Node input, final float added) {
++            super(input);
++            this.added = added;
++        }
++
++        @Override
++        protected float apply(final float value) {
++            return value + this.added;
++        }
++    }
++
++    private final class Clamp extends Unary {
++        private final float min;
++        private final float max;
++
++        private Clamp(final Node input, final float min, final float max) {
++            super(input);
++            this.min = min;
++            this.max = max;
++        }
++
++        @Override
++        protected float apply(final float value) {
++            return Mth.clamp(value, this.min, this.max);
++        }
++    }
++
++    /** Never increasing for the input. */
++    private abstract class Decreasing extends Unary {
++        private Decreasing(final Node input) {
++            super(input);
++        }
++
++        @Override
++        protected void prepareCells(final ColumnRanges cells) {
++            super.prepareCells(cells);
++            final float[] lower = this.lower;
++            this.lower = this.upper;
++            this.upper = lower;
++        }
++    }
++
++    private final class ConstSub extends Decreasing {
++        private final float minuend;
++
++        private ConstSub(final Node input, final float minuend) {
++            super(input);
++            this.minuend = minuend;
++        }
++
++        @Override
++        protected float apply(final float value) {
++            return this.minuend - value;
++        }
++    }
++
++    private final class Negate extends Decreasing {
++        private Negate(final Node input) {
++            super(input);
++        }
++
++        @Override
++        protected float apply(final float value) {
++            return -value;
++        }
++    }
++
++    /** A function of y alone which never turns around. */
++    private final class GradientY extends Node {
++        private final GradientFunction.ClampedSampler sampler;
++
++        private GradientY(final GradientFunction.ClampedSampler sampler) {
++            this.sampler = sampler;
++        }
++
++        private float at(final int cellY, final int y) {
++            return this.sampler.compute(DensityCells.this.volume.minBlockY() + cellY * DensityCells.this.cellSizeY + y);
++        }
++
++        @Override
++        protected void prepareCells(final ColumnRanges cells) {
++            this.allocateBounds();
++            for (int cell = 0; cell < this.lower.length; cell++) {
++                final int cellY = cell % DensityCells.this.cellsY;
++                final float bottom = this.at(cellY, 0);
++                final float top = this.at(cellY, DensityCells.this.cellSizeY - 1);
++                this.lower[cell] = Math.min(bottom, top);
++                this.upper[cell] = Math.max(bottom, top);
++            }
++        }
++
++        @Override
++        protected void sample(final float[] output, final int cell, final int cellX, final int cellY, final int cellZ, final int x, final int z) {
++            for (int y = 0; y < DensityCells.this.cellSizeY; y++) {
++                output[y] = this.at(cellY, y);
++            }
++        }
++    }
++
++    private final class Abs extends Unary {
++        private Abs(final Node input) {
++            super(input);
++        }
++
++        @Override
++        protected float apply(final float value) {
++            return Math.abs(value);
++        }
++
++        @Override
++        protected void prepareCells(final ColumnRanges cells) {
++            super.prepareCells(cells);
++            for (int cell = 0; cell < this.lower.length; cell++) {
++                final float a = this.lower[cell];
++                final float b = this.upper[cell];
++                this.lower[cell] = this.input.lower[cell] <= 0.0F && this.input.upper[cell] >= 0.0F ? 0.0F : Math.min(a, b);
++                this.upper[cell] = Math.max(a, b);
++            }
++        }
++    }
++
++    private final class Binary extends Node {
++        private final BinaryFunction.Type type;
++        private final Node left;
++        private final Node right;
++        private final float[] rightOutput = new float[MAX_CELL_SIZE_Y];
++
++        private Binary(final BinaryFunction.Type type, final Node left, final Node right) {
++            this.type = type;
++            this.left = left;
++            this.right = right;
++        }
++
++        @Override
++        protected void prepareCells(final ColumnRanges cells) {
++            this.left.prepare(cells);
++            this.right.prepare(cells);
++            this.allocateBounds();
++            for (int cell = 0; cell < this.lower.length; cell++) {
++                this.lower[cell] = this.apply(this.left.lower[cell], this.right.lower[cell]);
++                this.upper[cell] = this.apply(this.left.upper[cell], this.right.upper[cell]);
++            }
++        }
++
++        private float apply(final float left, final float right) {
++            return switch (this.type) {
++                case ADD -> left + right;
++                case MIN -> right < left ? right : left;
++                case MAX -> right > left ? right : left;
++                default -> throw new IllegalStateException();
++            };
++        }
++
++        @Override
++        protected float @Nullable [] prepareUpperBound() {
++            return this.type == BinaryFunction.Type.MIN ? this.left.prepareUpperBound() : null;
++        }
++
++        @Override
++        protected void sample(final float[] output, final int cell, final int cellX, final int cellY, final int cellZ, final int x, final int z) {
++            this.left.sample(output, cell, cellX, cellY, cellZ, x, z);
++            this.right.sample(this.rightOutput, cell, cellX, cellY, cellZ, x, z);
++            for (int y = 0; y < DensityCells.this.cellSizeY; y++) {
++                output[y] = this.apply(output[y], this.rightOutput[y]);
++            }
++        }
++    }
++
++    private final class RangeChoice extends Node {
++        private final Node input;
++        private final float minInclusive;
++        private final float maxExclusive;
++        private final Node whenInRange;
++        private final Node whenOutOfRange;
++        private final float[] inOutput = new float[MAX_CELL_SIZE_Y];
++        private final float[] outOutput = new float[MAX_CELL_SIZE_Y];
++
++        private RangeChoice(final Node input, final float minInclusive, final float maxExclusive, final Node whenInRange, final Node whenOutOfRange) {
++            this.input = input;
++            this.minInclusive = minInclusive;
++            this.maxExclusive = maxExclusive;
++            this.whenInRange = whenInRange;
++            this.whenOutOfRange = whenOutOfRange;
++        }
++
++        private boolean neverInRange(final int cell) {
++            return this.input.upper[cell] < this.minInclusive || this.input.lower[cell] >= this.maxExclusive;
++        }
++
++        private boolean alwaysInRange(final int cell) {
++            return this.input.lower[cell] >= this.minInclusive && this.input.upper[cell] < this.maxExclusive;
++        }
++
++        @Override
++        protected void prepareCells(final ColumnRanges cells) {
++            this.input.prepare(cells);
++            final ColumnRanges inRange = new ColumnRanges(cells.columns());
++            final ColumnRanges outOfRange = new ColumnRanges(cells.columns());
++            for (int column = 0; column < cells.columns(); column++) {
++                for (int y = cells.from[column]; y < cells.to[column]; y++) {
++                    final int cell = column * DensityCells.this.cellsY + y;
++                    if (!this.neverInRange(cell)) {
++                        inRange.include(column, y);
++                    }
++                    if (!this.alwaysInRange(cell)) {
++                        outOfRange.include(column, y);
++                    }
++                }
++            }
++            this.whenInRange.prepare(inRange);
++            this.whenOutOfRange.prepare(outOfRange);
++            this.allocateBounds();
++            for (int column = 0; column < cells.columns(); column++) {
++                for (int y = cells.from[column]; y < cells.to[column]; y++) {
++                    final int cell = column * DensityCells.this.cellsY + y;
++                    if (this.alwaysInRange(cell)) {
++                        this.lower[cell] = this.whenInRange.lower[cell];
++                        this.upper[cell] = this.whenInRange.upper[cell];
++                    } else if (this.neverInRange(cell)) {
++                        this.lower[cell] = this.whenOutOfRange.lower[cell];
++                        this.upper[cell] = this.whenOutOfRange.upper[cell];
++                    } else {
++                        this.lower[cell] = Math.min(this.whenInRange.lower[cell], this.whenOutOfRange.lower[cell]);
++                        this.upper[cell] = Math.max(this.whenInRange.upper[cell], this.whenOutOfRange.upper[cell]);
++                    }
++                }
++            }
++        }
++
++        @Override
++        protected void sample(final float[] output, final int cell, final int cellX, final int cellY, final int cellZ, final int x, final int z) {
++            if (this.alwaysInRange(cell)) {
++                this.whenInRange.sample(output, cell, cellX, cellY, cellZ, x, z);
++                return;
++            }
++            if (this.neverInRange(cell)) {
++                this.whenOutOfRange.sample(output, cell, cellX, cellY, cellZ, x, z);
++                return;
++            }
++            this.input.sample(output, cell, cellX, cellY, cellZ, x, z);
++            int inRange = 0;
++            for (int y = 0; y < DensityCells.this.cellSizeY; y++) {
++                if (output[y] >= this.minInclusive && output[y] < this.maxExclusive) {
++                    inRange |= 1 << y;
++                }
++            }
++            if (inRange != 0) {
++                this.whenInRange.sample(this.inOutput, cell, cellX, cellY, cellZ, x, z);
++            }
++            if (inRange != (1 << DensityCells.this.cellSizeY) - 1) {
++                this.whenOutOfRange.sample(this.outOutput, cell, cellX, cellY, cellZ, x, z);
++            }
++            for (int y = 0; y < DensityCells.this.cellSizeY; y++) {
++                output[y] = (inRange & 1 << y) != 0 ? this.inOutput[y] : this.outOutput[y];
++            }
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+index b656569adfb44a7568b53b60e055cd726fec9e79..6c4b1bfc590b3990cb31bf1ba33a47f05aebcf2a 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+@@ -51,7 +51,7 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+         return CODEC;
+     }
+ 
+-    private record Sampler(DensitySampler input, int cellSizeXz, int cellSizeY, float cellSizeXzInv, float cellSizeYInv) implements DensitySampler {
++    record Sampler(DensitySampler input, int cellSizeXz, int cellSizeY, float cellSizeXzInv, float cellSizeYInv) implements DensitySampler {
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             if ((volume.stepBlockX() == this.cellSizeXz || volume.sizeX() == 1)
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java
+index 817eb41b3ff89157bba4caf0081a553cd9e11d0a..7fa5cfec1fd13f7a7afef31444cd8fba9e3d5b05 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.densityfunction.op;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.google.common.collect.Comparators;
+ import com.google.common.collect.Lists;
+ import com.mojang.serialization.Codec;
+@@ -97,6 +98,45 @@ public record IntervalSelectFunction(DensityFunction input, FloatList thresholds
+     }
+ 
+     private record Sampler(DensitySampler input, float[] thresholds, DensitySampler[] samplers) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++            final ColumnRanges[] samplerRanges = new ColumnRanges[this.samplers.length];
++            for (int column = 0; column < ranges.columns(); column++) {
++                for (int y = ranges.from[column]; y < ranges.to[column]; y++) {
++                    final int samplerIndex = this.selectSamplerIndex(outputBuffer.get(column * volume.sizeY() + y));
++                    if (samplerRanges[samplerIndex] == null) {
++                        samplerRanges[samplerIndex] = new ColumnRanges(ranges.columns());
++                    }
++                    samplerRanges[samplerIndex].include(column, y);
++                }
++            }
++
++            try (ScopedDensityBuffer inputBuffer = context.acquireBuffer(volume);
++                 ScopedDensityBuffer samplerBuffer = context.acquireBuffer(volume)) {
++                inputBuffer.copyFrom(outputBuffer);
++                for (int samplerIndex = 0; samplerIndex < this.samplers.length; samplerIndex++) {
++                    final ColumnRanges selected = samplerRanges[samplerIndex];
++                    if (selected == null) {
++                        continue;
++                    }
++                    this.samplers[samplerIndex].sampleColumns(context, samplerBuffer, volume, selected);
++                    for (int column = 0; column < selected.columns(); column++) {
++                        for (int y = selected.from[column]; y < selected.to[column]; y++) {
++                            final int i = column * volume.sizeY() + y;
++                            if (this.selectSamplerIndex(inputBuffer.get(i)) == samplerIndex) {
++                                outputBuffer.set(i, samplerBuffer.get(i));
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java
+index 9eb77fed666fc692d2da205795e1486091209bdf..94f66cc9fc3b66c2dad58a2ec5dbe20d94124451 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.densityfunction.op;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import net.minecraft.util.Interval;
+@@ -61,6 +62,73 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
+     }
+ 
+     public record ConstFirstSampler(DensitySampler alpha, float first, DensitySampler second) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.alpha.sampleColumns(context, outputBuffer, volume, ranges);
++            final ColumnRanges secondRanges = new ColumnRanges(ranges.columns());
++            for (int column = 0; column < ranges.columns(); column++) {
++                for (int y = ranges.from[column]; y < ranges.to[column]; y++) {
++                    final float alpha = outputBuffer.get(column * volume.sizeY() + y);
++                    if (alpha != 0.0F) {
++                        secondRanges.include(column, y);
++                    }
++                }
++            }
++
++            try (ScopedDensityBuffer secondBuffer = context.acquireBuffer(volume)) {
++                if (!secondRanges.isEmpty()) {
++                    this.second.sampleColumns(context, secondBuffer, volume, secondRanges);
++                }
++                for (int column = 0; column < ranges.columns(); column++) {
++                    for (int y = ranges.from[column]; y < ranges.to[column]; y++) {
++                        final int i = column * volume.sizeY() + y;
++                        final float alpha = outputBuffer.get(i);
++                        if (alpha == 0.0F) {
++                            outputBuffer.set(i, this.first);
++                        } else if (alpha == 1.0F) {
++                            outputBuffer.set(i, secondBuffer.get(i));
++                        } else {
++                            outputBuffer.set(i, Mth.lerp(alpha, this.first, secondBuffer.get(i)));
++                        }
++                    }
++                }
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.alpha.isCheap() && this.second.isCheap();
++        }
++
++        @Override
++        public boolean sampleBounds(final SamplerContext context, final DensityBuffer lower, final DensityBuffer upper, final DensityVolume volume) {
++            if (!this.alpha.isCheap() || !this.second.sampleBounds(context, lower, upper, volume)) {
++                return false;
++            }
++            try (ScopedDensityBuffer alphaBuffer = context.acquireBuffer(volume)) {
++                this.alpha.sampleVolume(context, alphaBuffer, volume);
++                for (int i = 0; i < lower.size(); i++) {
++                    final float alpha = alphaBuffer.get(i);
++                    if (alpha == 0.0F) {
++                        lower.set(i, this.first);
++                        upper.set(i, this.first);
++                    } else if (alpha > 0.0F && alpha < 1.0F) {
++                        // never decreases with the second value, not even with the rounding
++                        lower.set(i, Mth.lerp(alpha, this.first, lower.get(i)));
++                        upper.set(i, Mth.lerp(alpha, this.first, upper.get(i)));
++                    } else if (alpha != 1.0F) {
++                        lower.set(i, Float.NEGATIVE_INFINITY);
++                        upper.set(i, Float.POSITIVE_INFINITY);
++                    }
++                }
++            }
++            return true;
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.alpha.sampleVolume(context, outputBuffer, volume);
+@@ -96,6 +164,43 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
+     }
+ 
+     public record ConstSecondSampler(DensitySampler alpha, DensitySampler first, float second) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.alpha.sampleColumns(context, outputBuffer, volume, ranges);
++            final ColumnRanges firstRanges = new ColumnRanges(ranges.columns());
++            for (int column = 0; column < ranges.columns(); column++) {
++                for (int y = ranges.from[column]; y < ranges.to[column]; y++) {
++                    final float alpha = outputBuffer.get(column * volume.sizeY() + y);
++                    if (alpha != 1.0F) {
++                        firstRanges.include(column, y);
++                    }
++                }
++            }
++
++            try (ScopedDensityBuffer firstBuffer = context.acquireBuffer(volume)) {
++                if (!firstRanges.isEmpty()) {
++                    this.first.sampleColumns(context, firstBuffer, volume, firstRanges);
++                }
++                for (int column = 0; column < ranges.columns(); column++) {
++                    for (int y = ranges.from[column]; y < ranges.to[column]; y++) {
++                        final int i = column * volume.sizeY() + y;
++                        final float alpha = outputBuffer.get(i);
++                        if (alpha == 0.0F) {
++                            outputBuffer.set(i, firstBuffer.get(i));
++                        } else if (alpha == 1.0F) {
++                            outputBuffer.set(i, this.second);
++                        } else {
++                            outputBuffer.set(i, Mth.lerp(alpha, firstBuffer.get(i), this.second));
++                        }
++                    }
++                }
++            }
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.alpha.sampleVolume(context, outputBuffer, volume);
+@@ -129,6 +234,59 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
+     }
+ 
+     public record Sampler(DensitySampler alpha, DensitySampler first, DensitySampler second) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.alpha.sampleColumns(context, outputBuffer, volume, ranges);
++            final ColumnRanges firstRanges = new ColumnRanges(ranges.columns());
++            final ColumnRanges secondRanges = new ColumnRanges(ranges.columns());
++            for (int column = 0; column < ranges.columns(); column++) {
++                for (int y = ranges.from[column]; y < ranges.to[column]; y++) {
++                    final float alpha = outputBuffer.get(column * volume.sizeY() + y);
++                    if (alpha != 1.0F) {
++                        firstRanges.include(column, y);
++                    }
++                    if (alpha != 0.0F) {
++                        secondRanges.include(column, y);
++                    }
++                }
++            }
++
++            try (ScopedDensityBuffer firstBuffer = context.acquireBuffer(volume);
++                 ScopedDensityBuffer secondBuffer = context.acquireBuffer(volume)) {
++                if (!firstRanges.isEmpty()) {
++                    this.first.sampleColumns(context, firstBuffer, volume, firstRanges);
++                }
++                if (!secondRanges.isEmpty()) {
++                    this.second.sampleColumns(context, secondBuffer, volume, secondRanges);
++                }
++                for (int column = 0; column < ranges.columns(); column++) {
++                    for (int y = ranges.from[column]; y < ranges.to[column]; y++) {
++                        final int i = column * volume.sizeY() + y;
++                        final float alpha = outputBuffer.get(i);
++                        if (alpha == 0.0F) {
++                            outputBuffer.set(i, firstBuffer.get(i));
++                        } else if (alpha == 1.0F) {
++                            outputBuffer.set(i, secondBuffer.get(i));
++                        } else {
++                            outputBuffer.set(i, Mth.lerp(alpha, firstBuffer.get(i), secondBuffer.get(i)));
++                        }
++                    }
++                }
++            }
++        }
++
++        @Override
++        public float maxMagnitude() {
++            // only known for an alpha from 0 to 1
++            return this.alpha instanceof ClampFunction.Sampler clamp && clamp.min() >= 0.0F && clamp.max() <= 1.0F
++                ? Math.max(this.first.maxMagnitude(), this.second.maxMagnitude()) * 1.001F
++                : Float.POSITIVE_INFINITY;
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.alpha.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
+index ea54379dbdfce512a84578a4ae290804fafee72e..d956d1fbc41684df20c3e9d829e85dee20242818 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.densityfunction.op;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import net.minecraft.util.Interval;
+@@ -62,8 +63,21 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+         return CODEC;
+     }
+ 
+-    private record ConstSampler(DensitySampler input, float minInclusive, float maxExclusive, float whenInRange, float whenOutOfRange)
++    record ConstSampler(DensitySampler input, float minInclusive, float maxExclusive, float whenInRange, float whenOutOfRange)
+         implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, this.choose(outputBuffer.get(i)));
++            }
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         private float choose(final float input) {
+             return input >= this.minInclusive && input < this.maxExclusive ? this.whenInRange : this.whenOutOfRange;
+         }
+@@ -83,8 +97,65 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+         }
+     }
+ 
+-    private record Sampler(DensitySampler input, float minInclusive, float maxExclusive, DensitySampler whenInRange, DensitySampler whenOutOfRange)
++    record Sampler(DensitySampler input, float minInclusive, float maxExclusive, DensitySampler whenInRange, DensitySampler whenOutOfRange)
+         implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++            final ColumnRanges inRanges = new ColumnRanges(ranges.columns());
++            final ColumnRanges outRanges = new ColumnRanges(ranges.columns());
++            for (int column = 0; column < ranges.columns(); column++) {
++                for (int y = ranges.from[column]; y < ranges.to[column]; y++) {
++                    (this.isInRange(outputBuffer.get(column * volume.sizeY() + y)) ? inRanges : outRanges).include(column, y);
++                }
++            }
++
++            try (ScopedDensityBuffer inBuffer = context.acquireBuffer(volume);
++                 ScopedDensityBuffer outBuffer = context.acquireBuffer(volume)) {
++                if (!inRanges.isEmpty()) {
++                    this.whenInRange.sampleColumns(context, inBuffer, volume, inRanges);
++                }
++                if (!outRanges.isEmpty()) {
++                    this.whenOutOfRange.sampleColumns(context, outBuffer, volume, outRanges);
++                }
++                for (int column = 0; column < ranges.columns(); column++) {
++                    for (int y = ranges.from[column]; y < ranges.to[column]; y++) {
++                        final int i = column * volume.sizeY() + y;
++                        outputBuffer.set(i, (this.isInRange(outputBuffer.get(i)) ? inBuffer : outBuffer).get(i));
++                    }
++                }
++            }
++        }
++
++        private boolean isInRange(final float input) {
++            return input >= this.minInclusive && input < this.maxExclusive;
++        }
++
++        @Override
++        public boolean sampleBounds(final SamplerContext context, final DensityBuffer lower, final DensityBuffer upper, final DensityVolume volume) {
++            // only for the points where the input is surely in range
++            if (!this.whenInRange.sampleBounds(context, lower, upper, volume)) {
++                return false;
++            }
++            try (ScopedDensityBuffer inputLower = context.acquireBuffer(volume);
++                 ScopedDensityBuffer inputUpper = context.acquireBuffer(volume)) {
++                if (!this.input.sampleBounds(context, inputLower, inputUpper, volume)) {
++                    return false;
++                }
++                for (int i = 0; i < lower.size(); i++) {
++                    if (!(inputLower.get(i) >= this.minInclusive && inputUpper.get(i) < this.maxExclusive)) {
++                        lower.set(i, Float.NEGATIVE_INFINITY);
++                        upper.set(i, Float.POSITIVE_INFINITY);
++                    }
++                }
++            }
++            return true;
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.whenInRange.sampleVolume(context, outputBuffer, volume);
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/SliceFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/SliceFunction.java
+index f949e352daf5eeb7ccb4614178cc35b9cb0027d0..26495ccc210d171ba00c69158bc7f60f34dffe59 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/SliceFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/SliceFunction.java
+@@ -147,6 +147,18 @@ public record SliceFunction(Direction.Axis axis, int coordinate, DensityFunction
+     }
+ 
+     public record YSampler(DensitySampler input, int y) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public boolean isCheap() {
++            return this.input instanceof net.minecraft.world.level.levelgen.densityfunction.CachingDensitySampler || this.input.isCheap();
++        }
++
++        @Override
++        public float maxMagnitude() {
++            return this.input.maxMagnitude();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             if (volume.sizeY() == 1 && volume.minBlockY() == this.y) {
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java b/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
+index 438f8f944ba27f2b935f6773cc5a9db093de8803..5767ad60605fc205f85a486bd217c62692a738fe 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.densityfunction.op;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import net.minecraft.util.Interval;
+@@ -67,6 +68,24 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record AbsSampler(DensitySampler input) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, Math.abs(outputBuffer.get(i)));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.input.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -83,6 +102,24 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record CubeSampler(DensitySampler input) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, Mth.cube(outputBuffer.get(i)));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.input.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -99,6 +136,24 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record LeakyReLUSampler(DensitySampler input, float negativeFactor) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, apply(this.negativeFactor, outputBuffer.get(i)));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.input.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         private static float apply(final float negativeFactor, final float input) {
+             return input > 0.0F ? input : input * negativeFactor;
+         }
+@@ -135,6 +190,24 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record NegateSampler(DensitySampler input) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, -outputBuffer.get(i));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.input.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -183,6 +256,24 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record SqrtSampler(DensitySampler input) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, Mth.sqrt(outputBuffer.get(i)));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.input.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -199,6 +290,24 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record SquareSampler(DensitySampler input) implements DensitySampler {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, Mth.square(outputBuffer.get(i)));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.input.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
+         @Override
+         public void sampleVolume(final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+@@ -215,7 +324,25 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     }
+ 
+     public record SqueezeSampler(DensitySampler input) implements DensitySampler {
+-        private static float apply(final float input) {
++        // Paper start - evaluate the terrain density only where it is needed
++        @Override
++        public void sampleColumns(
++            final SamplerContext context, final DensityBuffer outputBuffer, final DensityVolume volume, final ColumnRanges ranges
++        ) {
++            this.input.sampleColumns(context, outputBuffer, volume, ranges);
++
++            for (int i = 0; i < outputBuffer.size(); i++) {
++                outputBuffer.set(i, apply(outputBuffer.get(i)));
++            }
++        }
++
++        @Override
++        public boolean isCheap() {
++            return this.input.isCheap();
++        }
++        // Paper end - evaluate the terrain density only where it is needed
++
++        static float apply(final float input) {
+             float clampedInput = Mth.clamp(input, -1.0F, 1.0F);
+             return clampedInput / 2.0F - Mth.cube(clampedInput) / 24.0F;
+         }
+diff --git a/net/minecraft/world/level/levelgen/synth/Noise.java b/net/minecraft/world/level/levelgen/synth/Noise.java
+index b70d58553a32dcbc5568db49d494802701adeef4..206b161b9917003dfe2f6c2e26628561ba1696ee 100644
+--- a/net/minecraft/world/level/levelgen/synth/Noise.java
++++ b/net/minecraft/world/level/levelgen/synth/Noise.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.synth;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import net.minecraft.util.Interval;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+@@ -11,6 +12,20 @@ public interface Noise {
+ 
+     float get(double x, double y, double z);
+ 
++    // Paper start - evaluate the terrain density only where it is needed
++    /** {@link #addToVolume} for some of the points: the others are left alone or get any value. */
++    default void addToColumns(
++        final DensityBuffer buffer, final DensityVolume volume, final ColumnRanges ranges, final double xzScale, final double yScale, final float amplitude
++    ) {
++        this.addToVolume(buffer, volume, xzScale, yScale, amplitude);
++    }
++
++    /** A number which no value exceeds in magnitude, or infinity; {@link #range()} is a guess for some noises. */
++    default float maxMagnitude() {
++        return Float.POSITIVE_INFINITY;
++    }
++    // Paper end - evaluate the terrain density only where it is needed
++
+     default void addToVolume(final DensityBuffer buffer, final DensityVolume volume, final double xzScale, final double yScale, final float amplitude) {
+         int index = 0;
+ 
+diff --git a/net/minecraft/world/level/levelgen/synth/NoiseStack.java b/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+index 3cb7094148b00eba7c46c3ec56653c02d179c6bb..834e80a6eac235b93ee8d7d04d5aab71bdd5dd90 100644
+--- a/net/minecraft/world/level/levelgen/synth/NoiseStack.java
++++ b/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.synth;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.google.common.annotations.VisibleForTesting;
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -32,6 +33,27 @@ public class NoiseStack implements Noise {
+         return this.range;
+     }
+ 
++    // Paper start - evaluate the terrain density only where it is needed
++    @Override
++    public void addToColumns(
++        final DensityBuffer buffer, final DensityVolume volume, final ColumnRanges ranges, final double xzScale, final double yScale, final float amplitude
++    ) {
++        for (final NoiseStack.Layer layer : this.layers) {
++            final double frequency = layer.frequency;
++            layer.noise.addToColumns(buffer, volume, ranges, xzScale * frequency, yScale * frequency, amplitude * layer.amplitude);
++        }
++    }
++
++    @Override
++    public float maxMagnitude() {
++        float sum = 0.0F;
++        for (final NoiseStack.Layer layer : this.layers) {
++            sum += Math.abs(layer.amplitude) * layer.noise.maxMagnitude();
++        }
++        return sum * 1.001F;
++    }
++    // Paper end - evaluate the terrain density only where it is needed
++
+     @Override
+     public float get(final double x, final double y, final double z) {
+         float value = 0.0F;
+diff --git a/net/minecraft/world/level/levelgen/synth/PerlinNoise.java b/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+index 12be06b795343d0f61cd908dd3f62fab70592a81..8c23cc5ee07760eb78863e8f858d9c88c0b561ca 100644
+--- a/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
++++ b/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.synth;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import com.google.common.annotations.VisibleForTesting;
+ import net.minecraft.util.Interval;
+ import net.minecraft.util.Mth;
+@@ -47,6 +48,17 @@ public class PerlinNoise extends GradientNoise implements ca.spottedleaf.moonris
+         return RANGE;
+     }
+ 
++    // Paper start - evaluate the terrain density only where it is needed
++    /**
++     * A weighted mean of the products of a gradient, which has two components of 1 or -1, and a distance of at most 1 along
++     * every axis; the rest is for the rounding. The smeared noise moves the point down to no less than the bottom of its cell.
++     */
++    @Override
++    public float maxMagnitude() {
++        return 2.001F;
++    }
++    // Paper end - evaluate the terrain density only where it is needed
++
+     @Override
+     public float get(final double x, final double y) {
+         return this.get(wrap(x), 0.0, wrap(y));
+@@ -155,6 +167,14 @@ public class PerlinNoise extends GradientNoise implements ca.spottedleaf.moonris
+     @Override
+     public void addToVolume(final DensityBuffer buffer, final DensityVolume volume,
+                             final double xzScale, final double yScale, final float amplitude) {
++        // Paper start - evaluate the terrain density only where it is needed
++        this.addToColumns(buffer, volume, null, xzScale, yScale, amplitude);
++    }
++
++    @Override
++    public void addToColumns(final DensityBuffer buffer, final DensityVolume volume, final @org.jspecify.annotations.Nullable ColumnRanges ranges,
++                             final double xzScale, final double yScale, final float amplitude) {
++        // Paper end - evaluate the terrain density only where it is needed
+         final float[] vanillaNoise;
+         if (DEBUG_NOISE) {
+             final float[] cpy = buffer.values.clone();
+@@ -255,8 +275,13 @@ public class PerlinNoise extends GradientNoise implements ca.spottedleaf.moonris
+                 final float relativeZ = cz.relative;
+                 int lastFloorY = Integer.MIN_VALUE;
+ 
+-                int index = sY*(indexX + indexZ*sX);
+-                for (int indexY = 0; indexY < sY; ++indexY) {
++                // Paper start - evaluate the terrain density only where it is needed
++                final int column = indexX + indexZ*sX;
++                final int fromY = ranges == null ? 0 : ranges.from[column];
++                final int toY = ranges == null ? sY : ranges.to[column];
++                int index = sY*column + fromY;
++                for (int indexY = fromY; indexY < toY; ++indexY) {
++                // Paper end - evaluate the terrain density only where it is needed
+                     final NoiseGradients.CoordCache cy = cacheY[indexY];
+                     final int floorY = cy.floor;
+                     final float alphaY = cy.alpha;
+@@ -321,7 +346,7 @@ public class PerlinNoise extends GradientNoise implements ca.spottedleaf.moonris
+             }
+         }
+ 
+-        if (DEBUG_NOISE) {
++        if (DEBUG_NOISE && ranges == null) { // Paper - evaluate the terrain density only where it is needed
+             if (!java.util.Arrays.equals(vanillaNoise, buffer.values)) {
+                 throw new IllegalStateException();
+             }
+diff --git a/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java b/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
+index e8eafc7063c7563b0e97ec508dd5401efa3d2b31..3f437a13b12541250315e935803507b7a25573c3 100644
+--- a/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
++++ b/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
+@@ -1,5 +1,6 @@
+ package net.minecraft.world.level.levelgen.synth;
+ 
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges; // Paper - evaluate the terrain density only where it is needed
+ import net.minecraft.util.Interval;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.RandomSource;
+@@ -64,6 +65,14 @@ public class SmearedPerlinNoise extends PerlinNoise {
+     @Override
+     public void addToVolume(final DensityBuffer buffer, final DensityVolume volume,
+                             final double xzScale, final double yScale, final float amplitude) {
++        // Paper start - evaluate the terrain density only where it is needed
++        this.addToColumns(buffer, volume, null, xzScale, yScale, amplitude);
++    }
++
++    @Override
++    public void addToColumns(final DensityBuffer buffer, final DensityVolume volume, final @org.jspecify.annotations.Nullable ColumnRanges ranges,
++                             final double xzScale, final double yScale, final float amplitude) {
++        // Paper end - evaluate the terrain density only where it is needed
+         final float[] vanillaNoise;
+         if (DEBUG_NOISE) {
+             final float[] cpy = buffer.values.clone();
+@@ -167,8 +176,13 @@ public class SmearedPerlinNoise extends PerlinNoise {
+                 final float relativeZ = cz.relative;
+                 int lastFloorY = Integer.MIN_VALUE;
+ 
+-                int index = sY*(indexX + indexZ*sX);
+-                for (int indexY = 0; indexY < sY; ++indexY) {
++                // Paper start - evaluate the terrain density only where it is needed
++                final int column = indexX + indexZ*sX;
++                final int fromY = ranges == null ? 0 : ranges.from[column];
++                final int toY = ranges == null ? sY : ranges.to[column];
++                int index = sY*column + fromY;
++                for (int indexY = fromY; indexY < toY; ++indexY) {
++                // Paper end - evaluate the terrain density only where it is needed
+                     final NoiseGradients.CoordCache cy = cacheY[indexY];
+                     final int floorY = cy.floor;
+                     final float alphaY = cy.alpha;
+@@ -233,7 +247,7 @@ public class SmearedPerlinNoise extends PerlinNoise {
+             }
+         }
+ 
+-        if (DEBUG_NOISE) {
++        if (DEBUG_NOISE && ranges == null) { // Paper - evaluate the terrain density only where it is needed
+             if (!java.util.Arrays.equals(vanillaNoise, buffer.values)) {
+                 throw new IllegalStateException();
+             }

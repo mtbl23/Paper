@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: build the environment attributes of a region when
+ first asked for
+
+Building them walks over all biomes. Every generation step creates a region,
+and most steps never read an attribute.
+
+-Dopt.regionAttributes.off=true builds them in the constructor again.
+
+diff --git a/net/minecraft/server/level/WorldGenRegion.java b/net/minecraft/server/level/WorldGenRegion.java
+index 5f9dbdc854296041d19566ec48ab9f8ac2e3ae4b..363f8c814ba299ccd91c1c5a8e167c91c0c4b1b6 100644
+--- a/net/minecraft/server/level/WorldGenRegion.java
++++ b/net/minecraft/server/level/WorldGenRegion.java
+@@ -80,7 +80,10 @@ public class WorldGenRegion implements WorldGenLevel {
+     private final ChunkStep generatingStep;
+     private @Nullable Supplier<String> currentlyGenerating;
+     private final AtomicLong subTickCount = new AtomicLong();
+-    private final EnvironmentAttributeSystem environmentAttributes;
++    // Paper start - build the environment attributes when they are first asked for: it goes over all biomes, and most regions never need them
++    private static final boolean LAZY_ATTRIBUTES = !Boolean.getBoolean("opt.regionAttributes.off");
++    private @Nullable EnvironmentAttributeSystem environmentAttributes;
++    // Paper end - build the environment attributes when they are first asked for
+     private final BiomeResolver uncachedBiomeResolver;
+     private final int centerChunkX;
+     private final int centerChunkZ;
+@@ -143,7 +146,11 @@ public class WorldGenRegion implements WorldGenLevel {
+         this.centerChunkX = centerPos.x();
+         this.centerChunkZ = centerPos.z();
+         this.writeRadius = generatingStep.blockStateWriteRadius();
+-        this.environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
++        // Paper start - build the environment attributes when they are first asked for
++        if (!LAZY_ATTRIBUTES) {
++            this.environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
++        }
++        // Paper end - build the environment attributes when they are first asked for
+         this.structureManager = level.structureManager().forWorldGenRegion(this); // Folia - region threading
+     }
+ 
+@@ -638,6 +645,11 @@ public class WorldGenRegion implements WorldGenLevel {
+ 
+     @Override
+     public EnvironmentAttributeReader environmentAttributes() {
++        // Paper start - build the environment attributes when they are first asked for
++        if (this.environmentAttributes == null) {
++            this.environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
++        }
++        // Paper end - build the environment attributes when they are first asked for
+         return this.environmentAttributes;
+     }
+ }

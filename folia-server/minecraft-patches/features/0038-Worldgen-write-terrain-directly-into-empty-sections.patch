@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: write terrain directly into empty sections
+
+doFill on a chunk without blocks looks a state up in the palette only when
+it changes, adds up the block counters per run, and leaves a heightmap alone
+once the column is below its top. The palette order, the counters and the
+order of the random tick list stay the same.
+
+The direct palette write is the idea of Noisium by Steveplays28 (LGPL-3.0);
+no code was taken from it.
+
+-Dopt.terrainFill.off=true restores the old path.
+
+diff --git a/net/minecraft/world/level/chunk/EmptySectionFiller.java b/net/minecraft/world/level/chunk/EmptySectionFiller.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2fb35c4a0e3591a2a8a3b56f86a31877758471b
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/EmptySectionFiller.java
+@@ -0,0 +1,56 @@
++package net.minecraft.world.level.chunk;
++
++import net.minecraft.util.BitStorage;
++import net.minecraft.world.level.block.state.BlockState;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Writes blocks into a section which holds only air, every position at most once (the direct palette write is the idea of
++ * Noisium by Steveplays28; the code is not taken from it).
++ *
++ * <p>The state is looked up in the palette only when it differs from the one before, which leaves the palette in the same
++ * order as one lookup per block. The block counters are updated by {@link #finish()}, or when the state changes.</p>
++ */
++public final class EmptySectionFiller {
++    private final LevelChunkSection section;
++    private final PalettedContainer<BlockState> container;
++    private @Nullable BlockState state;
++    private @Nullable BitStorage storage;
++    private int paletteId;
++    private boolean randomlyTicking;
++    private int count;
++
++    public EmptySectionFiller(final LevelChunkSection section) {
++        this.section = section;
++        this.container = section.getStates();
++    }
++
++    /**
++     * @param index y * 256 + z * 16 + x, all relative to the section
++     */
++    public void set(final int index, final BlockState state) {
++        if (state != this.state) {
++            this.changeState(state);
++        }
++        this.storage.set(index, this.paletteId);
++        this.count++;
++        if (this.randomlyTicking) {
++            this.section.addPlacedTickingBlock(index);
++        }
++    }
++
++    private void changeState(final BlockState state) {
++        this.finish();
++        this.state = state;
++        this.paletteId = this.container.data.palette().idFor(state, this.container); // can replace the data
++        this.storage = this.container.data.storage();
++        this.randomlyTicking = !state.isAir() && state.isRandomlyTicking();
++    }
++
++    public void finish() {
++        if (this.count != 0) {
++            this.section.countPlacedBlocks(this.state, this.count);
++            this.count = 0;
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 04b8fd922268b54b3debef7cc54210a8384b1e20..550760735ca1fbfde659ba9e6c26dc5270755ffa 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -186,6 +186,40 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return previous;
+     }
+ 
++    // Paper start - direct terrain fill
++    /**
++     * Counts blocks which replaced air and were written to the palette directly. Does what
++     * {@link #setBlockState(int, int, int, BlockState, boolean)} does to the counters, except for the positions in
++     * {@code tickingBlocks}, which the caller has to add when the state is randomly ticking.
++     */
++    void countPlacedBlocks(final BlockState state, final int count) {
++        if (state.isAir()) {
++            return;
++        }
++        this.nonEmptyBlockCount += (short)count;
++        if (state.isAlwaysRedstoneConductor()) { // Spawn solid sections
++            this.redstoneConductorCount += (short)count;
++        }
++        if (state.isRandomlyTicking()) {
++            this.tickingBlockCount += (short)count;
++        }
++        final FluidState fluid = state.getFluidState();
++        if (!fluid.isEmpty()) {
++            this.fluidCount += (short)count;
++            if (fluid.isRandomlyTicking()) {
++                this.tickingFluidCount += (short)count;
++            }
++        }
++        if (ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isSpecialCollidingBlock(state)) {
++            this.specialCollidingBlocks += (short)count;
++        }
++    }
++
++    void addPlacedTickingBlock(final int index) {
++        this.tickingBlocks.addNew((short)index); // every position is placed once, on air
++    }
++    // Paper end - direct terrain fill
++
+     /** Whether every block is a redstone conductor. May be false when some are only conductors at certain positions. */
+     public boolean hasOnlyRedstoneConductors() { // Spawn solid sections
+         return this.redstoneConductorCount == 16 * 16 * 16;
+diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+index f0529d233b791e226cec469b2efebcffd02c6d58..cd2dd4b7d9b1907a20323ddacd87a39b93d59edf 100644
+--- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
++++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+@@ -436,9 +436,98 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         }, Runnable::run) : CompletableFuture.completedFuture(chunk); // Paper - rewrite chunk system
+     }
+ 
++    // Paper start - direct terrain fill
++    private static final boolean DIRECT_FILL = !Boolean.getBoolean("opt.terrainFill.off");
++
++    private static boolean isUnfilled(final ChunkAccess chunk, final Heightmap oceanFloor, final Heightmap worldSurface) {
++        for (final LevelChunkSection section : chunk.getSections()) {
++            if (!section.hasOnlyAir()) {
++                return false;
++            }
++        }
++        final int minY = chunk.getMinY();
++        for (int z = 0; z < 16; z++) {
++            for (int x = 0; x < 16; x++) {
++                if (oceanFloor.getFirstAvailable(x, z) != minY || worldSurface.getFirstAvailable(x, z) != minY) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++
++    /**
++     * {@link #doFill} for a chunk which has no blocks yet: same blocks in the same order, but the sections are written through
++     * {@link net.minecraft.world.level.chunk.EmptySectionFiller} and a heightmap is left alone once the column is below it.
++     */
++    private void fillEmptyChunk(final NoiseChunk noiseChunk, final ChunkAccess chunk, final Heightmap oceanFloor, final Heightmap worldSurface) {
++        final Aquifer aquifer = noiseChunk.aquifer();
++        final BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
++        final DensityVolume volume = noiseChunk.volume();
++        final NoiseGeneratorSettings settings = this.settings.value();
++        final DensitySampler.Bound finalDensity = noiseChunk.cachingSamplers().get(settings.noiseRouter().finalDensity());
++        final BlockState defaultBlock = settings.defaultBlock();
++        final LevelChunkSection[] sections = chunk.getSections();
++        final net.minecraft.world.level.chunk.EmptySectionFiller[] fillers = new net.minecraft.world.level.chunk.EmptySectionFiller[sections.length];
++        for (int i = 0; i < sections.length; i++) {
++            fillers[i] = new net.minecraft.world.level.chunk.EmptySectionFiller(sections[i]);
++        }
++
++        try (ScopedDensityBuffer densityBuffer = finalDensity.sampleVolume(volume)) {
++            for (int z = 0; z < volume.sizeZ(); z++) {
++                final int blockZ = volume.blockZ(z);
++
++                for (int x = 0; x < volume.sizeX(); x++) {
++                    final int blockX = volume.blockX(x);
++                    final int column = x | z << 4;
++                    boolean aboveOceanFloor = true;
++                    boolean aboveWorldSurface = true;
++
++                    for (int y = volume.sizeY() - 1; y >= 0; y--) {
++                        final int blockY = volume.blockY(y);
++                        final float density = densityBuffer.get(volume.indexUnchecked(x, y, z));
++                        BlockState state = aquifer.computeSubstance(blockX, blockY, blockZ, density);
++                        if (state == null) {
++                            state = defaultBlock;
++                        }
++
++                        state = this.debugPreliminarySurfaceLevel(noiseChunk, blockX, blockY, blockZ, state);
++                        if (state != AIR) {
++                            fillers[chunk.getSectionIndex(blockY)].set((blockY & 15) << 8 | column, state);
++                            // a heightmap ignores every block more than one below its top block
++                            if (aboveOceanFloor) {
++                                oceanFloor.update(x, blockY, z, state);
++                                aboveOceanFloor = blockY - 1 > oceanFloor.getFirstAvailable(x, z) - 2;
++                            }
++                            if (aboveWorldSurface) {
++                                worldSurface.update(x, blockY, z, state);
++                                aboveWorldSurface = blockY - 1 > worldSurface.getFirstAvailable(x, z) - 2;
++                            }
++                            if (!state.getFluidState().isEmpty() && aquifer.shouldScheduleFluidUpdate()) {
++                                blockPos.set(blockX, blockY, blockZ);
++                                chunk.markPosForPostProcessing(blockPos);
++                            }
++                        }
++                    }
++                }
++            }
++        } finally {
++            for (final net.minecraft.world.level.chunk.EmptySectionFiller filler : fillers) {
++                filler.finish();
++            }
++        }
++    }
++    // Paper end - direct terrain fill
++
+     private void doFill(final NoiseChunk noiseChunk, final ChunkAccess chunk) {
+         Heightmap oceanFloor = chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR_WG);
+         Heightmap worldSurface = chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE_WG);
++        // Paper start - direct terrain fill
++        if (DIRECT_FILL && isUnfilled(chunk, oceanFloor, worldSurface)) {
++            this.fillEmptyChunk(noiseChunk, chunk, oceanFloor, worldSurface);
++            return;
++        }
++        // Paper end - direct terrain fill
+         Aquifer aquifer = noiseChunk.aquifer();
+         BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
+         DensityVolume volume = noiseChunk.volume();
