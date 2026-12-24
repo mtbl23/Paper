@@ -11,8 +11,8 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunkSection;
-import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 
 import java.io.DataOutputStream;
@@ -26,7 +26,7 @@ import java.util.HexFormat;
 import java.util.TreeSet;
 
 /** One short hash per part of the chunk, so a mismatch names what differs. */
-final class Hashes {
+public final class Hashes {
 
     private interface Part {
         void write(DataOutputStream out) throws Exception;
@@ -46,7 +46,7 @@ final class Hashes {
         }
     }
 
-    static String of(final ServerLevel level, final ProtoChunk chunk, final boolean lit) throws Exception {
+    public static String of(final ServerLevel level, final ChunkAccess chunk, final boolean lit) throws Exception {
         final StringBuilder ret = new StringBuilder();
         add(ret, "blocks", out -> {
             for (final LevelChunkSection section : chunk.getSections()) {
@@ -126,7 +126,7 @@ final class Hashes {
         return ret.toString();
     }
 
-    private static void checkCounters(final ProtoChunk chunk, final LevelChunkSection section) {
+    private static void checkCounters(final ChunkAccess chunk, final LevelChunkSection section) {
         int random = 0;
         int special = 0;
         int nonAir = 0;

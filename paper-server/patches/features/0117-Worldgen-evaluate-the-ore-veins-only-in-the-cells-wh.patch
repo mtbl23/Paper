@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:01:57 -0500
+Subject: [PATCH] Worldgen: evaluate the ore veins only in the cells which can
+ have one
+
+Two densities and a richness were written out for every block of every
+chunk, from three interpolated noises, although veins only exist in part
+of the heights and where one of the noises is far from zero. They now use
+the cells of the terrain density: the corners rule out most cells, and the
+noises of the vein shape are only evaluated around the others. The richness
+is only evaluated where there is a vein. Same values, bit for bit.
+
+-Dopt.oreVeinCells.off=true restores the old path.
+-Dopt.oreVeinCells.check=true evaluates every block as before too and
+throws on a difference.
+
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java b/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
+index 4542552f63444a5882202be4ae04c915d17cb4ac..155e0c4ff7fe2d99f851310f9b189e20d35a403e 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
+@@ -102,7 +102,7 @@ public record GradientFunction(Direction.Axis axis, TilingMode tiling, int fromC
+         }
+     }
+ 
+-    public interface GradientSampler extends DensitySampler {
++    private interface GradientSampler extends DensitySampler {
+         static void sampleVolume(final GradientFunction.GradientSampler sampler, final DensityBuffer output, final DensityVolume volume) {
+             switch (sampler.axis()) {
+                 case X:
+diff --git a/net/minecraft/world/level/levelgen/densityfunction/op/DensityCells.java b/net/minecraft/world/level/levelgen/densityfunction/op/DensityCells.java
+index 610542e05fc702ba00c9959200d5b41e758be235..648491976f77a60c836162a4d10c7fe12afd9cad 100644
+--- a/net/minecraft/world/level/levelgen/densityfunction/op/DensityCells.java
++++ b/net/minecraft/world/level/levelgen/densityfunction/op/DensityCells.java
+@@ -149,8 +149,11 @@ public final class DensityCells implements AutoCloseable {
+                 final Node node = this.compile(input);
+                 return node == null ? null : new Clamp(node, min, max);
+             }
++            case SliceFunction.XzSampler slice -> {
++                return new ColumnFunction(slice.input(), slice.x(), slice.z());
++            }
+             case GradientFunction.ClampedSampler gradient when gradient.axis() == Direction.Axis.Y -> {
+-                return new GradientY(gradient);
++                return new ColumnFunction(gradient, this.volume.minBlockX(), this.volume.minBlockZ());
+             }
+             case BinaryFunction.AddSampler(DensitySampler left, DensitySampler right) -> {
+                 return this.compileBinary(BinaryFunction.Type.ADD, left, right);
+@@ -626,35 +629,47 @@ public final class DensityCells implements AutoCloseable {
+         }
+     }
+ 
+-    /** A function of y alone which never turns around. */
+-    private final class GradientY extends Node {
+-        private final GradientFunction.ClampedSampler sampler;
+-
+-        private GradientY(final GradientFunction.ClampedSampler sampler) {
+-            this.sampler = sampler;
+-        }
++    /** A function of y alone: the same values for all columns. */
++    private final class ColumnFunction extends Node {
++        private final DensitySampler input;
++        private final int x;
++        private final int z;
++        private float[] values;
+ 
+-        private float at(final int cellY, final int y) {
+-            return this.sampler.compute(DensityCells.this.volume.minBlockY() + cellY * DensityCells.this.cellSizeY + y);
++        private ColumnFunction(final DensitySampler input, final int x, final int z) {
++            this.input = input;
++            this.x = x;
++            this.z = z;
+         }
+ 
+         @Override
+         protected void prepareCells(final ColumnRanges cells) {
++            if (this.values != null) {
++                return; // for all cells the first time
++            }
++            // the volume of SliceFunction
++            final DensityVolume volume = DensityCells.this.volume;
++            final DensityVolume inputVolume = new DensityVolume(1, volume.sizeY(), 1, this.x, volume.minBlockY(), this.z);
++            final ScopedDensityBuffer buffer = DensityCells.this.acquire(inputVolume);
++            this.input.sampleVolume(DensityCells.this.context, buffer, inputVolume);
++            this.values = buffer.values;
+             this.allocateBounds();
+             for (int cell = 0; cell < this.lower.length; cell++) {
+-                final int cellY = cell % DensityCells.this.cellsY;
+-                final float bottom = this.at(cellY, 0);
+-                final float top = this.at(cellY, DensityCells.this.cellSizeY - 1);
+-                this.lower[cell] = Math.min(bottom, top);
+-                this.upper[cell] = Math.max(bottom, top);
++                final int from = cell % DensityCells.this.cellsY * DensityCells.this.cellSizeY;
++                float min = this.values[from];
++                float max = min;
++                for (int y = from + 1; y < from + DensityCells.this.cellSizeY; y++) {
++                    min = Math.min(min, this.values[y]);
++                    max = Math.max(max, this.values[y]);
++                }
++                this.lower[cell] = min;
++                this.upper[cell] = max;
+             }
+         }
+ 
+         @Override
+         protected void sample(final float[] output, final int cell, final int cellX, final int cellY, final int cellZ, final int x, final int z) {
+-            for (int y = 0; y < DensityCells.this.cellSizeY; y++) {
+-                output[y] = this.at(cellY, y);
+-            }
++            System.arraycopy(this.values, cellY * DensityCells.this.cellSizeY, output, 0, DensityCells.this.cellSizeY);
+         }
+     }
+ 
+diff --git a/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java b/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java
+index 30b368713580b71b718adc5c3321fbe8e70f2cb7..519772dd79c62a57cfe5d2b0d2381f176a4219a9 100644
+--- a/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java
++++ b/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java
+@@ -31,6 +31,7 @@ import net.minecraft.world.level.levelgen.material.rule.OreVeinRule;
+ import net.minecraft.world.level.levelgen.material.rule.RuleEvaluator;
+ import net.minecraft.world.level.levelgen.material.rule.SequenceRule;
+ import net.minecraft.world.level.levelgen.placement.CaveSurface;
++import net.minecraft.world.level.levelgen.densityfunction.op.DensityCells;
+ import org.jspecify.annotations.Nullable;
+ 
+ /**
+@@ -288,31 +289,95 @@ final class FlatMaterialRule implements RuleEvaluator {
+     }
+ 
+     /**
+-     * Same as {@link OreVeinRule#compile}, without a random source for blocks which the first roll already rules out.
++     * Same as {@link OreVeinRule#compile}, without a random source for blocks which the first roll already rules out, and with
++     * densities which are only evaluated in the cells which can have a vein.
+      */
+     private static final class OreVein {
++        private static final boolean CELLS = !Boolean.getBoolean("opt.oreVeinCells.off");
++        private static final boolean CELLS_CHECK = Boolean.getBoolean("opt.oreVeinCells.check");
++
+         private final OreVeinRule rule;
+-        private final MaterialRuleContext.PrefilledDensity density;
+-        private final MaterialRuleContext.PrefilledDensity richness;
++        private final MaterialRuleContext context;
++        private final @Nullable DensityCells densityCells;
++        private final MaterialRuleContext.@Nullable PrefilledDensity density;
++        private final @Nullable DensityCells richnessCells;
++        private final MaterialRuleContext.@Nullable PrefilledDensity richness;
+         private final MaterialRules.DensityGetter fillerGap;
+         private final PositionalRandomFactory randomFactory;
++        // the densities of one column of a cell, for the blocks from sampledIndex on
++        private final float[] sampledDensity = new float[16];
++        private final float[] sampledRichness = new float[16];
++        private int sampledDensityIndex = -1;
++        private int sampledRichnessIndex = -1;
+ 
+         private OreVein(final OreVeinRule rule, final MaterialRuleContext context) {
+             this.rule = rule;
+-            this.density = context.prefillDensity(rule.density());
+-            this.richness = context.prefillDensity(rule.richness());
++            this.context = context;
++            this.densityCells = CELLS ? context.densityCells(rule.density(), null) : null;
++            this.richnessCells = this.densityCells == null ? null : context.densityCells(rule.richness(), this.densityCells.notOpen());
++            this.density = this.densityCells == null || CELLS_CHECK ? context.prefillDensity(rule.density()) : null;
++            this.richness = this.richnessCells == null || CELLS_CHECK ? context.prefillDensity(rule.richness()) : null;
+             this.fillerGap = context.getDensitiesInChunk(rule.fillerGap(), false);
+             this.randomFactory = context.getOrCreateRandomFactory(Identifier.withDefaultNamespace("ore"));
+         }
+ 
++        private float density(final int blockX, final int blockZ, final int densityIndex) {
++            final DensityCells cells = this.densityCells;
++            if (cells == null) {
++                return this.density.get(densityIndex);
++            }
++            if (densityIndex == -1) {
++                return this.context.sampleDensity(this.rule.density());
++            }
++            final int y = this.context.relativeDensityY();
++            final int inCell = y & cells.cellSizeY() - 1;
++            float ret = -1.0F;
++            if (cells.type(blockX & 15, y / cells.cellSizeY(), blockZ & 15) != DensityCells.OPEN) {
++                if (this.sampledDensityIndex != densityIndex - inCell) {
++                    this.sampledDensityIndex = densityIndex - inCell;
++                    cells.sample(this.sampledDensity, blockX & 15, y / cells.cellSizeY(), blockZ & 15);
++                }
++                ret = this.sampledDensity[inCell];
++            }
++            if (CELLS_CHECK) {
++                final float expected = this.density.get(densityIndex);
++                if (expected > 0.0F ? ret != expected : ret > 0.0F) {
++                    throw new IllegalStateException("Ore vein density mismatch at " + blockX + ", " + blockZ + ": expected " + expected + ", got " + ret);
++                }
++            }
++            return ret;
++        }
++
++        /** Only for a block which has a density above zero. */
++        private float richness(final int blockX, final int blockZ, final int densityIndex) {
++            final DensityCells cells = this.richnessCells;
++            if (cells == null) {
++                return this.richness.get(densityIndex);
++            }
++            if (densityIndex == -1) {
++                return this.context.sampleDensity(this.rule.richness());
++            }
++            final int y = this.context.relativeDensityY();
++            final int inCell = y & cells.cellSizeY() - 1;
++            if (this.sampledRichnessIndex != densityIndex - inCell) {
++                this.sampledRichnessIndex = densityIndex - inCell;
++                cells.sample(this.sampledRichness, blockX & 15, y / cells.cellSizeY(), blockZ & 15);
++            }
++            final float ret = this.sampledRichness[inCell];
++            if (CELLS_CHECK && ret != this.richness.get(densityIndex)) {
++                throw new IllegalStateException("Ore vein richness mismatch at " + blockX + ", " + blockZ);
++            }
++            return ret;
++        }
++
+         private @Nullable BlockState apply(final int blockX, final int blockY, final int blockZ, final int densityIndex) {
+-            final float density = this.density.get(densityIndex);
++            final float density = this.density(blockX, blockZ, densityIndex);
+             if (density <= 0.0F || this.randomFactory.firstFloatAt(blockX, blockY, blockZ) > density) {
+                 return null;
+             }
+             final RandomSource random = this.randomFactory.at(blockX, blockY, blockZ);
+             random.nextFloat(); // the roll above
+-            final float richness = this.richness.get(densityIndex);
++            final float richness = this.richness(blockX, blockZ, densityIndex);
+             if (random.nextFloat() < richness && this.fillerGap.get() < 0.0F) {
+                 return random.nextFloat() < this.rule.rawOreChance() ? this.rule.rawOreBlock() : this.rule.oreBlock();
+             }
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+index efb09401e2b706f9a642ccbce45b93a08e89b396..e51fe8024841c6f3e14cace6434d7c2c1a48e0c1 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+@@ -241,6 +241,45 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+         return new PrefilledDensity(sampler, buffer);
+     }
+ 
++    // The cells of the densities, which live as long as the context; null if there are none for the function.
++    private final java.util.List<net.minecraft.world.level.levelgen.densityfunction.op.DensityCells> densityCells = new java.util.ArrayList<>();
++
++    /**
++     * For densities of which the exact value only matters where it is above zero.
++     *
++     * @param cells the cells which will be looked at, all if null
++     */
++    net.minecraft.world.level.levelgen.densityfunction.op.@Nullable DensityCells densityCells(
++        final DensityFunction function, final net.minecraft.world.level.levelgen.densityfunction.@Nullable ColumnRanges cells
++    ) {
++        final DensityVolume volume = this.expectedVolume;
++        if (volume.sizeX() != 16 || volume.sizeZ() != 16 || (volume.minBlockX() & 15) != 0 || (volume.minBlockZ() & 15) != 0) {
++            return null; // not a chunk
++        }
++        final net.minecraft.world.level.levelgen.densityfunction.op.DensityCells ret =
++            net.minecraft.world.level.levelgen.densityfunction.op.DensityCells.create(this.densitySamplers.get(function), volume, Integer.MIN_VALUE, cells);
++        if (ret != null) {
++            this.densityCells.add(ret);
++        }
++        return ret;
++    }
++
++    void closeDensityCells() {
++        for (final net.minecraft.world.level.levelgen.densityfunction.op.DensityCells cells : this.densityCells) {
++            cells.close();
++        }
++        this.densityCells.clear();
++    }
++
++    /** The value for the current block, evaluated on its own. */
++    float sampleDensity(final DensityFunction function) {
++        return this.densitySamplers.sampleValue(function, this.blockX, this.blockY, this.blockZ);
++    }
++
++    int relativeDensityY() {
++        return this.blockY - this.expectedVolume.minBlockY();
++    }
++
+     /**
+      * The index of the current block in a prefilled density, or -1.
+      */
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+index 269f156bc4c8163d4f59b1aebc629cb5fc4032d0..1a7792acae4f36f9598e992d38bef0543c284d94 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialSystem.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+@@ -214,6 +214,7 @@ public class MaterialSystem {
+                 }
+             }
+         }
++        context.closeDensityCells();
+         BUFFERS_FOR_BUILD_SURFACE.get().release(); // Paper - optimise chunk generation
+     }
+ 

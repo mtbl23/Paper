@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:33:31 -0500
+Subject: [PATCH] Chunks: count the blocks of a loaded section by long
+
+Every loaded section counts its blocks for each state, one block at a
+time. Equal longs in a row, which most of the terrain is made of, are now
+counted once. The positions, which are only needed for randomly ticking
+blocks, are found by comparing all values of a long at once. The list of
+ticking blocks keeps its order.
+
+-Dopt.countLongs.off=true restores the old path.
+-Dopt.countLongs.check=true runs both and throws on a difference.
+
+diff --git a/net/minecraft/util/SimpleBitStorage.java b/net/minecraft/util/SimpleBitStorage.java
+index bc48900cc4aa557852a9279649aac4e336f32007..792cd413c2b8d9e617687738507902c30077e791 100644
+--- a/net/minecraft/util/SimpleBitStorage.java
++++ b/net/minecraft/util/SimpleBitStorage.java
+@@ -413,9 +413,132 @@ public class SimpleBitStorage implements BitStorage {
+         return new SimpleBitStorage(this.bits, this.size, (long[])this.data.clone());
+     }
+ 
+-    // Paper start - block counting
++    // Paper start - count the blocks of a section by long
++    private static final boolean COUNT_LONGS = !Boolean.getBoolean("opt.countLongs.off");
++    private static final boolean COUNT_LONGS_CHECK = Boolean.getBoolean("opt.countLongs.check");
++
++    /** Counts all values. Equal longs in a row, which is most of the terrain, are counted once. */
++    private int[] countValues() {
++        final int bits = this.bits;
++        final int valuesPerLong = this.valuesPerLong;
++        final long mask = this.mask;
++        final int[] counts = new int[1 << bits];
++        final int fullLongs = this.size / valuesPerLong;
++        for (int i = 0; i < fullLongs;) {
++            final long first = this.data[i];
++            int same = 1;
++            while (i + same < fullLongs && this.data[i + same] == first) {
++                ++same;
++            }
++            i += same;
++            long value = first;
++            for (int li = 0; li < valuesPerLong; ++li) {
++                counts[(int)(value & mask)] += same;
++                value >>>= bits;
++            }
++        }
++        for (int index = fullLongs * valuesPerLong; index < this.size; ++index) {
++            ++counts[this.get(index)];
++        }
++        return counts;
++    }
++
++    /** Where the value is, in order. */
++    private it.unimi.dsi.fastutil.shorts.ShortArrayList findValue(final int id, final int count) {
++        final int bits = this.bits;
++        final int valuesPerLong = this.valuesPerLong;
++        long ones = 0L; // the lowest bit of every value
++        for (int li = 0; li < valuesPerLong; ++li) {
++            ones |= 1L << li * bits;
++        }
++        final long pattern = ones * id;
++        final short[] ret = new short[count];
++        int found = 0;
++        for (int i = 0; found < count; ++i) {
++            final long difference = this.data[i] ^ pattern;
++            long different = difference;
++            for (int bit = 1; bit < bits; ++bit) {
++                different |= difference >>> bit;
++            }
++            for (long equal = ~different & ones; equal != 0L && found < count; equal &= equal - 1L) { // the last long can have values after the end
++                ret[found++] = (short)(i * valuesPerLong + Long.numberOfTrailingZeros(equal) / bits);
++            }
++        }
++        return it.unimi.dsi.fastutil.shorts.ShortArrayList.wrap(ret);
++    }
++
++    /** The order of the entries only matters for those with coordinates, which are in the order of the first one. */
++    private java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> countBlocksByLong(final net.minecraft.world.level.chunk.Palette<net.minecraft.world.level.block.state.BlockState> palette) {
++        final int[] counts = this.countValues();
++        final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> ret = new java.util.ArrayList<>();
++        int ticking = 0;
++        for (int id = 0; id < counts.length; ++id) {
++            final int count = counts[id];
++            if (count == 0) {
++                continue;
++            }
++            final net.minecraft.world.level.block.state.BlockState state = palette.valueFor(id);
++            if (!state.isRandomlyTicking()) {
++                ret.add(new ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry(count, state, null));
++                continue;
++            }
++            final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry entry =
++                new ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry(count, state, this.findValue(id, count));
++            int to = ticking++;
++            while (to > 0 && ret.get(to - 1).coords.getShort(0) > entry.coords.getShort(0)) {
++                --to;
++            }
++            ret.add(to, entry); // the ticking ones first
++        }
++        return ret;
++    }
++
++    private static void checkCounts(
++        final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> expected,
++        final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> actual
++    ) {
++        final java.util.Map<net.minecraft.world.level.block.state.BlockState, Integer> expectedCounts = new java.util.IdentityHashMap<>();
++        final java.util.Map<net.minecraft.world.level.block.state.BlockState, Integer> actualCounts = new java.util.IdentityHashMap<>();
++        final java.util.List<Object> expectedTicking = new java.util.ArrayList<>();
++        final java.util.List<Object> actualTicking = new java.util.ArrayList<>();
++        for (final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry entry : expected) {
++            expectedCounts.merge(entry.state, entry.count, Integer::sum);
++            if (entry.coords != null) {
++                expectedTicking.add(entry.state);
++                expectedTicking.add(entry.coords);
++            }
++        }
++        for (final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry entry : actual) {
++            actualCounts.merge(entry.state, entry.count, Integer::sum);
++            if (entry.coords != null) {
++                actualTicking.add(entry.state);
++                actualTicking.add(entry.coords);
++            }
++        }
++        boolean same = expectedCounts.size() == actualCounts.size() && expectedTicking.equals(actualTicking);
++        for (final java.util.Map.Entry<net.minecraft.world.level.block.state.BlockState, Integer> entry : expectedCounts.entrySet()) {
++            same &= entry.getValue().equals(actualCounts.get(entry.getKey()));
++        }
++        if (!same) {
++            throw new IllegalStateException("Block count mismatch: expected " + expectedCounts + ", got " + actualCounts);
++        }
++    }
++
+     @Override
+     public final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> moonrise$countBlocks(final net.minecraft.world.level.chunk.Palette<net.minecraft.world.level.block.state.BlockState> palette) {
++        if (!COUNT_LONGS || this.bits > 6) {
++            return this.countBlocksOneByOne(palette);
++        }
++        final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> ret = this.countBlocksByLong(palette);
++        if (COUNT_LONGS_CHECK) {
++            checkCounts(this.countBlocksOneByOne(palette), ret);
++        }
++        return ret;
++    }
++    // Paper end - count the blocks of a section by long
++
++    // Paper start - block counting
++    private java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> countBlocksOneByOne(final net.minecraft.world.level.chunk.Palette<net.minecraft.world.level.block.state.BlockState> palette) {
+         final int valuesPerLong = this.valuesPerLong;
+         final int bits = this.bits;
+         final long mask = (1L << bits) - 1L;

@@ -1,0 +1,4 @@
+name: chunkload
+version: '1'
+main: lab.chunkload.ChunkLoadPlugin
+api-version: '26.3'
