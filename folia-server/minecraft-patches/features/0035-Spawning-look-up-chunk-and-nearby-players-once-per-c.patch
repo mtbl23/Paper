@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:42:57 -0500
+Subject: [PATCH] Spawning: look up chunk and nearby players once per chunk
+ when counting mobs
+
+The count at the start of the tick looks up the chunk of every mob and the
+players near it. Both are remembered for the chunks of the last mobs, not
+only for the one before. Same counts, per player and in total.
+
+-Dopt.spawnCountByChunk.off=true restores the old path.
+-Dopt.spawnCountByChunk.check=true looks both up for every mob and throws
+on a difference.
+
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index ac5449fa13ac1b44c46ca806ee93708ac2a4388f..f7277f5807ae11d335d2309108d07c20ad8a7197 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -89,6 +89,10 @@ public final class NaturalSpawner {
+         final boolean countAllMobsForSpawning = level.paperConfig().entities.spawning.countAllMobsForSpawning;
+         long lastChunkKey = Long.MIN_VALUE;
+         LevelChunk lastChunk = null;
++        // Spawn count by chunk start
++        final boolean countByChunk = COUNT_BY_CHUNK && countMobs && localMobCapCalculator == null && level.paperConfig().entities.spawning.perPlayerMobSpawns;
++        final CountedChunks countedChunks = countByChunk ? new CountedChunks(level, chunkGetter) : null;
++        // Spawn count by chunk end
+ 
+         for (Entity entity : entities) {
+             if (!(entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence()))) {
+@@ -103,6 +107,25 @@ public final class NaturalSpawner {
+                     // Paper end - Only count natural spawns
+                     BlockPos pos = entity.blockPosition();
+                     final long chunkKey = ChunkPos.pack(pos);
++                    // Spawn count by chunk start
++                    if (countByChunk) {
++                        final int slot = countedChunks.find(chunkKey);
++                        if (countedChunks.loaded[slot]) {
++                            final MobSpawnSettings.MobSpawnCost mobSpawnCost = getNaturalMobSpawnCost(level, pos, entity.getType());
++                            if (mobSpawnCost != null) {
++                                spawnPotential.addCharge(pos, mobSpawnCost.charge());
++                            }
++
++                            final int index = category.ordinal();
++                            categoryCounts[index]++;
++                            final net.minecraft.server.level.ServerPlayer[] players = countedChunks.players[slot];
++                            for (int i = 0, count = countedChunks.playerCounts[slot]; i < count; i++) {
++                                ++players[i].mobCounts[index];
++                            }
++                        }
++                        continue;
++                    }
++                    // Spawn count by chunk end
+                     final LevelChunk chunk;
+                     if (chunkKey == lastChunkKey) {
+                         chunk = lastChunk;
+@@ -142,6 +165,54 @@ public final class NaturalSpawner {
+         return new NaturalSpawner.SpawnState(spawnableChunkCount, mobCounts, spawnPotential, localMobCapCalculator);
+     }
+ 
++    // Spawn count by chunk start - remembers for the chunks of the last mobs whether they are loaded and which players are near.
++    // Mobs stand together in farms and herds but are not next to each other in the entity list. Neither answer changes while the mobs are counted.
++    private static final boolean COUNT_BY_CHUNK = !Boolean.getBoolean("opt.spawnCountByChunk.off");
++    private static final boolean COUNT_BY_CHUNK_CHECK = Boolean.getBoolean("opt.spawnCountByChunk.check");
++
++    private static final class CountedChunks {
++        private static final int SLOTS = 512; // power of two
++
++        private final ServerLevel level;
++        private final NaturalSpawner.ChunkGetter chunkGetter;
++        private final long[] keys = new long[SLOTS];
++        private final boolean[] known = new boolean[SLOTS];
++        private final boolean[] loaded = new boolean[SLOTS];
++        private final int[] playerCounts = new int[SLOTS];
++        private final net.minecraft.server.level.ServerPlayer[][] players = new net.minecraft.server.level.ServerPlayer[SLOTS][];
++
++        private CountedChunks(final ServerLevel level, final NaturalSpawner.ChunkGetter chunkGetter) {
++            this.level = level;
++            this.chunkGetter = chunkGetter;
++        }
++
++        private int find(final long chunkKey) {
++            final int slot = (int)((chunkKey * 0x9E3779B97F4A7C15L) >>> 55);
++            if (!this.known[slot] || this.keys[slot] != chunkKey) {
++                this.known[slot] = true;
++                this.keys[slot] = chunkKey;
++                this.loaded[slot] = this.chunkGetter.get(chunkKey) != null;
++                final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> near = this.near(chunkKey);
++                this.playerCounts[slot] = near == null ? 0 : near.size();
++                this.players[slot] = near == null ? null : near.getRawDataUnchecked();
++            } else if (COUNT_BY_CHUNK_CHECK) {
++                final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> near = this.near(chunkKey);
++                io.papermc.paper.optcheck.OptCheck.count("spawnCountByChunk");
++                if (this.loaded[slot] != (this.chunkGetter.get(chunkKey) != null)
++                    || this.playerCounts[slot] != (near == null ? 0 : near.size())
++                    || near != null && this.players[slot] != near.getRawDataUnchecked()) {
++                    io.papermc.paper.optcheck.OptCheck.fail("spawnCountByChunk", "chunk or players changed while counting mobs");
++                }
++            }
++            return slot;
++        }
++
++        private ca.spottedleaf.moonrise.common.list.@Nullable ReferenceList<net.minecraft.server.level.ServerPlayer> near(final long chunkKey) {
++            return this.level.moonrise$getNearbyPlayers().getPlayersByChunk(ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey), ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE);
++        }
++    }
++    // Spawn count by chunk end
++
+     // Leaf port start - see EnvironmentAttributeSystem#mayHaveNaturalMobSpawnCost
+     private static MobSpawnSettings.@Nullable MobSpawnCost getNaturalMobSpawnCost(final Level level, final BlockPos pos, final EntityType<?> type) {
+         net.minecraft.world.attribute.EnvironmentAttributeSystem attributes = level.environmentAttributes();

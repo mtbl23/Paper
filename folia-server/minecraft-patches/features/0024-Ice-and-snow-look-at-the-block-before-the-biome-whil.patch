@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:37:44 -0500
+Subject: [PATCH] Ice and snow: look at the block before the biome while it
+ does not rain
+
+Without rain the only thing that can happen is that a water block freezes. Finding the biome of a position reads up to eight biome cells.
+
+-Dopt.precipitationBlockFirst.off=true restores the old order, -Dopt.precipitationBlockFirst.check=true looks at the biome as well and throws if
+a block would have frozen.
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 2431db925d0238c494002e2fe5dff78c13779c09..07f8b809009be7d26fe3e508b1504364f5693baa 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1207,10 +1207,27 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         profiler.pop();
+     }
+ 
++    // Ice and snow: without rain only a water block can change, so look at the block before the much more expensive biome
++    private static final boolean PRECIPITATION_BLOCK_FIRST = !Boolean.getBoolean("opt.precipitationBlockFirst.off");
++    private static final boolean PRECIPITATION_BLOCK_FIRST_CHECK = Boolean.getBoolean("opt.precipitationBlockFirst.check");
++
+     @VisibleForTesting
+     public void tickPrecipitation(final BlockPos pos) {
+         BlockPos topPos = this.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos);
+         BlockPos belowPos = topPos.below();
++        if (PRECIPITATION_BLOCK_FIRST && !this.isRaining()) {
++            // the same test as in Biome#shouldFreeze
++            final BlockState surface = this.getBlockState(belowPos);
++            if (!(surface.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) || !surface.getFluidState().is(net.minecraft.world.level.material.Fluids.WATER)) {
++                if (PRECIPITATION_BLOCK_FIRST_CHECK) {
++                    io.papermc.paper.optcheck.OptCheck.count("precipitationBlockFirst");
++                    if (this.getBiome(topPos).value().shouldFreeze(this, belowPos)) {
++                        io.papermc.paper.optcheck.OptCheck.fail("precipitationBlockFirst", "skipped a freezing block at " + belowPos);
++                    }
++                }
++                return;
++            }
++        }
+         Biome biome = this.getBiome(topPos).value();
+         if (biome.shouldFreeze(this, belowPos)) {
+             org.bukkit.craftbukkit.event.CraftEventFactory.handleBlockFormEvent(this, belowPos, Blocks.ICE.defaultBlockState(), Block.UPDATE_ALL, null); // CraftBukkit

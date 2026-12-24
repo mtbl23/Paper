@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:23:27 -0500
+Subject: [PATCH] Spawning chunk scan: mark the area of each player once
+ instead of testing every chunk
+
+For every ticking chunk the scan followed chunk, holder, chunk data, nearby
+player list, player and event, and computed the range again. Each player's
+event radius, position and game mode are now read once per tick to mark the
+chunks in range, and the ticking chunks are filtered against that set in their
+usual order, so the result and the order are the same.
+
+The tracked square of a player (8 chunks) stays an extra condition, as before,
+because a plugin can raise the event radius beyond it. With few chunks per
+player (crowded in one spot) the old per chunk test is cheaper and still used.
+
+-Dopt.spawnScan.off=true restores the old scan, -Dopt.spawnScan.check=true
+runs both and compares.
+
+Region threading: the set of chunks belongs to the region.
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 69770538f68fb2aa3abc181993ac8ff1c8d78ecd..1b7ec1683fc18890f8a1ba71a4fc9ceb637b2011 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -126,6 +126,47 @@ public final class NearbyPlayers {
+         players[NearbyMapType.SPAWN_RANGE.ordinal()].update(chunk.x(), chunk.z(), ChunkTickConstants.PLAYER_SPAWN_TRACK_RANGE); // Moonrise - chunk tick iteration
+     }
+ 
++    // Spawning chunk scan start
++    public int getPlayerCount() {
++        return this.players.size();
++    }
++
++    /**
++     * Adds the key of every chunk that has a player close enough for natural spawning. Gives the same answer as testing
++     * the SPAWN_RANGE list of each chunk: a player is in that list exactly for the chunks of its tracked square, so a
++     * spawn radius raised by a plugin beyond the tracked range stays limited to that square.
++     */
++    public void addChunksInSpawnRange(final it.unimi.dsi.fastutil.longs.LongOpenHashSet output) {
++        for (final it.unimi.dsi.fastutil.objects.ObjectIterator<it.unimi.dsi.fastutil.objects.Reference2ReferenceMap.Entry<ServerPlayer, TrackedPlayer[]>> iterator = this.players.reference2ReferenceEntrySet().fastIterator(); iterator.hasNext();) {
++            final it.unimi.dsi.fastutil.objects.Reference2ReferenceMap.Entry<ServerPlayer, TrackedPlayer[]> entry = iterator.next();
++            final ServerPlayer player = entry.getKey();
++            final com.destroystokyo.paper.event.entity.PlayerNaturallySpawnCreaturesEvent event = player.playerNaturallySpawnedEvent;
++            if (event == null || event.isCancelled() || player.isSpectator()) {
++                continue;
++            }
++
++            final double blockRange = (double)((event.getSpawnRadius() << 4) * (event.getSpawnRadius() << 4));
++            final double playerX = player.position().x;
++            final double playerZ = player.position().z;
++
++            final TrackedPlayer tracked = entry.getValue()[NearbyMapType.SPAWN_RANGE.ordinal()];
++            final int distance = tracked.getLastDistance();
++            final int maxX = tracked.getLastChunkX() + distance;
++            final int maxZ = tracked.getLastChunkZ() + distance;
++            for (int chunkX = tracked.getLastChunkX() - distance; chunkX <= maxX; ++chunkX) {
++                // same arithmetic as ChunkMap#euclideanDistanceSquared
++                final double distanceX = (double)net.minecraft.core.SectionPos.sectionToBlockCoord(chunkX, 8) - playerX;
++                for (int chunkZ = tracked.getLastChunkZ() - distance; chunkZ <= maxZ; ++chunkZ) {
++                    final double distanceZ = (double)net.minecraft.core.SectionPos.sectionToBlockCoord(chunkZ, 8) - playerZ;
++                    if (distanceX * distanceX + distanceZ * distanceZ < blockRange) {
++                        output.add(CoordinateUtils.getChunkKey(chunkX, chunkZ));
++                    }
++                }
++            }
++        }
++    }
++    // Spawning chunk scan end
++
+     public TrackedChunk getChunk(final ChunkPos pos) {
+         return this.byChunk.get(CoordinateUtils.getChunkKey(pos));
+     }
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index f5601ee683c9daef74ab34c96b70d990ac6cf534..43c088bf9500ce48910e0746dbcfcba3a5a8651a 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -743,6 +743,41 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     }
+     // Paper end - optimise chunk tick iteration
+ 
++    // Spawning chunk scan start
++    private static final boolean SPAWN_SCAN = !Boolean.getBoolean("opt.spawnScan.off");
++    private static final boolean SPAWN_SCAN_CHECK = Boolean.getBoolean("opt.spawnScan.check");
++    // Below this many ticking chunks per player the old scan is used, marking areas would be more work (estimate, not tuned)
++    private static final int SPAWN_SCAN_MIN_CHUNKS_PER_PLAYER = Integer.getInteger("opt.spawnScan.minChunksPerPlayer", 16);
++
++    // Marks the chunks in range of each player of the region once, then walks the ticking chunks of the region in their usual order
++    private void collectSpawningChunksByPlayer(final LevelChunk[] raw, final int size, final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers, final List<LevelChunk> output) {
++        final it.unimi.dsi.fastutil.longs.LongOpenHashSet inRange = this.level.getCurrentWorldData().naturalSpawnScratch.chunksInRange;
++        inRange.clear();
++        nearbyPlayers.addChunksInSpawnRange(inRange);
++
++        final int outputStart = output.size();
++        for (int i = 0; i < size; ++i) {
++            final LevelChunk levelChunk = raw[i];
++            if (inRange.contains(levelChunk.coordinateKey)) {
++                output.add(levelChunk);
++            }
++        }
++
++        if (SPAWN_SCAN_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("spawnScan");
++            int index = outputStart;
++            for (int i = 0; i < size; ++i) {
++                if (this.isChunkNearPlayer(this, raw[i].getPos(), raw[i]) && (index >= output.size() || output.get(index++) != raw[i])) {
++                    io.papermc.paper.optcheck.OptCheck.fail("spawnScan", "misses " + raw[i].getPos());
++                }
++            }
++            if (index != output.size()) {
++                io.papermc.paper.optcheck.OptCheck.fail("spawnScan", "has extra chunk " + output.get(index).getPos());
++            }
++        }
++    }
++    // Spawning chunk scan end
++
+     public void collectSpawningChunks(final List<LevelChunk> output) {
+         // Paper start - optimise chunk tick iteration
+         final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.level.chunk.LevelChunk> tickingChunks = this.level.getCurrentWorldData().getEntityTickingChunks(); // Folia - region threading
+@@ -751,6 +786,15 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         final int size = tickingChunks.size();
+ 
+         Objects.checkFromToIndex(0, size, raw.length);
++        // Spawning chunk scan start
++        if (SPAWN_SCAN) {
++            final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = this.level.moonrise$getNearbyPlayers();
++            if (size >= nearbyPlayers.getPlayerCount() * SPAWN_SCAN_MIN_CHUNKS_PER_PLAYER) {
++                this.collectSpawningChunksByPlayer(raw, size, nearbyPlayers, output);
++                return;
++            }
++        }
++        // Spawning chunk scan end
+         for (int i = 0; i < size; ++i) {
+             final LevelChunk levelChunk = raw[i];
+ 
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 4b9b748fc74d3e9f8c94feaf31d0b9b920f3cca3..01cad090d3aaa2b42beb3e665c5a74c6a1704359 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -192,6 +192,7 @@ public final class NaturalSpawner {
+     public static final class RegionScratch {
+         private final int[] headroom = new int[MobCategory.values().length];
+         private final int[] limits = new int[MobCategory.values().length];
++        public final it.unimi.dsi.fastutil.longs.LongOpenHashSet chunksInRange = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(); // only within one scan for spawning chunks
+     }
+ 
+     public static void spawnForChunk(

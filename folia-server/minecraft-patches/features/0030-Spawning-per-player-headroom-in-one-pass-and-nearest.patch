@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 14:30:01 -0500
+Subject: [PATCH] Spawning: per player headroom in one pass and nearest player
+ without a predicate (exact)
+
+The per player mob cap headroom of all categories is computed in one pass over
+the nearby players instead of one pass per category (a spawn only changes the
+counts of its own category). The nearest player lookup tests spectators only for
+a player that would become the nearest. Behaviour: identical.
+
+Region threading: the arrays belong to the region and the nearest player is looked for among the players of the region.
+-Dopt.spawnHeadroom.check=true counts per category as before and compares.
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 2b6f2254b0ffbd592f35039e44fb2c161f6255ae..d631f536732d73a0f3e2af3dbb0474777555eb03 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -420,6 +420,7 @@ public final class RegionizedWorldData {
+     public java.util.ArrayDeque<net.minecraft.world.level.block.RedstoneTorchBlock.Toggle> redstoneUpdateInfos;
+ 
+     // Mob spawning
++    public final NaturalSpawner.RegionScratch naturalSpawnScratch = new NaturalSpawner.RegionScratch();
+     public final ca.spottedleaf.moonrise.common.misc.PositionCountingAreaMap<ServerPlayer> spawnChunkTracker = new ca.spottedleaf.moonrise.common.misc.PositionCountingAreaMap<>();
+     public int catSpawnerNextTick = 0;
+     public int patrolSpawnerNextTick = 0;
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 3dea274af4431fee28b2e5afc7b2d65f4d182613..4b9b748fc74d3e9f8c94feaf31d0b9b920f3cca3 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -182,6 +182,18 @@ public final class NaturalSpawner {
+         return spawningCategories;
+     }
+ 
++    private static final boolean HEADROOM_CHECK = Boolean.getBoolean("opt.spawnHeadroom.check");
++
++    /**
++     * Arrays that the spawner fills and reads again while it works on one chunk. Every region has its own ones, in its RegionizedWorldData, so
++     * two regions that spawn at the same time do not see each other's values. What is in them is never used for the next chunk, so nothing has
++     * to be done with them when regions merge or split.
++     */
++    public static final class RegionScratch {
++        private final int[] headroom = new int[MobCategory.values().length];
++        private final int[] limits = new int[MobCategory.values().length];
++    }
++
+     public static void spawnForChunk(
+         final ServerLevel level, final LevelChunk chunk, final NaturalSpawner.SpawnState state, final List<MobCategory> spawningCategories
+     ) {
+@@ -204,22 +216,50 @@ public final class NaturalSpawner {
+         }
+         // Leaf port end
+ 
++        // Spawn rework: the per player headroom of every category in one pass over the nearby players (a spawn of one category only changes the counts of that category,
++        // so the headroom of the categories after it is the same as when read one category at a time), instead of one pass per category
++        final RegionScratch scratch = level.getCurrentWorldData().naturalSpawnScratch;
++        final int[] headroom = scratch.headroom;
++        if (perPlayerMobSpawns && inRangePlayers != null && inRangeCount > 0) {
++            final int categoryCount = spawningCategories.size();
++            final int[] limits = scratch.limits;
++            for (int c = 0; c < categoryCount; c++) {
++                final MobCategory category = spawningCategories.get(c);
++                limits[c] = state.spawnLimit(level, category);
++                headroom[c] = Integer.MAX_VALUE;
++            }
++            for (int k = 0; k < inRangeCount; k++) {
++                final net.minecraft.server.level.ServerPlayer player = inRangePlayers[k];
++                final int[] mobCounts = player.mobCounts;
++                final int[] backoffCounts = player.mobBackoffCounts;
++                for (int c = 0; c < categoryCount; c++) {
++                    final int ordinal = spawningCategories.get(c).ordinal();
++                    final int diff = limits[c] - (mobCounts[ordinal] + backoffCounts[ordinal]);
++                    if (diff < headroom[c]) {
++                        headroom[c] = diff;
++                    }
++                }
++            }
++        }
++
++        int categoryIndex = -1;
+         for (MobCategory mobCategory : spawningCategories) {
++            categoryIndex++;
+             // Paper start - Optional per player mob spawns
+             final boolean canSpawn;
+             int maxSpawns = Integer.MAX_VALUE;
+             if (perPlayerMobSpawns) {
+-                // Copied from getFilteredSpawningCategories
+-                int limit = state.spawnLimit(level, mobCategory); // Leaf port - per tick cache of the Bukkit spawn limit
+-
+-                // Apply per-player limit
+-                int minDiff = Integer.MAX_VALUE;
+-                if (inRangePlayers != null) {
+-                    for (int k = 0, len = inRangeCount; k < len; k++) {
+-                        minDiff = Math.min(limit - chunkMap.getMobCountNear(inRangePlayers[k], mobCategory), minDiff);
++                final int minDiff = inRangePlayers == null || inRangeCount == 0 ? Integer.MAX_VALUE : headroom[categoryIndex];
++                if (HEADROOM_CHECK) {
++                    int expected = Integer.MAX_VALUE;
++                    for (int k = 0; k < inRangeCount; k++) {
++                        expected = Math.min(state.spawnLimit(level, mobCategory) - chunkMap.getMobCountNear(inRangePlayers[k], mobCategory), expected);
++                    }
++                    io.papermc.paper.optcheck.OptCheck.count("spawnHeadroom");
++                    if (expected != minDiff) {
++                        io.papermc.paper.optcheck.OptCheck.fail("spawnHeadroom", mobCategory + " at " + chunk.getPos() + " has " + minDiff + " instead of " + expected);
+                     }
+                 }
+-
+                 maxSpawns = (minDiff == Integer.MAX_VALUE) ? 0 : minDiff;
+                 canSpawn = maxSpawns > 0;
+             } else {
+@@ -342,7 +382,7 @@ public final class NaturalSpawner {
+                     pos.set(x, yStart, z);
+                     double xx = x + 0.5;
+                     double zz = z + 0.5;
+-                    Player nearestPlayer = level.getNearestPlayer(xx, yStart, zz, -1.0, false);
++                    Player nearestPlayer = nearestNonSpectatorPlayer(level, xx, yStart, zz); // spawn rework - same result as level.getNearestPlayer(xx, yStart, zz, -1.0, false)
+                     if (nearestPlayer != null) {
+                         double nearestPlayerDistanceSqr = nearestPlayer.distanceToSqr(xx, yStart, zz);
+                         if (((origin != null && (x >> 4) == originX && (z >> 4) == originZ) ? level.getWorldBorder().isWithinBounds(pos) : level.isLoadedAndInBounds(pos)) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn
+@@ -412,6 +452,23 @@ public final class NaturalSpawner {
+         }
+     }
+ 
++    // Same player as EntityGetter.getNearestPlayer(x, y, z, -1.0, NO_SPECTATORS) (first of equal distances wins), but the spectator test only runs for a player that would be the new best
++    private static @Nullable Player nearestNonSpectatorPlayer(final ServerLevel level, final double x, final double y, final double z) {
++        double best = -1.0;
++        Player result = null;
++        final List<net.minecraft.server.level.ServerPlayer> players = level.getLocalPlayers(); // of this region, like level.getNearestPlayer
++        for (int i = 0, size = players.size(); i < size; i++) {
++            final net.minecraft.server.level.ServerPlayer player = players.get(i);
++            final double dist = player.distanceToSqr(x, y, z);
++            if ((best == -1.0 || dist < best) && !player.isSpectator()) {
++                best = dist;
++                result = player;
++            }
++        }
++
++        return result;
++    }
++
+     private static boolean isRightDistanceToPlayerAndSpawnPoint(
+         final ServerLevel level, final ChunkAccess chunk, final BlockPos.MutableBlockPos pos, final double nearestPlayerDistanceSqr
+     ) {

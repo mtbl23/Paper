@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:33:58 -0500
+Subject: [PATCH] Spawning: skip categories no biome or structure in reach has
+ mobs for
+
+On a world with 18 spread out players 96% of the mob picks came from an
+empty list, mostly axolotls outside lush caves and fish on land. The
+categories with a non-empty list in the 5x5 chunks a pick can reach are
+cached per chunk. Attempts for other categories are not started. They
+always ended before any event.
+
+Every spawn keeps its odds, the level random draws fewer numbers.
+
+-Dopt.spawnBiomeMask.off=true restores the old path.
+-Dopt.spawnBiomeMask.check=true runs the skipped attempts and throws if
+one finds a mob.
+
+Region threading: the cached results belong to the chunk, use the time of its region and move with it when regions merge.
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index d631f536732d73a0f3e2af3dbb0474777555eb03..96f11e10b7cb37b3d4cb5077c4c5777802c81641 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -134,7 +134,9 @@ public final class RegionizedWorldData {
+                 into.tickingChunks.add(iterator.next());
+             }
+             for (final Iterator<LevelChunk> iterator = from.chunks.iterator(); iterator.hasNext();) {
+-                into.chunks.add(iterator.next());
++                final LevelChunk chunk = iterator.next();
++                into.chunks.add(chunk);
++                chunk.spawnListCategories.updateTicks(fromRedstoneTimeOffset); // Spawn biome mask
+             }
+             // redstone torches
+             if (from.redstoneUpdateInfos != null && !from.redstoneUpdateInfos.isEmpty()) {
+diff --git a/net/minecraft/world/attribute/EnvironmentAttributeSystem.java b/net/minecraft/world/attribute/EnvironmentAttributeSystem.java
+index ad099919c8fd13199bfa20f6743e7ccf9177be33..a69ebca3dbb78db3687068f40ab5b6a95f962b86 100644
+--- a/net/minecraft/world/attribute/EnvironmentAttributeSystem.java
++++ b/net/minecraft/world/attribute/EnvironmentAttributeSystem.java
+@@ -53,6 +53,28 @@ public class EnvironmentAttributeSystem implements EnvironmentAttributeReader {
+             ? (EnvironmentAttributeSystem.ValueSampler<MobSpawnSettings>)spawnSampler : null; // Spawn rework
+     }
+ 
++    private final Map<Biome, Integer> naturalSpawnCategoryMasks = new java.util.concurrent.ConcurrentHashMap<>(); // used by all regions
++
++    // Spawn rework: bit mask (by MobCategory ordinal) of the categories that have a non-empty natural spawn list in the biome (all bits when unknown)
++    public int getNaturalSpawnCategoryMask(final Holder<Biome> biome) {
++        final Biome key = biome.value();
++        final Integer cached = this.naturalSpawnCategoryMasks.get(key);
++        if (cached != null) {
++            return cached;
++        }
++
++        final MobSpawnSettings settings = this.getNaturalMobSpawnsOfBiome(biome);
++        int mask = 0;
++        for (final net.minecraft.world.entity.MobCategory category : net.minecraft.world.entity.MobCategory.values()) {
++            if (settings == null || !settings.getMobsToSpawn(category).isEmpty()) {
++                mask |= 1 << category.ordinal();
++            }
++        }
++
++        this.naturalSpawnCategoryMasks.put(key, mask);
++        return mask;
++    }
++
+     // Spawn rework: what getValue(NATURAL_MOB_SPAWNS, pos) returns when the full resolution biome at pos is the given one (null = not a plain biome layer, use getValue).
+     public @Nullable MobSpawnSettings getNaturalMobSpawnsOfBiome(final Holder<Biome> biome) {
+         final EnvironmentAttributeSystem.ValueSampler<MobSpawnSettings> sampler = this.naturalMobSpawnsBiomeSampler;
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 01cad090d3aaa2b42beb3e665c5a74c6a1704359..8d5ce74c2ec261aefdb0bd59c3a9265f6a7cd498 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -192,6 +192,7 @@ public final class NaturalSpawner {
+     public static final class RegionScratch {
+         private final int[] headroom = new int[MobCategory.values().length];
+         private final int[] limits = new int[MobCategory.values().length];
++        private boolean checkNoMobExpected; // Spawn biome mask, only set with -Dopt.spawnBiomeMask.check=true
+         public final it.unimi.dsi.fastutil.longs.LongOpenHashSet chunksInRange = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(); // only within one scan for spawning chunks
+     }
+ 
+@@ -201,6 +202,9 @@ public final class NaturalSpawner {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("spawner");
+ 
++        // Spawn biome mask: the categories for which no biome or structure in reach has a mob are skipped
++        final int listedCategories = SpawnListCategories.ENABLED ? SpawnListCategories.get(level, chunk) : SpawnListCategories.ALL;
++
+         // Leaf port start - hoist the per-chunk lookups out of the per-category loop (same values, the chunk and the players do not change in between)
+         final boolean perPlayerMobSpawns = level.paperConfig().entities.spawning.perPlayerMobSpawns;
+         final net.minecraft.server.level.ChunkMap chunkMap = level.getChunkSource().chunkMap;
+@@ -246,6 +250,15 @@ public final class NaturalSpawner {
+         int categoryIndex = -1;
+         for (MobCategory mobCategory : spawningCategories) {
+             categoryIndex++;
++            // Spawn biome mask start
++            if ((listedCategories & (1 << mobCategory.ordinal())) == 0) {
++                if (!SpawnListCategories.CHECK) {
++                    continue;
++                }
++                io.papermc.paper.optcheck.OptCheck.count("spawnBiomeMask");
++                scratch.checkNoMobExpected = true;
++            }
++            // Spawn biome mask end
+             // Paper start - Optional per player mob spawns
+             final boolean canSpawn;
+             int maxSpawns = Integer.MAX_VALUE;
+@@ -271,6 +284,7 @@ public final class NaturalSpawner {
+                     maxSpawns, perPlayerMobSpawns ? chunkMap::updatePlayerMobTypeMap : null);
+                 // Paper end - Optional per player mob spawns
+             }
++            scratch.checkNoMobExpected = false; // Spawn biome mask
+         }
+ 
+         profiler.pop();
+@@ -397,6 +411,9 @@ public final class NaturalSpawner {
+                                 }
+ 
+                                 currentSpawnData = nextSpawnData.get();
++                                if (SpawnListCategories.CHECK && level.getCurrentWorldData().naturalSpawnScratch.checkNoMobExpected) { // Spawn biome mask
++                                    io.papermc.paper.optcheck.OptCheck.fail("spawnBiomeMask", "the mask of " + chunk.getPos() + " misses " + mobCategory + " at " + pos);
++                                }
+                                 max = currentSpawnData.count().sample(level.random);
+                             }
+ 
+diff --git a/net/minecraft/world/level/SpawnListCategories.java b/net/minecraft/world/level/SpawnListCategories.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8a069aab99f24f2ba5238b67b59c443d75e4e88
+--- /dev/null
++++ b/net/minecraft/world/level/SpawnListCategories.java
+@@ -0,0 +1,135 @@
++package net.minecraft.world.level;
++
++import it.unimi.dsi.fastutil.longs.LongSet;
++import java.util.Map;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.attribute.EnvironmentAttributeSystem;
++import net.minecraft.world.entity.MobCategory;
++import net.minecraft.world.level.chunk.ChunkGenerator;
++import net.minecraft.world.level.chunk.LevelChunk;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.level.levelgen.FlatLevelSource;
++import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
++import net.minecraft.world.level.levelgen.structure.Structure;
++
++/**
++ * Which mob categories have anything to pick from around a chunk. Most natural spawn attempts are for a category that no biome nearby has
++ * mobs for (axolotls outside lush caves, dolphins on land). Such an attempt always ends when it picks a mob from an empty list, before any
++ * event, so it is not started.
++ * <p>
++ * The mob is picked at one of the first four steps of a group. A step is at most 5 blocks per axis, so at most 20 blocks from the start
++ * position, and the biome lookup looks at most 5 blocks further. The 5x5 chunks around the chunk therefore hold every biome and every
++ * structure reference the pick can see. They are always loaded for a chunk that ticks entities. If one is not, every category is allowed.
++ * They also always belong to the region that ticks the chunk: a region owns at least the 8 chunks around every chunk it has loaded.
++ * <p>
++ * Biome and structure changes of a loaded chunk go through {@link LevelChunk}, which calls {@link #changed()}. Plugins that write to the
++ * biome storage directly are picked up by the refresh every {@link #REFRESH_TICKS} ticks of the region.
++ */
++public final class SpawnListCategories {
++    static final boolean ENABLED = !Boolean.getBoolean("opt.spawnBiomeMask.off");
++    static final boolean CHECK = Boolean.getBoolean("opt.spawnBiomeMask.check");
++    public static final int ALL = (1 << MobCategory.values().length) - 1;
++    private static final int REFRESH_TICKS = 2400;
++    private static final int RADIUS = 2;
++    private static final java.util.concurrent.atomic.AtomicInteger VERSION = new java.util.concurrent.atomic.AtomicInteger(); // for all regions
++
++    // The cached result of one chunk
++    private int own;
++    private int ownVersion;
++    private long ownExpiry = Long.MIN_VALUE;
++    private int around;
++    private int aroundVersion;
++    private long aroundExpiry = Long.MIN_VALUE;
++
++    /** To be called after the biomes or structure references of a loaded chunk were changed. */
++    public static void changed() {
++        VERSION.getAndIncrement();
++    }
++
++    /** The region of the chunk was merged into another one, whose clock shows another time. After a split the clocks show the same time. */
++    public void updateTicks(final long redstoneTimeOffset) {
++        if (this.ownExpiry != Long.MIN_VALUE) {
++            this.ownExpiry += redstoneTimeOffset;
++        }
++        if (this.aroundExpiry != Long.MIN_VALUE) {
++            this.aroundExpiry += redstoneTimeOffset;
++        }
++    }
++
++    /** Bit mask (by MobCategory ordinal) of the categories a natural spawn attempt that starts in this chunk may find a mob for. */
++    static int get(final ServerLevel level, final LevelChunk chunk) {
++        final SpawnListCategories cache = chunk.spawnListCategories;
++        final long now = level.getRedstoneGameTime();
++        if (cache.aroundVersion == VERSION.get() && now < cache.aroundExpiry && now >= cache.aroundExpiry - 2 * REFRESH_TICKS) {
++            return cache.around;
++        }
++
++        return refresh(level, chunk, cache, now);
++    }
++
++    private static int refresh(final ServerLevel level, final LevelChunk chunk, final SpawnListCategories cache, final long now) {
++        final int currentVersion = VERSION.get();
++        final EnvironmentAttributeSystem attributes = level.environmentAttributes();
++        final int chunkX = chunk.getPos().x();
++        final int chunkZ = chunk.getPos().z();
++        if (!usesBiomeLists(level.getChunkSource().getGenerator())) {
++            return ALL;
++        }
++
++        if (CHECK && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, chunkX - RADIUS, chunkZ - RADIUS, chunkX + RADIUS, chunkZ + RADIUS)) {
++            io.papermc.paper.optcheck.OptCheck.fail("spawnBiomeMask", "reads chunks of another region around " + chunk.getPos());
++        }
++
++        int mask = 0;
++        for (int dz = -RADIUS; dz <= RADIUS; dz++) {
++            for (int dx = -RADIUS; dx <= RADIUS; dx++) {
++                final LevelChunk neighbour = dx == 0 && dz == 0 ? chunk : level.getChunkSource().getChunkAtIfLoadedImmediately(chunkX + dx, chunkZ + dz);
++                if (neighbour == null) {
++                    return ALL;
++                }
++
++                mask |= own(attributes, neighbour, currentVersion, now);
++            }
++        }
++
++        cache.around = mask;
++        cache.aroundVersion = currentVersion;
++        cache.aroundExpiry = expiry(chunk, now);
++        return mask;
++    }
++
++    private static int own(final EnvironmentAttributeSystem attributes, final LevelChunk chunk, final int currentVersion, final long now) {
++        final SpawnListCategories cache = chunk.spawnListCategories;
++        if (cache.ownVersion == currentVersion && now < cache.ownExpiry && now >= cache.ownExpiry - 2 * REFRESH_TICKS) {
++            return cache.own;
++        }
++
++        final int[] mask = {0};
++        for (final LevelChunkSection section : chunk.getSections()) {
++            section.getBiomes().forEachPaletteValue(biome -> mask[0] |= attributes.getNaturalSpawnCategoryMask(biome));
++        }
++
++        for (final Map.Entry<Structure, LongSet> reference : chunk.getAllReferences().entrySet()) {
++            mask[0] |= 1 << MobCategory.MONSTER.ordinal(); // the nether fortress check does not go through the overrides
++            for (final MobCategory category : reference.getKey().spawnOverrides().keySet()) {
++                mask[0] |= 1 << category.ordinal();
++            }
++        }
++
++        cache.own = mask[0];
++        cache.ownVersion = currentVersion;
++        cache.ownExpiry = expiry(chunk, now);
++        return mask[0];
++    }
++
++    // Spread out, so that chunks loaded together are not refreshed together
++    private static long expiry(final LevelChunk chunk, final long now) {
++        return now + REFRESH_TICKS + ((chunk.getPos().longKey() * 0x9E3779B97F4A7C15L >>> 40) % REFRESH_TICKS);
++    }
++
++    /** Whether the generator uses the vanilla mob lists. A generator class of a plugin may have its own. */
++    static boolean usesBiomeLists(final ChunkGenerator generator) {
++        final ChunkGenerator actual = generator instanceof org.bukkit.craftbukkit.generator.CustomChunkGenerator custom ? custom.getDelegate() : generator;
++        return actual.getClass() == NoiseBasedChunkGenerator.class || actual.getClass() == FlatLevelSource.class;
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index f2583ff76a3ca069e3297b94819c413e531b7b6d..51a001d5b6fe07e00f0c198b8476a76fc4d18caa 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -148,6 +148,36 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     }
+     // Paper end - get block chunk optimisation
+ 
++    // Spawn biome mask start - the mob categories with a spawn list around this chunk, and everything that changes them
++    public final net.minecraft.world.level.SpawnListCategories spawnListCategories = new net.minecraft.world.level.SpawnListCategories();
++
++    @Override
++    public void setNoiseBiome(final int quartX, final int quartY, final int quartZ, final net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome) {
++        super.setNoiseBiome(quartX, quartY, quartZ, biome);
++        net.minecraft.world.level.SpawnListCategories.changed();
++    }
++
++    @Override
++    public void fillBiomesFromNoise(final net.minecraft.world.level.biome.BiomeResolver biomeResolver) {
++        super.fillBiomesFromNoise(biomeResolver);
++        net.minecraft.world.level.SpawnListCategories.changed();
++    }
++
++    @Override
++    public void addReferenceForStructure(final net.minecraft.world.level.levelgen.structure.Structure structure, final long reference) {
++        super.addReferenceForStructure(structure, reference);
++        net.minecraft.world.level.SpawnListCategories.changed();
++    }
++
++    @Override
++    public void setAllReferences(final Map<net.minecraft.world.level.levelgen.structure.Structure, it.unimi.dsi.fastutil.longs.LongSet> data) {
++        super.setAllReferences(data);
++        if (this.loadedTicketLevel) { // not while the chunk is being created
++            net.minecraft.world.level.SpawnListCategories.changed();
++        }
++    }
++    // Spawn biome mask end
++
+     public LevelChunk(final Level level, final ChunkPos pos) {
+         this(level, pos, UpgradeData.EMPTY, new LevelChunkTicks<>(), new LevelChunkTicks<>(), 0L, null, null, null);
+     }
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 11fe529b71a51ab2288b61b16cfc0f6919622272..77679df0ece739d9057c241665e3f316f94a18a2 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -458,6 +458,17 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         return data.storage.getBits() == 0 ? data.palette.valueFor(0) : null;
+     }
+ 
++    @Override
++    public void forEachPaletteValue(final Consumer<T> consumer) {
++        final Palette<T> palette = this.data.palette;
++        for (int i = 0, size = palette.getSize(); i < size; i++) {
++            final T value = palette.valueFor(i);
++            if (value != null) {
++                consumer.accept(value);
++            }
++        }
++    }
++
+     @Override
+     public int bitsPerEntry() {
+         return this.data.storage().getBits();
+diff --git a/net/minecraft/world/level/chunk/PalettedContainerRO.java b/net/minecraft/world/level/chunk/PalettedContainerRO.java
+index a7e4cb3b8f00410b08df8d7e7c393c0a231173aa..ef006f9e762d834610f0e489abb0a938c2565780 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainerRO.java
++++ b/net/minecraft/world/level/chunk/PalettedContainerRO.java
+@@ -15,6 +15,9 @@ public interface PalettedContainerRO<T> {
+     /** Spawn rework: the only value of a container that holds a single value (zero bits per entry), else null. */
+     @org.jspecify.annotations.Nullable T getSingleValueOrNull();
+ 
++    /** Spawn rework: every value in the palette (a value no longer stored may remain in it). */
++    void forEachPaletteValue(Consumer<T> consumer);
++
+     void getAll(Consumer<T> consumer);
+ 
+     // Paper start - Anti-Xray - Add chunk packet info
