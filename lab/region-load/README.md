@@ -1,7 +1,7 @@
 # Region load: one scripted load for Paper-family and Folia-family servers
 
-A plugin (`RegionLoad.jar`) that joins scripted in-process players through the real packet pipeline (encode, compress, frame) of an
-unmodified server and moves them in real time. Same players, places and paths as the replay harness (`LabReplay`) for the same seed.
+A plugin (`RegionLoad.jar`) that joins scripted players through the real packet pipeline (encode, compress, frame) and a loopback TCP
+connection of an unmodified server and moves them in real time. Same players, places and paths as the replay harness (`LabReplay`) for the same seed.
 Use it to compare region threading with a single-threaded build. Use the replay harness, not this, for small differences between two
 single-threaded builds: this load is real time, so runs are not tick-for-tick the same.
 
@@ -21,6 +21,17 @@ single-threaded builds: this load is real time, so runs are not tick-for-tick th
 
 Differences from `LabReplay`: real time instead of a drained tick, `teleportAsync` instead of a blocking teleport, no pinned random
 numbers, and a player in front of a cliff rises 8 blocks per step before moving on. The server refuses a move of over 10 blocks and sends the player back.
+
+## Connections
+
+Every player has a TCP connection over 127.0.0.1, on the server's own event loops with its own socket options. One thread
+(`load-clients`) reads all of them and throws the bytes away; its CPU time is reported apart. No encryption. What players send goes
+straight to the server's handlers, not over the socket. `wire=local` brings back the in-process connections used until 2026-12-24. Do
+not use it for crowds: its clients share the server's network threads and have no flow control, so with 200 players in one place their
+inboxes filled the heap, and it doubles the network CPU.
+
+`summary.txt` has `send_delay_ms_*` (once per second and player, how long a new task waits behind the packets already queued for that
+player's network thread) and `unsent_mb_max` (the most that all players together had waiting for their sockets).
 
 ## Output of a run
 

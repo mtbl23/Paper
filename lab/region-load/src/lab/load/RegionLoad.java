@@ -90,6 +90,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     private static final int STALL_MS = Integer.getInteger("load.stall", 0); // tests only: every 40th tick of every player lasts this much longer
     private static final long STEP_NS = 50_000_000L;
     private static final int CROWD = Integer.getInteger("load.crowd", -1); // >= 0: every player walks at this machine area
+    private static final boolean TCP = !"local".equals(System.getProperty("load.wire")); // local: the old in-process connections, see README
     private static final int PREGEN = Integer.getInteger("load.pregen", 0); // > 0: no players, only generate what the players of this many seconds see
     private static final int PREGEN_RADIUS = Integer.getInteger("load.pregen.radius", 12); // chunks, for view distance 10
 
@@ -142,6 +143,46 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     private volatile long scriptStart; // nanoTime of step 0; 0 while players are still joining
     private volatile long measureStart, measureEnd; // nanoTime
     private FarmCheck farm;
+    private Clients clients;
+    private final ConcurrentLinkedQueue<Probe> probes = new ConcurrentLinkedQueue<>();
+
+    /** One look at a player's outgoing queue. A task put in line behind everything already waiting for the network thread notes when it runs. */
+    private static final class Probe {
+        final int second;
+        final long asked = System.nanoTime();
+        volatile long ran, unsent;
+
+        Probe(final int second) {
+            this.second = second;
+        }
+    }
+
+    private void probe(final Bot b, final int second) {
+        final Probe probe = new Probe(second);
+        this.probes.add(probe);
+        try {
+            b.channel.eventLoop().execute(() -> {
+                final var waiting = b.channel.unsafe().outboundBuffer();
+                probe.unsent = waiting == null ? 0L : waiting.totalPendingWriteBytes();
+                probe.ran = System.nanoTime();
+            });
+        } catch (final java.util.concurrent.RejectedExecutionException e) {
+            this.probes.remove(probe); // the server is stopping
+        }
+    }
+
+    /** How long packets waited for the network thread, and the most that all players together had waiting for their sockets. */
+    private String network() {
+        final long now = System.nanoTime();
+        final double[] delay = this.probes.stream().mapToDouble(p -> ((p.ran == 0L ? now : p.ran) - p.asked) / 1e6).sorted().toArray();
+        final long[] unsent = new long[SECS + 1];
+        this.probes.forEach(p -> unsent[p.second] += p.unsent);
+        if (delay.length == 0) {
+            return "";
+        }
+        return String.format(Locale.ROOT, "wire %s%nsend_delay_ms_p50 %.1f%nsend_delay_ms_p95 %.1f%nsend_delay_ms_max %.1f%nunsent_mb_max %.1f%n", TCP ? "tcp" : "local",
+            delay[delay.length / 2], delay[(int) (delay.length * 0.95)], delay[delay.length - 1], java.util.Arrays.stream(unsent).max().getAsLong() / 1e6);
+    }
 
     private static boolean folia() {
         try {
@@ -320,6 +361,9 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         for (int i = 0; i < PLAYERS; i++) {
             final Bot b = this.role(i);
             this.bots.add(b);
+            if (this.clients == null) {
+                this.clients = new Clients();
+            }
             this.join(b);
             // one at a time: the servers never build two players at once, and building one is not thread-safe
             for (final long joinBy = System.nanoTime() + 300_000_000_000L; b.player == null; Thread.sleep(20L)) {
@@ -349,6 +393,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
                 this.sleepUntil(start + s * 1_000_000_000L);
                 for (final Bot b : this.bots) {
                     this.checkConnected(b);
+                    this.probe(b, s);
                     players.write(String.format(Locale.ROOT, "%d,%d,%s,%d,%d,%.1f,%.2f,%d,%d,%d,%b,%.1f,%.1f%n", s, b.index, b.role, b.ticks, b.steps, b.distance, b.behind, b.held, b.refused, b.teleports, b.lost == null, b.x, b.z));
                 }
                 this.flush(ticks);
@@ -436,6 +481,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             w.write("players " + PLAYERS + "\nconnected " + connected + "\nseed " + SEED + "\nwarm " + WARM + "\nseconds " + secs + "\ncpus " + Runtime.getRuntime().availableProcessors() + "\n");
             w.write("script_errors " + this.errors.get() + "\nprocess_cpu_seconds " + process / 1e9 + "\ngc_ms " + gc + "\n");
             w.write("bytes_per_player_second " + bytes / secs / PLAYERS + "\npackets_per_player_second " + packets / secs / PLAYERS + "\n");
+            w.write(this.network());
             w.write("chunks_loaded_per_second " + loaded / secs + "\nchunks_generated_per_second " + generated / secs + "\nmoves_refused " + this.refused + "\n");
             w.write("spawner_blocks_active " + this.spawners.size() + "\nspawner_block_spawns " + this.spawners.values().stream().mapToInt(AtomicInteger::get).sum() + "\n");
             for (final Bot b : this.bots) {
@@ -588,16 +634,23 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     private void place(final Bot b) throws Exception {
         final ServerLevel level = this.levels[b.dim];
         final double y = !Double.isNaN(b.fixedY) ? b.fixedY : b.dim == 0 ? surface(level, b.cx, b.cz) : 70.0;
-        final LocalAddress address = new LocalAddress("load-" + b.index);
-        final EventLoopGroupHolder local = EventLoopGroupHolder.local();
+        // the same event loops, socket options and first handler as ServerConnectionListener
+        final java.net.SocketAddress address = TCP ? new java.net.InetSocketAddress("127.0.0.1", 0) : new LocalAddress("load-" + b.index);
+        final EventLoopGroupHolder loops = TCP ? EventLoopGroupHolder.remote(address, true) : EventLoopGroupHolder.local();
         b.connection = new Connection(PacketFlow.SERVERBOUND);
         final CountDownLatch accepted = new CountDownLatch(1);
-        new ServerBootstrap().channel(local.serverChannelCls()).group(local.eventLoopGroup()).childHandler(new ChannelInitializer<Channel>() {
+        final Channel listening = new ServerBootstrap().channel(loops.serverChannelCls()).group(loops.eventLoopGroup()).childHandler(new ChannelInitializer<Channel>() {
             @Override
             protected void initChannel(final Channel channel) {
                 b.channel = channel;
+                if (TCP) {
+                    channel.config().setOption(io.netty.channel.ChannelOption.TCP_NODELAY, true);
+                    channel.pipeline().addFirst(new io.netty.handler.flush.FlushConsolidationHandler());
+                }
                 Connection.configureSerialization(channel.pipeline(), PacketFlow.SERVERBOUND, false, null);
                 b.connection.configurePacketHandler(channel.pipeline());
+                // what a real login leaves behind: the decoder waits for the play protocol that placeNewPlayer sets
+                channel.pipeline().replace(net.minecraft.network.HandlerNames.DECODER, net.minecraft.network.HandlerNames.INBOUND_CONFIG, new net.minecraft.network.UnconfiguredPipelineHandler.Inbound());
                 channel.pipeline().addLast("lab_tap", new Tap(b));
                 channel.pipeline().addLast("lab_ready", new ChannelInboundHandlerAdapter() {
                     @Override
@@ -606,18 +659,25 @@ public final class RegionLoad extends JavaPlugin implements Listener {
                     }
                 });
             }
-        }).bind(address).syncUninterruptibly();
-        new Bootstrap().channel(local.channelCls()).group(local.eventLoopGroup()).handler(new ChannelInboundHandlerAdapter() {
-            @Override
-            public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
-                if (msg instanceof ByteBuf buf) {
-                    b.bytes.addAndGet(buf.readableBytes());
+        }).bind(address).syncUninterruptibly().channel();
+        if (TCP) {
+            this.clients.connect((java.net.InetSocketAddress) listening.localAddress(), b.bytes);
+        } else {
+            new Bootstrap().channel(loops.channelCls()).group(loops.eventLoopGroup()).handler(new ChannelInboundHandlerAdapter() {
+                @Override
+                public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
+                    if (msg instanceof ByteBuf buf) {
+                        b.bytes.addAndGet(buf.readableBytes());
+                    }
+                    ReferenceCountUtil.release(msg);
                 }
-                ReferenceCountUtil.release(msg);
-            }
-        }).connect(address).syncUninterruptibly();
+            }).connect(address).syncUninterruptibly();
+        }
         if (!accepted.await(10, TimeUnit.SECONDS)) {
             throw new IllegalStateException("player " + b.index + " did not connect");
+        }
+        if (TCP) {
+            listening.close(); // one player per port
         }
         b.channel.eventLoop().submit(() -> {}).get(); // Connection sets its channel after passing the active event on
         b.channel.eventLoop().submit(() -> b.connection.setupCompression(this.server.getCompressionThreshold(), true)).get();
