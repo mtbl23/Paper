@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:45:16 -0500
+Subject: [PATCH] Block entity ticks: ask the chunk itself whether it ticks,
+ and leave the ticker list alone when nothing was removed
+
+Whether the chunk of a block entity ticks was looked up in the map of chunk holders up to twice for every block entity and tick, although every
+ticker knows its chunk and the chunk knows its holder. And removeAll went through the whole ticker list at the end of every tick, even if no
+ticker had been removed.
+
+-Dopt.tickerLoop.off=true restores both, -Dopt.tickerLoop.check=true compares the answer of the holder with the lookups.
+
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index a6df1c010bfeca16758251da498395d4cdecc7b1..2ca7593b503d11d7baf60bbe084bae2e416cead3 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1552,14 +1552,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+         int tickedEntities = 0; // Paper - rewrite chunk system
+         // Paper start - Fix MC-117075 use removeAll
+-        final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<@Nullable TickingBlockEntity> toRemove = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
+-        toRemove.add(null);
++        // Ticker loop - only built when there is a removed ticker: removeAll goes through the whole list, and null can not be in it (the loop would throw)
++        it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<@Nullable TickingBlockEntity> toRemove = null;
+         for (int tickerIndex = 0; tickerIndex < blockEntityTickers.size(); tickerIndex++) { // Folia - regionised ticking
+             final TickingBlockEntity ticker = blockEntityTickers.get(tickerIndex); // Folia - regionised ticking
+         // Paper end - Fix MC-117075 use removeAll
+             if (ticker.isRemoved()) {
++                // Ticker loop start
++                if (toRemove == null) {
++                    toRemove = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
++                }
++                // Ticker loop end
+                 toRemove.add(ticker); // Paper - Fix MC-117075 use removeAll
+-            } else if (tickBlockEntities && this.shouldTickBlocksAt(ticker.getPos())) {
++            } else if (tickBlockEntities && (TickingBlockEntity.FAST_LOOP ? ticker.isInTickingChunk(this) : this.shouldTickBlocksAt(ticker.getPos()))) { // Ticker loop
+                 ticker.tick();
+                 // Paper start - rewrite chunk system
+                 if ((++tickedEntities & 7) == 0) {
+@@ -1569,7 +1574,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+             }
+         }
+ 
+-        blockEntityTickers.removeAll(toRemove); // Paper - Fix MC-117075 use removeAll // Folia - regionised ticking
++        if (toRemove != null || !TickingBlockEntity.FAST_LOOP) { // Ticker loop
++            blockEntityTickers.removeAll(toRemove == null ? java.util.Set.of() : toRemove); // Paper - Fix MC-117075 use removeAll // Folia - regionised ticking
++        } // Ticker loop
+         } finally { profiler.stopTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.TILE_ENTITY_TICK); } // Folia - profiler
+         regionizedWorldData.setTickingBlockEntities(false); // Folia - regionised ticking
+     }
+diff --git a/net/minecraft/world/level/block/entity/TickingBlockEntity.java b/net/minecraft/world/level/block/entity/TickingBlockEntity.java
+index c8facee29ee08e0975528083f89b64f0b593957f..d562f79f246d7af7c19f970bddbce757625c932d 100644
+--- a/net/minecraft/world/level/block/entity/TickingBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/TickingBlockEntity.java
+@@ -12,4 +12,14 @@ public interface TickingBlockEntity {
+     String getType();
+ 
+     BlockEntity getTileEntity(); // Folia - region threading
++
++    // Ticker loop start
++    boolean FAST_LOOP = !Boolean.getBoolean("opt.tickerLoop.off");
++    boolean CHECK_LOOP = Boolean.getBoolean("opt.tickerLoop.check");
++
++    /** Whether the chunk of this ticker, which is not removed, is ticking blocks: the answer of ServerLevel#shouldTickBlocksAt. */
++    default boolean isInTickingChunk(final net.minecraft.world.level.Level level) {
++        return level.shouldTickBlocksAt(this.getPos());
++    }
++    // Ticker loop end
+ }
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 51a001d5b6fe07e00f0c198b8476a76fc4d18caa..5cadf9ac72df40539ad842623cbe136f1ddd0c0d 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -553,7 +553,26 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         return this.loaded || this.level.isClientSide();
+     }
+ 
++    // Ticker loop start - the holder is known, no need to look it up for every block entity of the chunk
++    private boolean isBlockTicking() {
++        final boolean ticking = this.chunkAndHolder.isTickingReady();
++        if (TickingBlockEntity.CHECK_LOOP) {
++            io.papermc.paper.optcheck.OptCheck.count("tickerLoop." + ticking);
++            if (ticking != this.level.shouldTickBlocksAt(this.chunkPos.pack())
++                || ticking != (this.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING) && this.level.areEntitiesLoaded(this.chunkPos.pack()))) {
++                io.papermc.paper.optcheck.OptCheck.fail("tickerLoop", this.chunkPos + " " + ticking);
++            }
++        }
++        return ticking;
++    }
++    // Ticker loop end
++
+     private boolean isTicking(final BlockPos pos) {
++        // Ticker loop start
++        if (TickingBlockEntity.FAST_LOOP && this.chunkAndHolder != null) {
++            return this.level.getWorldBorder().isWithinBounds(pos) && this.isBlockTicking();
++        }
++        // Ticker loop end
+         return this.level.getWorldBorder().isWithinBounds(pos)
+             && (
+                 !(this.level instanceof ServerLevel serverLevel)
+@@ -990,6 +1009,13 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+         // Folia end - region threading
+ 
++        // Ticker loop start
++        @Override
++        public boolean isInTickingChunk(final Level level) {
++            return LevelChunk.this.chunkAndHolder != null ? LevelChunk.this.isBlockTicking() : TickingBlockEntity.super.isInTickingChunk(level);
++        }
++        // Ticker loop end
++
+         @Override
+         public void tick() {
+             if (!this.blockEntity.isRemoved() && this.blockEntity.hasLevel()) {
+@@ -1085,6 +1111,13 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+         // Folia end - region threading
+ 
++        // Ticker loop start
++        @Override
++        public boolean isInTickingChunk(final Level level) {
++            return this.ticker.isInTickingChunk(level);
++        }
++        // Ticker loop end
++
+         @Override
+         public void tick() {
+             this.ticker.tick();
