@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:50:00 -0500
+Subject: [PATCH] Activation range: skip chunks where every entity is active
+ already
+
+Each player searched the entities around for itself, so a crowd searched
+the same chunks once per player. A chunk is left out for the rest of the
+tick when all of its entities are active. The old way is used with the AI
+level of detail switched on and in worlds with an ender dragon.
+
+-Dopt.crowdActivation.off=true restores the old path,
+-Dopt.crowdActivation.check=true compares the result for every entity.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index ac07976e495f57990d9c152cecdeaa0cf41bb3b2..75d67354f9d474688715f419b972d60023c648a5 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -361,6 +361,50 @@ public final class ChunkEntitySlices {
+         this.allEntities.getEntities(except, box, into, predicate);
+     }
+ 
++    // Crowd activation start - see ActivationRange#activateEntities
++    private long allActiveRun = -1L;
++
++    /** Activates the entities in range of a player; does nothing once every entity of this chunk is active in this run. */
++    public void activateEntities(final AABB box, final long run, final int tick, final boolean tickMarkers) {
++        if (this.allActiveRun == run) {
++            return;
++        }
++
++        // as in getEntities
++        final int min = Mth.clamp(Mth.floor(box.minY - 4.0) >> 4, this.minSection, this.maxSection);
++        final int max = Mth.clamp(Mth.floor(box.maxY + 0.0) >> 4, this.minSection, this.maxSection);
++        boolean allActive = min == this.minSection && max == this.maxSection;
++        final BasicEntityList<Entity>[] entitiesBySection = this.allEntities.entitiesBySection;
++
++        for (int section = min; section <= max; ++section) {
++            final BasicEntityList<Entity> list = entitiesBySection[section - this.minSection];
++
++            if (list == null) {
++                continue;
++            }
++
++            final Entity[] storage = list.storage;
++
++            for (int i = 0, len = Math.min(storage.length, list.size()); i < len; ++i) {
++                final Entity entity = storage[i];
++
++                if (entity == null || tick <= entity.activatedTick) {
++                    continue;
++                }
++
++                if (entity.getBoundingBox().intersects(box) && (tickMarkers || !(entity instanceof net.minecraft.world.entity.Marker))) {
++                    io.papermc.paper.entity.activation.ActivationRange.activateEntity(entity);
++                }
++                allActive &= tick <= entity.activatedTick;
++            }
++        }
++
++        if (allActive) {
++            this.allActiveRun = run;
++        }
++    }
++    // Crowd activation end
++
+ 
+     public boolean getEntities(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate,
+                                final int maxCount) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index 2c8203126862050b911af0d61f5891a37433c9c1..5a2f4ac037e7bf472be7048d27cb0dafe7bd3e68 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -648,6 +648,47 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+         }
+     }
+ 
++    // Crowd activation start - the chunks of getEntities0
++    public void activateEntities(final AABB box, final long run, final int tick, final boolean tickMarkers) {
++        final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxChunkZ = (Mth.floor(box.maxZ) + 2) >> 4;
++
++        final int minRegionX = minChunkX >> REGION_SHIFT;
++        final int minRegionZ = minChunkZ >> REGION_SHIFT;
++        final int maxRegionX = maxChunkX >> REGION_SHIFT;
++        final int maxRegionZ = maxChunkZ >> REGION_SHIFT;
++
++        for (int currRegionZ = minRegionZ; currRegionZ <= maxRegionZ; ++currRegionZ) {
++            final int minZ = currRegionZ == minRegionZ ? minChunkZ & REGION_MASK : 0;
++            final int maxZ = currRegionZ == maxRegionZ ? maxChunkZ & REGION_MASK : REGION_MASK;
++
++            for (int currRegionX = minRegionX; currRegionX <= maxRegionX; ++currRegionX) {
++                final ChunkSlicesRegion region = this.getRegion(currRegionX, currRegionZ);
++
++                if (region == null) {
++                    continue;
++                }
++
++                final int minX = currRegionX == minRegionX ? minChunkX & REGION_MASK : 0;
++                final int maxX = currRegionX == maxRegionX ? maxChunkX & REGION_MASK : REGION_MASK;
++
++                for (int currZ = minZ; currZ <= maxZ; ++currZ) {
++                    for (int currX = minX; currX <= maxX; ++currX) {
++                        final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                            continue;
++                        }
++
++                        chunk.activateEntities(box, run, tick, tickMarkers);
++                    }
++                }
++            }
++        }
++    }
++    // Crowd activation end
++
+     public void getHardCollidingEntities(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate) {
+         // Entity presence start
+         final boolean none = this.presence != null && this.presence.isNothingHardIn(box);
+diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
+index e2d7e8ad6c8ae5ceef21e56b837c266194b54aec..4ededaa596a4b3ff4048b0fc8dc15e6aa8dc07a0 100644
+--- a/io/papermc/paper/entity/activation/ActivationRange.java
++++ b/io/papermc/paper/entity/activation/ActivationRange.java
+@@ -143,6 +143,13 @@ public final class ActivationRange {
+         maxRange = Math.min((world.spigotConfig.simulationDistance << 4) - 8, maxRange);
+ 
+         final io.papermc.paper.configuration.WorldConfiguration.Entities.Behavior.AiLod aiLodConfig = AiLod.config(world); // Lab - AI level of detail
++        // Crowd activation start
++        final boolean crowd = CROWD && !aiLodConfig.enabled && !AiLod.STATS && world.dragonParts().isEmpty();
++        if (crowd && CROWD_CHECK) {
++            checkActivation(world, maxRange);
++        }
++        final long run = ++activationRun;
++        // Crowd activation end
+         for (final Player player : world.players()) {
+             player.activatedTick = MinecraftServer.currentTick;
+             if (world.spigotConfig.ignoreSpectatorActivation && player.isSpectator()) {
+@@ -159,6 +166,13 @@ public final class ActivationRange {
+             ActivationType.FLYING_MONSTER.boundingBox = player.getBoundingBox().inflate(flyingActivationRange, worldHeight, flyingActivationRange);
+             ActivationType.VILLAGER.boundingBox = player.getBoundingBox().inflate(villagerActivationRange, worldHeight, villagerActivationRange);
+ 
++            // Crowd activation start - every player searches the same chunks when they stand together: stop looking at those that are all active
++            if (crowd) {
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)world).moonrise$getEntityLookup()
++                    .activateEntities(ActivationRange.maxBB, run, MinecraftServer.currentTick, world.paperConfig().entities.markers.tick);
++                continue;
++            }
++            // Crowd activation end
+             final List<Entity> entities = world.getEntities((Entity) null, ActivationRange.maxBB, e -> true);
+             final boolean aiLod = aiLodConfig.enabled || AiLod.STATS; // Lab - AI level of detail
+             final int aiLodNear = aiLodConfig.nearDistance;
+@@ -174,14 +188,73 @@ public final class ActivationRange {
+                 ActivationRange.activateEntity(entity);
+             }
+         }
++        if (CROWD_CHECK) verifyActivation(); // Crowd activation
++    }
++
++    // Crowd activation start
++    private static final boolean CROWD = !Boolean.getBoolean("opt.crowdActivation.off");
++    private static final boolean CROWD_CHECK = Boolean.getBoolean("opt.crowdActivation.check");
++    private static long activationRun; // server thread only
++    private static java.util.@org.jspecify.annotations.Nullable IdentityHashMap<Entity, Long> expectedActivation;
++
++    // -Dopt.crowdActivation.check=true: what the search per player activates, computed first and undone again; compared by verifyActivation
++    private static void checkActivation(final Level world, final int maxRange) {
++        final java.util.IdentityHashMap<Entity, Long> before = new java.util.IdentityHashMap<>();
++        final java.util.IdentityHashMap<Entity, Long> expected = new java.util.IdentityHashMap<>();
++        final io.papermc.paper.configuration.WorldConfiguration config = world.paperConfig();
++        for (final Player player : world.players()) {
++            if (world.spigotConfig.ignoreSpectatorActivation && player.isSpectator()) {
++                continue;
++            }
++            inflateBoxes(world, player, maxRange);
++            for (final Entity entity : world.getEntities((Entity) null, ActivationRange.maxBB, e -> true)) {
++                before.putIfAbsent(entity, entity.activatedTick);
++                if (config.entities.markers.tick || !(entity instanceof Marker)) {
++                    ActivationRange.activateEntity(entity);
++                }
++            }
++        }
++        before.forEach((entity, tick) -> {
++            expected.put(entity, entity.activatedTick);
++            entity.activatedTick = tick;
++        });
++        expectedActivation = expected;
++    }
++
++    private static void inflateBoxes(final Level world, final Player player, final int maxRange) {
++        final int worldHeight = world.getHeight();
++        final org.spigotmc.SpigotWorldConfig config = world.spigotConfig;
++        ActivationRange.maxBB = player.getBoundingBox().inflate(maxRange, worldHeight, maxRange);
++        ActivationType.MISC.boundingBox = player.getBoundingBox().inflate(config.miscActivationRange, worldHeight, config.miscActivationRange);
++        ActivationType.RAIDER.boundingBox = player.getBoundingBox().inflate(config.raiderActivationRange, worldHeight, config.raiderActivationRange);
++        ActivationType.ANIMAL.boundingBox = player.getBoundingBox().inflate(config.animalActivationRange, worldHeight, config.animalActivationRange);
++        ActivationType.MONSTER.boundingBox = player.getBoundingBox().inflate(config.monsterActivationRange, worldHeight, config.monsterActivationRange);
++        ActivationType.WATER.boundingBox = player.getBoundingBox().inflate(config.waterActivationRange, worldHeight, config.waterActivationRange);
++        ActivationType.FLYING_MONSTER.boundingBox = player.getBoundingBox().inflate(config.flyingMonsterActivationRange, worldHeight, config.flyingMonsterActivationRange);
++        ActivationType.VILLAGER.boundingBox = player.getBoundingBox().inflate(config.villagerActivationRange, worldHeight, config.villagerActivationRange);
++    }
++
++    private static void verifyActivation() {
++        final java.util.IdentityHashMap<Entity, Long> expected = expectedActivation;
++        expectedActivation = null;
++        if (expected != null) {
++            expected.forEach((entity, tick) -> {
++                io.papermc.paper.optcheck.OptCheck.count("crowdActivation");
++                // players are set by the loop itself
++                if (!(entity instanceof Player) && entity.activatedTick != tick) {
++                    io.papermc.paper.optcheck.OptCheck.fail("crowdActivation", entity + " expected " + tick + " but got " + entity.activatedTick);
++                }
++            });
++        }
+     }
++    // Crowd activation end
+ 
+     /**
+      * Tries to activate an entity.
+      *
+      * @param entity
+      */
+-    private static void activateEntity(final Entity entity) {
++    public static void activateEntity(final Entity entity) {
+         if (MinecraftServer.currentTick > entity.activatedTick) {
+             if (entity.defaultActivationState) {
+                 entity.activatedTick = MinecraftServer.currentTick;

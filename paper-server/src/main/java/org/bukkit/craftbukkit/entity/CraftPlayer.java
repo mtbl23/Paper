@@ -2077,6 +2077,11 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
         return this.equals(entity) || entity.isVisibleByDefault() ^ this.invertedVisibilityEntities.containsKey(entity.getUniqueId()); // SPIGOT-7312: Can always see self
     }
 
+    /** True if {@link #canSee(org.bukkit.entity.Entity)} is the same as {@link org.bukkit.entity.Entity#isVisibleByDefault()} for every entity but this one. */
+    public final boolean hasPlainVisibility() {
+        return this.invertedVisibilityEntities.isEmpty() && this.getClass() == CraftPlayer.class; // a subclass of a plugin may override canSee
+    }
+
     public boolean canSeePlayer(UUID uuid) {
         org.bukkit.entity.Entity entity = this.getServer().getPlayer(uuid);
 

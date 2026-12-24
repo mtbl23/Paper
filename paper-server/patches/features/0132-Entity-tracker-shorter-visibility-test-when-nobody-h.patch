@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:52:24 -0500
+Subject: [PATCH] Entity tracker: shorter visibility test when nobody hides
+ anything
+
+-Dopt.plainVisibility.off=true restores the old path,
+-Dopt.trackerLoop.check=true compares with the original test.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index d03eb9e51b33b8306952d47fc2c54c96accf57c0..5a47329246211882fa947443926efd7da1297d86 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1411,6 +1411,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             }
+         }
+ 
++        private static final boolean PLAIN_VISIBILITY = !Boolean.getBoolean("opt.plainVisibility.off"); // checked by opt.trackerLoop.check
++
+         // opt-tracker start - per-entity values once per entity
+         /**
+          * Same result as calling {@link #updatePlayer} for every player in order. Position, tracking range and chunk of the entity are read once
+@@ -1428,6 +1430,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             int range = 0;
+             double maxDistanceSquared = 0.0;
+             double rangeY = -1.0;
++            boolean visibleByDefault = false; // opt.plainVisibility
+             double minDistanceSquared = Double.MAX_VALUE;
+ 
+             for (int i = 0; i < len; ++i) {
+@@ -1442,6 +1445,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                     entityZ = entity.getZ();
+                     range = this.getEffectiveRange();
+                     maxDistanceSquared = (double)range * (double)range;
++                    visibleByDefault = PLAIN_VISIBILITY && entity.visibleByDefault; // opt.plainVisibility
+                     final io.papermc.paper.configuration.WorldConfiguration.Entities.TrackingRangeY trackingRangeY = ChunkMap.this.level.paperConfig().entities.trackingRangeY;
+                     rangeY = trackingRangeY.enabled ? trackingRangeY.get(entity, -1) : -1.0;
+                 }
+@@ -1450,7 +1454,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 final double dz = player.getZ() - entityZ;
+                 final double distanceSquared = dx * dx + dz * dz;
+                 // the view distance can only make the range smaller (a player whose view distance is not set yet has no sent chunks)
+-                final boolean visible = distanceSquared <= maxDistanceSquared && this.isVisibleInRange(player, distanceSquared, range, rangeY);
++                final boolean visible = distanceSquared <= maxDistanceSquared && this.isVisibleInRange(player, distanceSquared, range, rangeY, visibleByDefault);
+ 
+                 if (TRACKER_LOOP_CHECK && visible != this.isVisibleReference(player)) {
+                     throw new IllegalStateException("opt.trackerLoop: " + entity + " and " + player + ": got " + visible);
+@@ -1516,7 +1520,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         }
+ 
+         // the part of the test in updatePlayer that is left once the player is within the entity's own range
+-        private boolean isVisibleInRange(final ServerPlayer player, final double distanceSquared, final int range, final double rangeY) {
++        private boolean isVisibleInRange(final ServerPlayer player, final double distanceSquared, final int range, final double rangeY, final boolean visibleByDefault) {
+             final Entity entity = this.entity;
+             final double visibleRange = Math.min(range, ChunkMap.this.getPlayerViewDistance(player) * 16);
+             if (!(distanceSquared <= visibleRange * visibleRange)) {
+@@ -1531,7 +1535,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             final ChunkPos chunkPos = entity.chunkPosition();
+             return entity.broadcastToPlayer(player)
+                 && ChunkMap.this.isChunkTracked(player, chunkPos.x(), chunkPos.z())
+-                && player.getBukkitEntity().canSee(entity.getBukkitEntity());
++                && (visibleByDefault && player.getBukkitEntity().hasPlainVisibility() || player.getBukkitEntity().canSee(entity.getBukkitEntity())); // opt.plainVisibility
+         }
+ 
+         // -Dopt.trackerLoop.check=true: a copy of the test in updatePlayer

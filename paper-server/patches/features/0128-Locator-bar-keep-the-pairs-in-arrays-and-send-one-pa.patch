@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:45:56 -0500
+Subject: [PATCH] Locator bar: keep the pairs in arrays and send one packet to
+ all viewers
+
+Every change of a player's position went through the table of connections
+twice, for the player as source and as receiver, several times per tick.
+The columns and rows of the table are remembered until a pair, a player or
+a waypoint appears or goes. Receivers that are told the same position get
+the same packet, with a copy of the icon.
+
+-Dopt.waypointPairs.off=true restores the old path,
+-Dopt.waypointPairs.check=true compares with the table.
+
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index 82938d41c331a2b333bd4ca40bc5615053a08dee..0700fb6e4bfff1d1d033f729796759050eaf100d 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -18,7 +18,7 @@ import net.minecraft.world.waypoints.WaypointTransmitter;
+ public class ServerWaypointManager implements WaypointManager<WaypointTransmitter> {
+     private final Set<WaypointTransmitter> waypoints = new HashSet<>();
+     private final Set<ServerPlayer> players = new HashSet<>();
+-    private final Table<ServerPlayer, WaypointTransmitter, WaypointTransmitter.Connection> connections = HashBasedTable.create();
++    private final Table<ServerPlayer, WaypointTransmitter, Link> connections = HashBasedTable.create(); // waypoint pairs - links
+     // Paper start - optimize ServerWaypointManager with locator bar disabled
+     public boolean locatorBarEnabled; // Avoid a gamerule lookup for each player
+     private static final ServerPlayer[] EMPTY_PLAYERS = new ServerPlayer[0]; // sub-track
+@@ -30,9 +30,123 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+     // Paper end - optimize ServerWaypointManager with locator bar disabled
+ 
++    // waypoint pairs start - every move of a player looks at its pair with every other player, several times per tick
++    private static final boolean PAIRS = !Boolean.getBoolean("opt.waypointPairs.off");
++    private static final boolean PAIRS_CHECK = Boolean.getBoolean("opt.waypointPairs.check");
++    private static final Link[] EMPTY_LINKS = new Link[0];
++
++    /** The table entry of a pair. A connection that is replaced by another one stays in its place in the table, and so does the link. */
++    private static final class Link {
++        private final ServerPlayer receiver;
++        private final WaypointTransmitter source;
++        private WaypointTransmitter.Connection connection;
++
++        private Link(final ServerPlayer receiver, final WaypointTransmitter source, final WaypointTransmitter.Connection connection) {
++            this.receiver = receiver;
++            this.source = source;
++            this.connection = connection;
++        }
++    }
++
++    /**
++     * One column or row of the table in its order, and those of the players or waypoints, in their order, that are not in it.
++     * Forgotten when a pair of it appears or disappears (putConnection, removeConnection) and when players or waypoints change; these three
++     * collections are private and change in this class only. The arrays are never written to again, so a loop can go on with the ones it has.
++     */
++    private record Pairs<T>(Link[] links, T[] missing) {
++    }
++
++    private final Map<WaypointTransmitter, Pairs<ServerPlayer>> columns = new java.util.HashMap<>();
++    private final Map<ServerPlayer, Pairs<WaypointTransmitter>> rows = new java.util.HashMap<>();
++
++    private Pairs<ServerPlayer> buildColumn(final WaypointTransmitter waypoint) {
++        final java.util.ArrayList<ServerPlayer> missing = new java.util.ArrayList<>();
++        for (final ServerPlayer player : this.players) {
++            if (player != waypoint && !this.connections.contains(player, waypoint)) {
++                missing.add(player);
++            }
++        }
++        return new Pairs<>(this.connections.column(waypoint).values().toArray(EMPTY_LINKS), missing.toArray(EMPTY_PLAYERS));
++    }
++
++    private Pairs<WaypointTransmitter> buildRow(final ServerPlayer player) {
++        final java.util.ArrayList<WaypointTransmitter> missing = new java.util.ArrayList<>();
++        for (final WaypointTransmitter waypoint : this.waypoints) {
++            if (player != waypoint && !this.connections.contains(player, waypoint)) {
++                missing.add(waypoint);
++            }
++        }
++        return new Pairs<>(this.connections.row(player).values().toArray(EMPTY_LINKS), missing.toArray(EMPTY_TRANSMITTERS));
++    }
++
++    private Pairs<ServerPlayer> column(final WaypointTransmitter waypoint) {
++        Pairs<ServerPlayer> column = this.columns.get(waypoint);
++        if (column == null) {
++            this.columns.put(waypoint, column = this.buildColumn(waypoint));
++        } else if (PAIRS_CHECK) {
++            checkPairs(column, this.buildColumn(waypoint), waypoint);
++        }
++        return column;
++    }
++
++    private Pairs<WaypointTransmitter> row(final ServerPlayer player) {
++        Pairs<WaypointTransmitter> row = this.rows.get(player);
++        if (row == null) {
++            this.rows.put(player, row = this.buildRow(player));
++        } else if (PAIRS_CHECK) {
++            checkPairs(row, this.buildRow(player), player);
++        }
++        return row;
++    }
++
++    private static void checkPairs(final Pairs<?> actual, final Pairs<?> expected, final Object of) {
++        io.papermc.paper.optcheck.OptCheck.count("waypointPairs");
++        boolean same = actual.links.length == expected.links.length && actual.missing.length == expected.missing.length;
++        for (int i = 0; same && i < expected.links.length; i++) {
++            same = actual.links[i] == expected.links[i];
++        }
++        for (int i = 0; same && i < expected.missing.length; i++) {
++            same = actual.missing[i] == expected.missing[i];
++        }
++        if (!same) {
++            io.papermc.paper.optcheck.OptCheck.fail("waypointPairs", of + ": " + actual.links.length + " and " + actual.missing.length
++                + " instead of " + expected.links.length + " and " + expected.missing.length);
++        }
++    }
++
++    private void forgetPair(final ServerPlayer player, final WaypointTransmitter waypoint) {
++        this.columns.remove(waypoint);
++        this.rows.remove(player);
++    }
++
++    private void forgetAllPairs() {
++        this.columns.clear();
++        this.rows.clear();
++    }
++
++    private void putConnection(final ServerPlayer player, final WaypointTransmitter waypoint, final WaypointTransmitter.Connection connection) {
++        final Link link = this.connections.get(player, waypoint);
++        if (link != null) {
++            link.connection = connection;
++        } else {
++            this.connections.put(player, waypoint, new Link(player, waypoint, connection));
++            this.forgetPair(player, waypoint);
++        }
++    }
++
++    private WaypointTransmitter.@org.jspecify.annotations.Nullable Connection removeConnection(final ServerPlayer player, final WaypointTransmitter waypoint) {
++        final Link link = this.connections.remove(player, waypoint);
++        if (link == null) {
++            return null;
++        }
++        this.forgetPair(player, waypoint);
++        return link.connection;
++    }
++    // waypoint pairs end
++
+     @Override
+     public void trackWaypoint(final WaypointTransmitter waypoint) {
+-        this.waypoints.add(waypoint);
++        if (this.waypoints.add(waypoint)) this.forgetAllPairs(); // waypoint pairs
+ 
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+         for (ServerPlayer player : this.players) {
+@@ -44,19 +158,30 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     public void updateWaypoint(final WaypointTransmitter waypoint) {
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+         if (this.waypoints.contains(waypoint)) {
++            // waypoint pairs start
++            if (PAIRS) {
++                for (final Link link : this.column(waypoint).links) {
++                    this.updateConnection(link.receiver, waypoint, link.connection);
++                }
++                for (final ServerPlayer player : this.column(waypoint).missing) { // as they are now; creating one does not change the others
++                    this.createConnection(player, waypoint);
++                }
++                return;
++            }
++            // waypoint pairs end
+             // sub-track: same order and snapshot semantics as the Tables.transpose / ImmutableSet.copyOf version, without the views and the copied entry set
+-            final Map<ServerPlayer, WaypointTransmitter.Connection> playerConnection = this.connections.column(waypoint);
++            final Map<ServerPlayer, Link> playerConnection = this.connections.column(waypoint);
+             ServerPlayer[] connectedPlayers = EMPTY_PLAYERS;
+             WaypointTransmitter.Connection[] playerConnections = EMPTY_CONNECTIONS;
+             int count = 0;
+-            for (Entry<ServerPlayer, WaypointTransmitter.Connection> waypointConnection : playerConnection.entrySet()) {
++            for (Entry<ServerPlayer, Link> waypointConnection : playerConnection.entrySet()) {
+                 if (count == connectedPlayers.length) {
+                     final int newLength = Math.max(4, count << 1);
+                     connectedPlayers = java.util.Arrays.copyOf(connectedPlayers, newLength);
+                     playerConnections = java.util.Arrays.copyOf(playerConnections, newLength);
+                 }
+                 connectedPlayers[count] = waypointConnection.getKey();
+-                playerConnections[count++] = waypointConnection.getValue();
++                playerConnections[count++] = waypointConnection.getValue().connection;
+             }
+ 
+             for (int i = 0; i < count; i++) {
+@@ -74,13 +199,14 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+ 
+     @Override
+     public void untrackWaypoint(final WaypointTransmitter waypoint) {
+-        this.connections.column(waypoint).forEach((player, connection) -> connection.disconnect());
++        this.connections.column(waypoint).forEach((player, link) -> link.connection.disconnect()); // waypoint pairs
+         Tables.transpose(this.connections).row(waypoint).clear();
+         this.waypoints.remove(waypoint);
++        this.forgetAllPairs(); // waypoint pairs
+     }
+ 
+     public void addPlayer(final ServerPlayer player) {
+-        this.players.add(player);
++        if (this.players.add(player)) this.forgetAllPairs(); // waypoint pairs
+ 
+         if (this.locatorBarEnabled) { // Paper - optimize ServerWaypointManager with locator bar disabled
+         for (WaypointTransmitter waypoint : this.waypoints) {
+@@ -95,18 +221,29 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+ 
+     public void updatePlayer(final ServerPlayer player) {
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+-        final Map<WaypointTransmitter, WaypointTransmitter.Connection> waypointConnections = this.connections.row(player);
++        // waypoint pairs start
++        if (PAIRS) {
++            for (final Link link : this.row(player).links) {
++                this.updateConnection(player, link.source, link.connection);
++            }
++            for (final WaypointTransmitter waypoint : this.row(player).missing) { // as they are now; creating one does not change the others
++                this.createConnection(player, waypoint);
++            }
++            return;
++        }
++        // waypoint pairs end
++        final Map<WaypointTransmitter, Link> waypointConnections = this.connections.row(player);
+         WaypointTransmitter[] transmitters = EMPTY_TRANSMITTERS;
+         WaypointTransmitter.Connection[] playerConnections = EMPTY_CONNECTIONS;
+         int count = 0;
+-        for (Entry<WaypointTransmitter, WaypointTransmitter.Connection> waypointConnection : waypointConnections.entrySet()) {
++        for (Entry<WaypointTransmitter, Link> waypointConnection : waypointConnections.entrySet()) {
+             if (count == transmitters.length) {
+                 final int newLength = Math.max(4, count << 1);
+                 transmitters = java.util.Arrays.copyOf(transmitters, newLength);
+                 playerConnections = java.util.Arrays.copyOf(playerConnections, newLength);
+             }
+             transmitters[count] = waypointConnection.getKey();
+-            playerConnections[count++] = waypointConnection.getValue();
++            playerConnections[count++] = waypointConnection.getValue().connection;
+         }
+ 
+         for (int i = 0; i < count; i++) {
+@@ -121,17 +258,19 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+ 
+     public void removePlayer(final ServerPlayer player) {
+-        this.connections.row(player).values().removeIf(connection -> {
+-            connection.disconnect();
++        this.connections.row(player).values().removeIf(link -> { // waypoint pairs
++            link.connection.disconnect(); // waypoint pairs
+             return true;
+         });
+         this.untrackWaypoint(player);
+         this.players.remove(player);
++        this.forgetAllPairs(); // waypoint pairs
+     }
+ 
+     public void breakAllConnections() {
+-        this.connections.values().forEach(WaypointTransmitter.Connection::disconnect);
++        this.connections.values().forEach(link -> link.connection.disconnect()); // waypoint pairs
+         this.connections.clear();
++        this.forgetAllPairs(); // waypoint pairs
+     }
+ 
+     public void remakeConnections(final WaypointTransmitter waypoint) {
+@@ -156,10 +295,10 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         if (player != waypoint) {
+             if (isLocatorBarEnabledFor(player)) {
+                 waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(connection -> {
+-                    this.connections.put(player, waypoint, connection);
++                    this.putConnection(player, waypoint, connection); // waypoint pairs
+                     connection.connect();
+                 }, () -> {
+-                    WaypointTransmitter.Connection connection = this.connections.remove(player, waypoint);
++                    WaypointTransmitter.Connection connection = this.removeConnection(player, waypoint); // waypoint pairs
+                     if (connection != null) {
+                         connection.disconnect();
+                     }
+@@ -176,10 +315,10 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+                 } else {
+                     waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(newConnection -> {
+                         newConnection.connect();
+-                        this.connections.put(player, waypoint, newConnection);
++                        this.putConnection(player, waypoint, newConnection); // waypoint pairs
+                     }, () -> {
+                         connection.disconnect();
+-                        this.connections.remove(player, waypoint);
++                        this.removeConnection(player, waypoint); // waypoint pairs
+                     });
+                 }
+             }
+diff --git a/net/minecraft/world/entity/ai/attributes/AttributeMap.java b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+index 9a2c3541913955fa66be5f1913d4e979f2d2d6c7..11009b6da76a920e97ee8fe6bbb65d7b433e3552 100644
+--- a/net/minecraft/world/entity/ai/attributes/AttributeMap.java
++++ b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+@@ -28,7 +28,7 @@ public class AttributeMap {
+         Attributes.MOVEMENT_SPEED, Attributes.MOVEMENT_EFFICIENCY, Attributes.FRICTION_MODIFIER, Attributes.AIR_DRAG_MODIFIER,
+         Attributes.GRAVITY, Attributes.STEP_HEIGHT, Attributes.BOUNCINESS, Attributes.WAYPOINT_TRANSMIT_RANGE,
+         // read often
+-        Attributes.FOLLOW_RANGE, Attributes.MAX_HEALTH, Attributes.WATER_MOVEMENT_EFFICIENCY, Attributes.SCALE
++        Attributes.FOLLOW_RANGE, Attributes.MAX_HEALTH, Attributes.WATER_MOVEMENT_EFFICIENCY, Attributes.SCALE, Attributes.WAYPOINT_RECEIVE_RANGE
+     );
+     private final double[] values = newValues();
+     private boolean powderSnowSpeedAbsent; // see isPowderSnowSpeedAbsent
+diff --git a/net/minecraft/world/waypoints/Waypoint.java b/net/minecraft/world/waypoints/Waypoint.java
+index 25865d50f65cc071658e45552f485df6f085fe12..27cc8f2622a8c6e920548262af94628c75286460 100644
+--- a/net/minecraft/world/waypoints/Waypoint.java
++++ b/net/minecraft/world/waypoints/Waypoint.java
+@@ -61,6 +61,12 @@ public interface Waypoint {
+             this.color = color;
+         }
+ 
++        // waypoint pairs start
++        public Waypoint.Icon copy() {
++            return new Waypoint.Icon(this.style, this.color);
++        }
++        // waypoint pairs end
++
+         public boolean hasData() {
+             return this.style != WaypointStyleAssets.DEFAULT || this.color.isPresent();
+         }
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 981dc3a6791a465240f022e7c143bdeac6e42edb..7e0208c623c3f700687353a1b5a256bb454ef2b2 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -33,6 +33,40 @@ public interface WaypointTransmitter extends Waypoint {
+         }
+     }
+ 
++    // waypoint pairs start - what a moving source tells its receivers is the same packet for all of them, as long as it looks the same to them
++    record LastPacket(boolean track, java.util.UUID identifier, Object position, Waypoint.Icon icon, ClientboundTrackedWaypointPacket packet) {
++        private static final boolean ENABLED = !Boolean.getBoolean("opt.waypointPairs.off");
++        private static @org.jspecify.annotations.Nullable LastPacket last; // immutable, so it does not matter who sees which one
++
++        private boolean matches(final boolean track, final java.util.UUID identifier, final Object position, final Waypoint.Icon icon) {
++            return this.position == position && this.identifier == identifier && this.track == track
++                && this.icon.style == icon.style && this.icon.color.equals(icon.color);
++        }
++    }
++
++    private static ClientboundTrackedWaypointPacket packet(final boolean track, final LivingEntity source, final Waypoint.Icon currentIcon, final Object position) {
++        final java.util.UUID identifier = source.getUUID();
++        final LastPacket last = LastPacket.last;
++        if (LastPacket.ENABLED && last != null && last.matches(track, identifier, position, currentIcon)) {
++            return last.packet;
++        }
++        // the icon can be the one of the entity, which commands and plugins change; the packet keeps what it is now
++        final Waypoint.Icon icon = LastPacket.ENABLED ? currentIcon.copy() : currentIcon;
++        final ClientboundTrackedWaypointPacket packet;
++        if (position instanceof BlockPos blockPos) {
++            packet = track
++                ? ClientboundTrackedWaypointPacket.addWaypointPosition(identifier, icon, blockPos)
++                : ClientboundTrackedWaypointPacket.updateWaypointPosition(identifier, icon, blockPos);
++        } else {
++            packet = track
++                ? ClientboundTrackedWaypointPacket.addWaypointChunk(identifier, icon, (ChunkPos)position)
++                : ClientboundTrackedWaypointPacket.updateWaypointChunk(identifier, icon, (ChunkPos)position);
++        }
++        LastPacket.last = new LastPacket(track, identifier, position, icon, packet);
++        return packet;
++    }
++    // waypoint pairs end
++
+     static boolean isChunkVisible(final ChunkPos chunkPos, final ServerPlayer receiver) {
+         // Paper start - rewrite chunk system
+         final ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData playerChunkLoader = ((ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer)receiver).moonrise$getChunkLoader();
+@@ -148,7 +182,7 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+         @Override
+         public void connect() {
+-            this.receiver.connection.send(ClientboundTrackedWaypointPacket.addWaypointPosition(this.source.getUUID(), this.icon, this.lastPosition));
++            this.receiver.connection.send(packet(true, this.source, this.icon, this.lastPosition));
+         }
+ 
+         @Override
+@@ -160,7 +194,7 @@ public interface WaypointTransmitter extends Waypoint {
+         public void update() {
+             BlockPos currentPosition = this.source.blockPosition();
+             if (currentPosition.distManhattan(this.lastPosition) > 0) {
+-                this.receiver.connection.send(ClientboundTrackedWaypointPacket.updateWaypointPosition(this.source.getUUID(), this.icon, currentPosition));
++                this.receiver.connection.send(packet(false, this.source, this.icon, currentPosition));
+                 this.lastPosition = currentPosition;
+             }
+         }
+@@ -196,7 +230,7 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+         @Override
+         public void connect() {
+-            this.receiver.connection.send(ClientboundTrackedWaypointPacket.addWaypointChunk(this.source.getUUID(), this.icon, this.lastPosition));
++            this.receiver.connection.send(packet(true, this.source, this.icon, this.lastPosition));
+         }
+ 
+         @Override
+@@ -208,7 +242,7 @@ public interface WaypointTransmitter extends Waypoint {
+         public void update() {
+             ChunkPos currentPosition = this.source.chunkPosition();
+             if (currentPosition.getChessboardDistance(this.lastPosition) > 0) {
+-                this.receiver.connection.send(ClientboundTrackedWaypointPacket.updateWaypointChunk(this.source.getUUID(), this.icon, currentPosition));
++                this.receiver.connection.send(packet(false, this.source, this.icon, currentPosition));
+                 this.lastPosition = currentPosition;
+             }
+         }

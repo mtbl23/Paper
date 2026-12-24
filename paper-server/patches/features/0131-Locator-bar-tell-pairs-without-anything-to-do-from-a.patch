@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:52:24 -0500
+Subject: [PATCH] Locator bar: tell pairs without anything to do from a few
+ fields
+
+Most moves stay in the same block, and then a pair changes only with the
+visibility, game mode, vehicle or range of a player. What belongs to the
+player that moved is read once for all of its pairs.
+
+Part of -Dopt.waypointPairs.off=true and -Dopt.waypointPairs.check=true.
+
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index 0700fb6e4bfff1d1d033f729796759050eaf100d..32265e8e475c9cf7547e12d1e886fbe289a9d542 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -114,6 +114,14 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         }
+     }
+ 
++    private static void checkSettled(final Link link) {
++        io.papermc.paper.optcheck.OptCheck.count("waypointSettled");
++        final WaypointTransmitter.BlockConnection connection = (WaypointTransmitter.BlockConnection)link.connection;
++        if (connection.isBroken() || connection.distanceManhattan() != 0) {
++            io.papermc.paper.optcheck.OptCheck.fail("waypointSettled", link.source + " and " + link.receiver);
++        }
++    }
++
+     private void forgetPair(final ServerPlayer player, final WaypointTransmitter waypoint) {
+         this.columns.remove(waypoint);
+         this.rows.remove(player);
+@@ -160,7 +168,15 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         if (this.waypoints.contains(waypoint)) {
+             // waypoint pairs start
+             if (PAIRS) {
++                final net.minecraft.world.entity.LivingEntity source =
++                    waypoint instanceof net.minecraft.world.entity.LivingEntity living && WaypointTransmitter.isPlainSource(living) ? living : null;
++                final double range = source == null ? 0.0 : source.getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_TRANSMIT_RANGE);
+                 for (final Link link : this.column(waypoint).links) {
++                    if (source != null && WaypointTransmitter.isPlainReceiver(link.receiver) && WaypointTransmitter.isSettled(link.connection, source, link.receiver,
++                        Math.min(range, link.receiver.getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_RECEIVE_RANGE)))) {
++                        if (PAIRS_CHECK) checkSettled(link);
++                        continue;
++                    }
+                     this.updateConnection(link.receiver, waypoint, link.connection);
+                 }
+                 for (final ServerPlayer player : this.column(waypoint).missing) { // as they are now; creating one does not change the others
+@@ -223,7 +239,15 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+         // waypoint pairs start
+         if (PAIRS) {
++            final boolean plain = WaypointTransmitter.isPlainReceiver(player);
++            final double range = player.getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_RECEIVE_RANGE);
+             for (final Link link : this.row(player).links) {
++                if (plain && link.source instanceof net.minecraft.world.entity.LivingEntity source && WaypointTransmitter.isPlainSource(source)
++                    && WaypointTransmitter.isSettled(link.connection, source, player,
++                        Math.min(source.getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_TRANSMIT_RANGE), range))) {
++                    if (PAIRS_CHECK) checkSettled(link);
++                    continue;
++                }
+                 this.updateConnection(player, link.source, link.connection);
+             }
+             for (final WaypointTransmitter waypoint : this.row(player).missing) { // as they are now; creating one does not change the others
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 39de5dbe5b383b66ea528e10416af3716a900d1c..0cda35f2b85bc598fb224cf0e70bc94fa7b808a2 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -73,6 +73,27 @@ public interface WaypointTransmitter extends Waypoint {
+     }
+     // waypoint flush end
+ 
++    // waypoint pairs start
++    // A block connection is settled when neither isBroken nor update would do anything. These tests cover the pairs without special cases, with what
++    // is the same for all pairs of the player that moved read once; false only means that isBroken and update have to be asked.
++
++    /** Whether a source is visible to everyone who hides nobody, and is no spectator. */
++    static boolean isPlainSource(final LivingEntity source) {
++        return source.visibleByDefault && !source.isSpectator();
++    }
++
++    /** Whether a receiver hides nobody, is no spectator, and rides nothing (so it does not ride the source either). */
++    static boolean isPlainReceiver(final ServerPlayer receiver) {
++        return !receiver.isSpectator() && !receiver.isPassenger() && receiver.getBukkitEntity().hasPlainVisibility();
++    }
++
++    /** For a plain source and a plain receiver, with the smaller one of their ranges. */
++    static boolean isSettled(final Connection connection, final LivingEntity source, final ServerPlayer receiver, final double range) {
++        return connection instanceof EntityBlockConnection block && block.source == source && block.receiver == receiver
++            && block.lastPosition == source.blockPosition() && source.distanceToSqr(receiver) < Mth.square(range);
++    }
++    // waypoint pairs end
++
+     static boolean isChunkVisible(final ChunkPos chunkPos, final ServerPlayer receiver) {
+         // Paper start - rewrite chunk system
+         final ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData playerChunkLoader = ((ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer)receiver).moonrise$getChunkLoader();

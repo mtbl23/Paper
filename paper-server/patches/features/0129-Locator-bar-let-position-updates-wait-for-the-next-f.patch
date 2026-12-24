@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:49:03 -0500
+Subject: [PATCH] Locator bar: let position updates wait for the next flush
+
+Whenever a player walks into another block, every other player is told, and
+between two ticks each of these packets was flushed on its own. They wait
+for the next packet to the same player, or for the flush at the end of the
+tick at the latest. Order and contents stay the same; the position on the
+locator bar can arrive up to one tick later.
+
+-Dopt.waypointFlush.off=true restores the old path.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 77d51527fe3a0d0ec7f969f031cd2b7476a7655e..07b575b3afdaab26d9be4da679eb424f004cc447 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -515,6 +515,29 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         batchOpen = TRACKER_BATCH;
+     }
+ 
++    // waypoint flush start
++    // Between two ticks every packet is flushed on its own, which is a system call per packet on a real connection. Positions on the locator bar
++    // change whenever a player walks into another block, and every other player in the world is told. Those packets wait in the batch of their
++    // connection until something else is sent to that player, or until the server flushes all players at the end of the tick. The order of the
++    // packets does not change. Everything that writes, flushes or closes hands the batch over first (drainBatch).
++    private static final boolean WAYPOINTS_WAIT = TRACKER_BATCH && !Boolean.getBoolean("opt.waypointFlush.off");
++    private static @Nullable Packet<?> withoutHurry; // server thread only
++
++    /** Sends a packet that never changes any more to a player, whose connection may keep it back until the end of the tick. */
++    public static void sendWithoutHurry(final net.minecraft.server.network.ServerPlayerConnection connection, final Packet<?> packet) {
++        if (!WAYPOINTS_WAIT || !io.papermc.paper.util.MCUtil.isMainThread()) {
++            connection.send(packet);
++            return;
++        }
++        withoutHurry = packet;
++        try {
++            connection.send(packet);
++        } finally {
++            withoutHurry = null;
++        }
++    }
++    // waypoint flush end
++
+     public static void endBatch() {
+         batchOpen = false;
+         for (int i = 0, len = BATCHED.size(); i < len; ++i) {
+@@ -579,7 +602,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     private void sendPacket(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
+         this.sentPackets++;
+         // sub-track start
+-        if (listener == null && !flush && io.papermc.paper.util.MCUtil.isMainThread() && batchOpen) {
++        if (listener == null && io.papermc.paper.util.MCUtil.isMainThread() && (!flush && batchOpen || packet == withoutHurry && this.isFlushedEveryTick())) { // waypoint flush
+             synchronized (this.batchLock) {
+                 java.util.ArrayList<SharedPacket> packets = this.batch;
+                 if (packets == null) {
+@@ -645,6 +668,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+     }
+ 
++    // waypoint flush start - MinecraftServer#tickChildren flushes the players in the player list
++    private boolean isFlushedEveryTick() {
++        return this.packetListener instanceof net.minecraft.server.network.ServerGamePacketListenerImpl listener
++            && listener.player.connection == listener && listener.player.level().getServer().getPlayerList().getPlayer(listener.player.getUUID()) == listener.player;
++    }
++    // waypoint flush end
++
+     private void flush() {
+         this.drainBatch(); // sub-track
+         if (this.channel.eventLoop().inEventLoop()) {
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 7e0208c623c3f700687353a1b5a256bb454ef2b2..39de5dbe5b383b66ea528e10416af3716a900d1c 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -67,6 +67,12 @@ public interface WaypointTransmitter extends Waypoint {
+     }
+     // waypoint pairs end
+ 
++    // waypoint flush start - see Connection#sendWithoutHurry
++    private static void send(final ServerPlayer receiver, final ClientboundTrackedWaypointPacket packet) {
++        net.minecraft.network.Connection.sendWithoutHurry(receiver.connection, packet);
++    }
++    // waypoint flush end
++
+     static boolean isChunkVisible(final ChunkPos chunkPos, final ServerPlayer receiver) {
+         // Paper start - rewrite chunk system
+         final ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData playerChunkLoader = ((ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer)receiver).moonrise$getChunkLoader();
+@@ -136,12 +142,12 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+         @Override
+         public void connect() {
+-            this.receiver.connection.send(ClientboundTrackedWaypointPacket.addWaypointAzimuth(this.source.getUUID(), this.icon, this.lastAngle));
++            send(this.receiver, ClientboundTrackedWaypointPacket.addWaypointAzimuth(this.source.getUUID(), this.icon, this.lastAngle));
+         }
+ 
+         @Override
+         public void disconnect() {
+-            this.receiver.connection.send(ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
++            send(this.receiver, ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
+         }
+ 
+         @Override
+@@ -158,7 +164,7 @@ public interface WaypointTransmitter extends Waypoint {
+             Vec3 direction = this.receiver.position().subtract(this.source.position()).rotateClockwise90();
+             float currentAngle = (float)Mth.atan2(direction.z(), direction.x());
+             if (Mth.abs(currentAngle - this.lastAngle) > 0.008726646F) {
+-                this.receiver.connection.send(ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), this.icon, currentAngle));
++                send(this.receiver, ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), this.icon, currentAngle));
+                 this.lastAngle = currentAngle;
+                 this.refDx = dx; // sub-track
+                 this.refDz = dz; // sub-track
+@@ -182,19 +188,19 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+         @Override
+         public void connect() {
+-            this.receiver.connection.send(packet(true, this.source, this.icon, this.lastPosition));
++            send(this.receiver, packet(true, this.source, this.icon, this.lastPosition));
+         }
+ 
+         @Override
+         public void disconnect() {
+-            this.receiver.connection.send(ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
++            send(this.receiver, ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
+         }
+ 
+         @Override
+         public void update() {
+             BlockPos currentPosition = this.source.blockPosition();
+             if (currentPosition.distManhattan(this.lastPosition) > 0) {
+-                this.receiver.connection.send(packet(false, this.source, this.icon, currentPosition));
++                send(this.receiver, packet(false, this.source, this.icon, currentPosition));
+                 this.lastPosition = currentPosition;
+             }
+         }
+@@ -230,19 +236,19 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+         @Override
+         public void connect() {
+-            this.receiver.connection.send(packet(true, this.source, this.icon, this.lastPosition));
++            send(this.receiver, packet(true, this.source, this.icon, this.lastPosition));
+         }
+ 
+         @Override
+         public void disconnect() {
+-            this.receiver.connection.send(ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
++            send(this.receiver, ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
+         }
+ 
+         @Override
+         public void update() {
+             ChunkPos currentPosition = this.source.chunkPosition();
+             if (currentPosition.getChessboardDistance(this.lastPosition) > 0) {
+-                this.receiver.connection.send(packet(false, this.source, this.icon, currentPosition));
++                send(this.receiver, packet(false, this.source, this.icon, currentPosition));
+                 this.lastPosition = currentPosition;
+             }
+         }
