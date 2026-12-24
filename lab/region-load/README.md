@@ -8,11 +8,14 @@ single-threaded builds: this load is real time, so runs are not tick-for-tick th
 ## What it does
 
 - 20 script steps per second of wall time for every player, whatever the server manages. A server that ticks late gets several steps in
-  one tick, as with real clients. More than 40 steps behind (2 s): the rest is dropped and counted as `skipped`.
+  one tick, as with real clients. No step is ever dropped. A player that could not move (terrain not loaded, teleport under way, slow
+  ticks) catches up at no more than twice the normal speed, and the seconds it is still behind are reported (`behind`).
 - Each player's steps run on that player's entity scheduler: on a Folia-family server the thread of the region that owns the player,
   on a Paper-family server the server thread. Chunks that are not loaded are never loaded from there; a player at the edge of the loaded
-  world waits (`held`).
-- Teleports: load the target chunk, read its height on the region that owns it, then `teleportAsync` from the region that owns the
+  world waits (`held_ticks`). The driver asks the same question as the server: every chunk within 3 blocks of the move must be loaded.
+  Folia always refuses other moves, Paper by default does not, so the driver waits on both.
+- A move that the server refuses is not counted: the script stays where the player really is and tries again a little higher.
+- Teleports: load the 3x3 chunks at the target (urgent, as the servers' own teleports do), read its height on the region that owns it, then `teleportAsync` from the region that owns the
   player. Both servers take the same path.
 - Midnight, clear weather, time and weather stopped, view and simulation distance 10.
 
@@ -22,11 +25,12 @@ numbers, and a player in front of a cliff rises 8 blocks per step before moving 
 ## Output of a run
 
 - `ticks.csv`, one row per region tick that ended in the window (Paper: per server tick, region 0, world `all`): start and duration (ms),
-  CPU time of the tick (ms), region id, world, players, entities, creatures (mobs, counted every 20 ticks), loaded chunks, thread, and
-  the players in it. Folia gives a region a new id when it splits. Work done between ticks (chunk tasks) is not in the duration on
+  CPU time of the tick (ms), region id, world, players, entities, creatures (mobs), loaded chunks, how many of these
+  entities, creatures and chunks tick, thread, and the players in it. Creatures and ticking entities are counted every 20 ticks. An
+  entity ticks when its chunk is within simulation distance; the activation range can still make its tick a short one. Folia gives a region a new id when it splits. Work done between ticks (chunk tasks) is not in the duration on
   either server; it does show in the ticks per second and in the CPU total.
 - `players.csv`, one row per player per second, running totals. `x`,`z` show that the player really moves.
-- `summary.txt`: ticks per second per player, CPU seconds of the process and per kind of thread, GC time, spawner block spawns. The last line is `DONE`,
+- `summary.txt`: ticks per second, distance, seconds behind and refused moves per player, chunks loaded and generated per second, CPU seconds of the process and per kind of thread, GC time, spawner block spawns. The last line is `DONE`,
   or `BAD` when a player was lost or the script failed. The report leaves such runs out.
 
 ## Commands (Linux, Java 25 runtime only)
@@ -46,6 +50,13 @@ puts player 0 next to it and adds `farm ...` lines to the summary.
 Report columns: share of players with at least 19 ticks per second over the window; share of player time (5 s pieces) at that speed; median and
 lowest player; tick time p50 and p95 of the median player and p95 of the worst; share of player ticks over 50 ms; CPU cores used; CPU
 seconds; regions with players in a 5 s piece.
+
+A second table shows the work done, so that a server cannot look fast by doing less: blocks per second of the explorers (5.6 when on
+time), seconds behind the script at the end, teleports per player and how long one took, chunks loaded and generated per second, and
+entity, creature and chunk ticks per second summed over all regions. Compare tick times only when explorer distance and chunk
+ticks both agree. `behind` says how much a server could not keep up. Explorers can also be on time while the terrain around them is
+still filling in: then `chunk_t/s` is lower, and that server's ticks look cheap because they had less to do. When the chunk worker
+threads are at 100% (`thread_cpu_seconds`, `Paper Common Worker`), use a world where the paths are already generated. A server at fewer ticks per second also has fewer entity ticks per second.
 
 ## Build
 

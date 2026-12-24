@@ -78,14 +78,16 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class RegionLoad extends JavaPlugin implements Listener {
     static final boolean FOLIA = folia();
     private static final int PLAYERS = Integer.getInteger("load.players", 20);
+    private static final int FIRST = Integer.getInteger("load.first", 0); // number of the first player: small tests can pick the players of a big run
     private static final long SEED = Long.getLong("load.seed", 1L);
     private static final int WARM = Integer.getInteger("load.warm", 120);
     private static final int SECS = Integer.getInteger("load.secs", 180);
     private static final int JOIN_MS = Integer.getInteger("load.join.ms", 250);
     private static final int TELEPORT_EVERY = Integer.getInteger("load.teleport.every", 600);
     private static final double SPEED = Double.parseDouble(System.getProperty("load.speed", "0.28")); // sprinting, blocks per step
-    private static final int MAX_STEPS = 40; // a client that is this far behind has lost the connection in all but name
+    private static final int CATCH_UP = 2; // a player that is behind the script moves at most this many times faster until it is back on time
     private static final double MAX_RISE = 8.0; // blocks per step
+    private static final int STALL_MS = Integer.getInteger("load.stall", 0); // tests only: every 40th tick of every player lasts this much longer
     private static final long STEP_NS = 50_000_000L;
 
     // {dimension, x, z}: the same machine areas as LabReplay
@@ -109,10 +111,12 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         final AtomicInteger unconfirmed = new AtomicInteger(); // position packets not answered yet
         final ConcurrentLinkedQueue<Packet<?>> acks = new ConcurrentLinkedQueue<>();
         long nextTeleport;
-        long step; // script position; only the owning region touches it
+        // only the owning region touches these
+        long step, lastDue; // script position; steps due at the last tick
+        double lift; // extra height after a refused move
         // written by the owning region, read by the monitor
-        volatile long ticks, steps, held, skipped, teleports;
-        final AtomicInteger positions = new AtomicInteger(); // position packets sent by the server: 1 for the join, 1 per teleport, the rest are corrections
+        volatile long ticks, steps, held, refused, teleports, teleportNanos;
+        volatile double distance, behind; // blocks walked or flown (teleports left out); seconds behind the script
         volatile double x, z;
         volatile String lost;
         final AtomicLong bytes = new AtomicLong(), packets = new AtomicLong();
@@ -121,14 +125,17 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     private final List<Bot> bots = new ArrayList<>();
     private final ConcurrentHashMap<ServerPlayer, Bot> byPlayer = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<String> rows = new ConcurrentLinkedQueue<>();
-    private final ConcurrentHashMap<Long, long[]> creatures = new ConcurrentHashMap<>(); // region id -> {next count at tick, creatures}
+    private final ConcurrentHashMap<Long, long[]> creatures = new ConcurrentHashMap<>(); // region id -> {ticks until the next count, creatures, ticking entities, ticking creatures}
     private final ConcurrentHashMap<String, AtomicInteger> spawners = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, AtomicInteger> refused = new ConcurrentHashMap<>();
     private final AtomicLong errors = new AtomicLong();
     private final com.sun.management.ThreadMXBean threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
     private final ThreadLocal<long[]> cpuStart = ThreadLocal.withInitial(() -> new long[1]);
+    private final AtomicLong chunksLoaded = new AtomicLong(), chunksGenerated = new AtomicLong();
     private MinecraftServer server;
     private ServerLevel[] levels;
     private Path out;
+    private java.lang.reflect.Field tickList; // Paper-family only: ServerLevel.entityTickList
     private volatile long scriptStart; // nanoTime of step 0; 0 while players are still joining
     private volatile long measureStart, measureEnd; // nanoTime
     private FarmCheck farm;
@@ -174,7 +181,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         final double cpu = (this.threads.getCurrentThreadCpuTime() - this.cpuStart.get()[0]) / 1e6;
         final long region;
         final String world;
-        final int players, entities, chunks;
+        final int players, entities, chunks, tickingChunks;
         final StringBuilder who = new StringBuilder();
         if (FOLIA) {
             final FoliaSide.Region r = FoliaSide.current();
@@ -183,31 +190,34 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             players = r.players().size();
             entities = r.entities();
             chunks = r.chunks();
+            tickingChunks = r.tickingChunks();
             for (final ServerPlayer p : r.players()) {
                 this.who(who, p);
             }
         } else {
             region = 0L;
             world = "all";
-            int e = 0, c = 0;
+            int e = 0, c = 0, t = 0;
             for (final ServerLevel level : this.levels) {
                 e += level.moonrise$getEntityLookup().getEntityCount();
                 c += level.moonrise$getLoadedChunks().size();
+                t += level.moonrise$getEntityTickingChunks().size();
             }
             entities = e;
             chunks = c;
+            tickingChunks = t;
             players = this.server.getPlayerList().getPlayers().size();
             for (final ServerPlayer p : this.server.getPlayerList().getPlayers()) {
                 this.who(who, p);
             }
         }
-        final long[] seen = this.creatures.computeIfAbsent(region, k -> new long[2]); // counted once a second, by the thread that owns them
+        final long[] seen = this.creatures.computeIfAbsent(region, k -> new long[4]); // counted once a second, by the thread that owns them
         if (seen[0]-- <= 0L) {
             seen[0] = 19L;
-            seen[1] = this.countCreatures();
+            this.count(seen);
         }
-        this.rows.add(String.format(Locale.ROOT, "%.3f,%.3f,%.3f,%d,%s,%d,%d,%d,%d,%s,%s", (end - base) / 1e6 - event.getTickDuration(), event.getTickDuration(), cpu,
-            region, world, players, entities, seen[1], chunks, Thread.currentThread().getName().replace(',', '_'), who));
+        this.rows.add(String.format(Locale.ROOT, "%.3f,%.3f,%.3f,%d,%s,%d,%d,%d,%d,%d,%d,%d,%s,%s", (end - base) / 1e6 - event.getTickDuration(), event.getTickDuration(), cpu,
+            region, world, players, entities, seen[1], chunks, seen[2], seen[3], tickingChunks, Thread.currentThread().getName().replace(',', '_'), who));
     }
 
     private void who(final StringBuilder to, final ServerPlayer p) {
@@ -217,20 +227,44 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         }
     }
 
-    private long countCreatures() {
-        long n = 0;
+    private void count(final long[] to) {
+        to[1] = to[2] = to[3] = 0L;
+        final java.util.function.Consumer<Entity> all = e -> to[1] += e instanceof Mob ? 1 : 0;
+        final java.util.function.Consumer<Entity> ticking = e -> {
+            to[2]++;
+            to[3] += e instanceof Mob ? 1 : 0;
+        };
         if (FOLIA) {
-            for (final Entity e : FoliaSide.entities()) {
-                n += e instanceof Mob ? 1 : 0;
-            }
-        } else {
-            for (final ServerLevel level : this.levels) {
-                for (final Entity e : level.moonrise$getEntityLookup().getAll()) {
-                    n += e instanceof Mob ? 1 : 0;
-                }
-            }
+            FoliaSide.entities().forEach(all);
+            FoliaSide.tickingEntities(ticking);
+            return;
         }
-        return n;
+        try {
+            for (final ServerLevel level : this.levels) {
+                level.moonrise$getEntityLookup().getAll().forEach(all);
+                ((net.minecraft.world.level.entity.EntityTickList) this.tickList.get(level)).forEach(ticking);
+            }
+        } catch (final IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @EventHandler
+    public void onChunkLoad(final org.bukkit.event.world.ChunkLoadEvent event) {
+        this.chunksLoaded.incrementAndGet();
+        if (event.isNewChunk()) {
+            this.chunksGenerated.incrementAndGet();
+        }
+    }
+
+    /** The server sent a player back. */
+    @EventHandler
+    public void onRefused(final io.papermc.paper.event.player.PlayerFailMoveEvent event) {
+        this.refused.computeIfAbsent(event.getFailReason().name(), k -> new AtomicInteger()).incrementAndGet();
+        final Bot b = this.byPlayer.get(((org.bukkit.craftbukkit.entity.CraftPlayer) event.getPlayer()).getHandle());
+        if (b != null) {
+            b.refused++;
+        }
     }
 
     @EventHandler(ignoreCancelled = true)
@@ -255,6 +289,10 @@ public final class RegionLoad extends JavaPlugin implements Listener {
 
     private void run() throws Exception {
         Files.createDirectories(this.out);
+        if (!FOLIA) {
+            this.tickList = ServerLevel.class.getDeclaredField("entityTickList");
+            this.tickList.setAccessible(true);
+        }
         final CountDownLatch up = new CountDownLatch(1);
         Bukkit.getGlobalRegionScheduler().run(this, t -> { // first tick
             this.levels = new ServerLevel[] {this.server.overworld(), this.server.getLevel(Level.NETHER), this.server.getLevel(Level.END)};
@@ -276,28 +314,27 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             final Bot b = this.role(i);
             this.bots.add(b);
             this.join(b);
-            Thread.sleep(JOIN_MS);
-        }
-        final long joinBy = System.nanoTime() + 300_000_000_000L;
-        for (final Bot b : this.bots) {
-            while (b.player == null) {
+            // one at a time: the servers never build two players at once, and building one is not thread-safe
+            for (final long joinBy = System.nanoTime() + 300_000_000_000L; b.player == null; Thread.sleep(20L)) {
                 if (b.lost != null || System.nanoTime() > joinBy) {
                     throw new IllegalStateException("player " + b.index + " did not join: " + b.lost);
                 }
-                Thread.sleep(50L);
             }
+            Thread.sleep(JOIN_MS);
         }
         System.out.println("load: " + PLAYERS + " players joined, folia=" + FOLIA + (FOLIA ? " region threads=" + FoliaSide.threads() + " grid exponent=" + FoliaSide.grid() : ""));
         this.scriptStart = System.nanoTime();
         try (BufferedWriter ticks = Files.newBufferedWriter(this.out.resolve("ticks.csv")); BufferedWriter players = Files.newBufferedWriter(this.out.resolve("players.csv"))) {
-            ticks.write("start_ms,duration_ms,cpu_ms,region,world,players,entities,creatures,chunks,thread,bots\n");
-            players.write("second,bot,role,ticks,steps,held,skipped,teleports,connected,x,z\n");
+            ticks.write("start_ms,duration_ms,cpu_ms,region,world,players,entities,creatures,chunks,ticking_entities,ticking_creatures,ticking_chunks,thread,bots\n");
+            players.write("second,bot,role,ticks,steps,distance,behind_s,held,refused,teleports,connected,x,z\n");
             this.sleepUntil(this.scriptStart + WARM * 1_000_000_000L);
 
             final Map<String, Long> cpuBefore = this.threadCpu();
             final long processBefore = processCpu(), gcBefore = gcMillis();
             final long[] sent = this.sent();
-            final long[] tickBefore = this.bots.stream().mapToLong(b -> b.ticks).toArray(), stepBefore = this.bots.stream().mapToLong(b -> b.steps).toArray();
+            final long loadedBefore = this.chunksLoaded.get(), generatedBefore = this.chunksGenerated.get();
+            final List<Mark> before = this.bots.stream().map(Mark::of).toList();
+            this.refused.clear();
             this.spawners.clear();
             final long start = System.nanoTime();
             this.measureStart = start;
@@ -305,29 +342,26 @@ public final class RegionLoad extends JavaPlugin implements Listener {
                 this.sleepUntil(start + s * 1_000_000_000L);
                 for (final Bot b : this.bots) {
                     this.checkConnected(b);
-                    players.write(String.format(Locale.ROOT, "%d,%d,%s,%d,%d,%d,%d,%d,%b,%.1f,%.1f%n", s, b.index, b.role, b.ticks, b.steps, b.held, b.skipped, b.teleports, b.lost == null, b.x, b.z));
+                    players.write(String.format(Locale.ROOT, "%d,%d,%s,%d,%d,%.1f,%.2f,%d,%d,%d,%b,%.1f,%.1f%n", s, b.index, b.role, b.ticks, b.steps, b.distance, b.behind, b.held, b.refused, b.teleports, b.lost == null, b.x, b.z));
                 }
                 this.flush(ticks);
             }
             this.measureEnd = System.nanoTime();
-            final long[] ticked = this.bots.stream().mapToLong(b -> b.ticks).toArray(), stepped = this.bots.stream().mapToLong(b -> b.steps).toArray();
-            for (int i = 0; i < PLAYERS; i++) {
-                ticked[i] -= tickBefore[i];
-                stepped[i] -= stepBefore[i];
-            }
+            final List<Mark> at = this.bots.stream().map(Mark::of).toList();
+            final long loaded = this.chunksLoaded.get() - loadedBefore, generated = this.chunksGenerated.get() - generatedBefore;
             final double secs = (this.measureEnd - start) / 1e9;
             final long process = processCpu() - processBefore;
             final Map<String, Long> cpuAfter = this.threadCpu();
             final long[] sentAfter = this.sent();
             Thread.sleep(500L); // region ticks that ended inside the window have logged by now
             this.flush(ticks);
-            this.summary(secs, process, cpuBefore, cpuAfter, gcMillis() - gcBefore, sentAfter[0] - sent[0], sentAfter[1] - sent[1], ticked, stepped);
+            this.summary(secs, process, cpuBefore, cpuAfter, gcMillis() - gcBefore, sentAfter[0] - sent[0], sentAfter[1] - sent[1], before, at, loaded, generated);
         }
         System.out.println("LOAD DONE");
     }
 
     private void summary(final double secs, final long process, final Map<String, Long> before, final Map<String, Long> after, final long gc, final long bytes, final long packets,
-                         final long[] ticked, final long[] stepped) throws Exception {
+                         final List<Mark> from, final List<Mark> to, final long loaded, final long generated) throws Exception {
         final long connected = this.bots.stream().filter(b -> b.lost == null).count();
         try (BufferedWriter w = Files.newBufferedWriter(this.out.resolve("summary.txt"))) {
             w.write("label " + System.getProperty("load.label", Bukkit.getName()) + "\nserver " + Bukkit.getName() + " " + Bukkit.getVersion() + "\nfolia " + FOLIA + "\n");
@@ -337,10 +371,14 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             w.write("players " + PLAYERS + "\nconnected " + connected + "\nseed " + SEED + "\nwarm " + WARM + "\nseconds " + secs + "\ncpus " + Runtime.getRuntime().availableProcessors() + "\n");
             w.write("script_errors " + this.errors.get() + "\nprocess_cpu_seconds " + process / 1e9 + "\ngc_ms " + gc + "\n");
             w.write("bytes_per_player_second " + bytes / secs / PLAYERS + "\npackets_per_player_second " + packets / secs / PLAYERS + "\n");
+            w.write("chunks_loaded_per_second " + loaded / secs + "\nchunks_generated_per_second " + generated / secs + "\nmoves_refused " + this.refused + "\n");
             w.write("spawner_blocks_active " + this.spawners.size() + "\nspawner_block_spawns " + this.spawners.values().stream().mapToInt(AtomicInteger::get).sum() + "\n");
             for (final Bot b : this.bots) {
-                w.write(String.format(Locale.ROOT, "player %d %s tps %.2f steps_per_second %.2f held %d skipped %d teleports %d corrections %d %s%n", b.index, b.role, ticked[b.index] / secs,
-                    stepped[b.index] / secs, b.held, b.skipped, b.teleports, b.positions.get() - b.teleports - 1, b.lost == null ? "connected" : "LOST: " + b.lost));
+                final Mark f = from.get(b.index), t = to.get(b.index);
+                final long teleports = t.teleports - f.teleports;
+                w.write(String.format(Locale.ROOT, "player %d %s tps %.2f steps_per_second %.2f distance_per_second %.2f behind_start %.2f behind_end %.2f held_ticks %d refused %d teleports %d teleport_seconds %.2f %s%n",
+                    b.index, b.role, (t.ticks - f.ticks) / secs, (t.steps - f.steps) / secs, (t.distance - f.distance) / secs, f.behind, t.behind, t.held - f.held, t.refused - f.refused,
+                    teleports, teleports == 0L ? 0.0 : (t.teleportNanos - f.teleportNanos) / 1e9 / teleports, b.lost == null ? "connected" : "LOST: " + b.lost));
             }
             for (final Map.Entry<String, Long> e : after.entrySet()) {
                 final double s = (e.getValue() - before.getOrDefault(e.getKey(), 0L)) / 1e9;
@@ -352,6 +390,13 @@ public final class RegionLoad extends JavaPlugin implements Listener {
                 w.write(this.farm.report());
             }
             w.write(connected == PLAYERS && this.errors.get() == 0L ? "DONE\n" : "BAD: a player was lost or the script failed, do not use this run\n");
+        }
+    }
+
+    /** A player's running totals at one moment. */
+    private record Mark(long ticks, long steps, long held, long refused, long teleports, long teleportNanos, double distance, double behind) {
+        static Mark of(final Bot b) {
+            return new Mark(b.ticks, b.steps, b.held, b.refused, b.teleports, b.teleportNanos, b.distance, b.behind);
         }
     }
 
@@ -410,11 +455,12 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     private Bot role(final int i) {
         final Bot b = new Bot();
         b.index = i;
-        b.rng = new Random(SEED * 1000003L + i * 7919L);
+        final int who = i + FIRST;
+        b.rng = new Random(SEED * 1000003L + who * 7919L);
         final String slots = System.getProperty("load.slots");
-        final int slot = slots == null ? i % 10 : Integer.parseInt(slots.split("\\.")[i % slots.split("\\.").length]);
+        final int slot = slots == null ? who % 10 : Integer.parseInt(slots.split("\\.")[i % slots.split("\\.").length]);
         b.role = slot < 3 ? Role.FARM : slot < 6 ? Role.EXPLORE : slot < 8 ? Role.TELEPORT : slot == 8 ? Role.NETHER : Role.END;
-        b.nextTeleport = TELEPORT_EVERY - i * 37L % TELEPORT_EVERY; // the first step > 0 at which LabReplay teleports this player
+        b.nextTeleport = TELEPORT_EVERY - who * 37L % TELEPORT_EVERY; // the first step > 0 at which LabReplay teleports this player
         b.angle = b.rng.nextDouble() * Math.PI * 2.0;
         b.dirX = Math.cos(b.angle);
         b.dirZ = Math.sin(b.angle);
@@ -428,7 +474,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
                 b.fixedY = FarmCheck.SPAWNER_Y;
             }
             case FARM -> {
-                final int[] f = FARMS[(i / 10 * 3 + slot) % FARMS.length];
+                final int[] f = FARMS[(who / 10 * 3 + slot) % FARMS.length];
                 b.dim = f[0];
                 b.cx = f[1] + (b.rng.nextDouble() - 0.5) * 32.0;
                 b.cz = f[2] + (b.rng.nextDouble() - 0.5) * 32.0;
@@ -548,7 +594,6 @@ public final class RegionLoad extends JavaPlugin implements Listener {
                 this.b.acks.add(new ServerboundKeepAlivePacket(k.getId()));
             } else if (msg instanceof ClientboundPlayerPositionPacket pp) {
                 this.b.unconfirmed.incrementAndGet();
-                this.b.positions.incrementAndGet();
                 this.b.acks.add(new ServerboundAcceptTeleportationPacket(pp.id(), pp.change().position().x, pp.change().position().y, pp.change().position().z, pp.change().yRot(), pp.change().xRot()));
             } else if (msg instanceof ClientboundChunkBatchFinishedPacket) {
                 this.b.acks.add(new ServerboundChunkBatchReceivedPacket(25.0F));
@@ -564,24 +609,34 @@ public final class RegionLoad extends JavaPlugin implements Listener {
 
     private void tick(final Bot b) {
         b.ticks++;
+        if (STALL_MS > 0 && b.ticks % 40L == 0L) { // tests only: a slow tick
+            java.util.concurrent.locks.LockSupport.parkNanos(STALL_MS * 1_000_000L);
+        }
         try {
             this.answer(b);
             final long start = this.scriptStart;
             if (start == 0L || b.player == null) {
                 return;
             }
-            long due = (System.nanoTime() - start) / STEP_NS;
-            if (due - b.step > MAX_STEPS) {
-                b.skipped += due - b.step - MAX_STEPS;
-                b.step = due - MAX_STEPS;
-            }
-            while (b.step < due && !b.moving && b.unconfirmed.get() == 0) {
-                this.step(b);
-                b.step++;
-                b.steps++;
+            final long due = (System.nanoTime() - start) / STEP_NS;
+            // Steps are never dropped: a player that could not move (terrain, teleport, slow ticks) catches up, and what is left is reported.
+            long budget = Math.min(due - b.step, CATCH_UP * (due - b.lastDue) + 1L);
+            b.lastDue = due;
+            final net.minecraft.world.phys.Vec3 at = b.player.position();
+            for (int packet = 1; budget > 0L && !b.moving && b.unconfirmed.get() == 0; packet++) {
+                final Result result = this.step(b, at, packet);
                 // a client ends every tick with this; the server kicks for a second move without it
                 b.player.connection.handleClientTickEnd(ServerboundClientTickEndPacket.INSTANCE);
+                if (result == Result.WAIT) {
+                    break;
+                }
+                if (result == Result.DONE) {
+                    b.step++;
+                    b.steps++;
+                    budget--;
+                }
             }
+            b.behind = (due - b.step) * (STEP_NS / 1e9);
             b.x = b.player.getX();
             b.z = b.player.getZ();
         } catch (final Throwable t) {
@@ -606,7 +661,11 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         }
     }
 
-    private void step(final Bot b) {
+    /** DONE: the step is over. RISE: flew up a cliff, the step is still to do. WAIT: try the same step again next tick. */
+    private enum Result { DONE, RISE, WAIT }
+
+    /** One script step. tickStart: where the player was when this server tick began; packet: how many moves this tick has had, with this one. */
+    private Result step(final Bot b, final net.minecraft.world.phys.Vec3 tickStart, final int packet) {
         final ServerPlayer p = b.player;
         final ServerLevel level = p.level();
         if (b.role == Role.TELEPORT && b.step >= b.nextTeleport) {
@@ -615,70 +674,108 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             b.cz = b.rng.nextInt(16000) - 8000;
             b.moving = true;
             this.teleport(b, level.getWorld(), b.cx, b.cz);
-            return;
+            return Result.DONE;
         }
-        final double x, z, oldX = b.cx, oldZ = b.cz;
+        final double x, z;
         final float yaw;
         if (b.role == Role.FARM || b.role == Role.TELEPORT || b.role == Role.CHECK) { // walk a small circle
-            b.angle += 0.1;
-            x = b.cx + Math.cos(b.angle) * 2.5;
-            z = b.cz + Math.sin(b.angle) * 2.5;
-            yaw = (float) Math.toDegrees(b.angle);
+            final double angle = b.angle + 0.1;
+            x = b.cx + Math.cos(angle) * 2.5;
+            z = b.cz + Math.sin(angle) * 2.5;
+            yaw = (float) Math.toDegrees(angle);
         } else {
             x = b.cx + b.dirX * SPEED;
             z = b.cz + b.dirZ * SPEED;
             yaw = (float) Math.toDegrees(Math.atan2(-b.dirX, b.dirZ));
-            if (level.getChunkIfLoaded(Mth.floor(x) >> 4, Mth.floor(z) >> 4) == null) {
-                b.held++; // a client stops at the edge of the loaded world; the server would send it back
-                return;
-            }
-            b.cx = x;
-            b.cz = z;
         }
+        final double ground = b.clip ? surface(level, x, z) : 0.0;
+        if (Double.isNaN(ground) || level.getChunkIfLoaded(Mth.floor(x) >> 4, Mth.floor(z) >> 4) == null) {
+            b.held++; // a client stops at the edge of the loaded world
+            return Result.WAIT;
+        }
+        final double fromX = p.getX(), fromZ = p.getZ();
         if (b.clip) {
-            final double ground = surface(level, x, z), from = p.getY();
-            if (ground > from + MAX_RISE) { // a cliff: fly up beside it first. The server sends back a move of over 10 blocks, and would do so for ever
-                b.cx = oldX;
-                b.cz = oldZ;
-                p.connection.handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(p.getX(), from + MAX_RISE, p.getZ(), yaw, 10.0F, false, false));
-            } else {
-                p.connection.handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(x, Math.max(ground, from - MAX_RISE), z, yaw, 10.0F, false, false));
+            final double fromY = p.getY(), wantY = ground + b.lift;
+            final boolean rise = wantY > fromY + MAX_RISE; // a cliff: fly up beside it first
+            final double toX = rise ? fromX : x, toZ = rise ? fromZ : z, toY = rise ? fromY + MAX_RISE : Math.max(wantY, fromY - MAX_RISE);
+            // The server refuses a tick that ends over 10 blocks from where it began, times the number of moves when that is 5 or less.
+            final double reach = packet <= 5 ? 9.0 * packet : 9.0;
+            if (tickStart.distanceToSqr(toX, toY, toZ) > reach * reach) {
+                return Result.WAIT;
             }
+            // The server also refuses a move with any chunk within 3 blocks of the way not loaded.
+            if (!level.areChunksLoadedForMove(p.getBoundingBox().expandTowards(toX - fromX, toY - fromY, toZ - fromZ))) {
+                b.held++;
+                return Result.WAIT;
+            }
+            p.connection.handleMovePlayer(new ServerboundMovePlayerPacket.PosRot(toX, toY, toZ, yaw, 10.0F, false, false));
+            if (Math.abs(p.getX() - toX) > 1.0E-4 || Math.abs(p.getY() - toY) > 1.0E-4 || Math.abs(p.getZ() - toZ) > 1.0E-4) {
+                b.lift = Math.min(b.lift + 2.0, 32.0); // refused: the script stays where the player is, and tries a little higher
+                return Result.WAIT;
+            }
+            if (rise) {
+                return Result.RISE;
+            }
+            b.lift = 0.0;
         } else {
             p.absSnapTo(x, p.getY(), z, yaw, 10.0F);
             p.connection.resetPosition();
             level.getChunkSource().move(p);
         }
+        // only now, so that a step that did not happen leaves the script where the player is
+        if (b.role == Role.EXPLORE || b.role == Role.NETHER || b.role == Role.END) {
+            b.cx = x;
+            b.cz = z;
+        } else {
+            b.angle += 0.1;
+        }
+        b.distance += Math.hypot(x - fromX, z - fromZ);
+        return Result.DONE;
     }
 
-    /** Load the target, read its height on the region that owns it, then move from the region that owns the player. Same path on both servers. */
+    /**
+     * Load the target, read its height on the region that owns it, then move from the region that owns the player. Same path on both
+     * servers. The load is urgent, as in the servers' own teleports: at normal priority it waits behind the terrain of every explorer.
+     */
     private void teleport(final Bot b, final World world, final double x, final double z) {
+        final long asked = System.nanoTime();
         final int cx = Mth.floor(x) >> 4, cz = Mth.floor(z) >> 4;
-        world.getChunkAtAsync(cx, cz, true, false, chunk -> { // on the thread that owns the target
-            final ServerLevel level = this.levels[0];
-            TickThread.ensureTickThread(level, cx, cz, "reading a teleport target");
-            final Location to = new Location(world, x, surface(level, x, z), z);
-            b.player.getBukkitEntity().getScheduler().run(this, t -> b.player.getBukkitEntity().teleportAsync(to).whenComplete((ok, error) -> {
-                if (error != null || !Boolean.TRUE.equals(ok)) {
-                    this.errors.incrementAndGet();
-                    this.getLogger().severe("teleport of player " + b.index + " failed: " + error);
-                }
-                b.teleports++;
-                b.moving = false;
-            }), null);
+        // the 3x3 chunks, so that the height is right at a chunk border too
+        world.getChunksAtAsync(cx - 1, cz - 1, cx + 1, cz + 1, true, () -> { // on the thread that owns the target
+            try {
+                final ServerLevel level = this.levels[0];
+                TickThread.ensureTickThread(level, cx, cz, "reading a teleport target");
+                final Location to = new Location(world, x, surface(level, x, z), z);
+                b.player.getBukkitEntity().getScheduler().run(this, t -> b.player.getBukkitEntity().teleportAsync(to).whenComplete((ok, error) -> {
+                    if (error != null || !Boolean.TRUE.equals(ok)) {
+                        this.failed(b, "teleport", error);
+                    }
+                    b.teleportNanos += System.nanoTime() - asked;
+                    b.teleports++;
+                    b.moving = false;
+                }), () -> this.failed(b, "teleport, player gone", null));
+            } catch (final Throwable t) {
+                this.failed(b, "teleport", t);
+            }
         });
     }
 
-    /** Highest ground around a spot. Neighbour chunks that are not loaded are left out: loading them here could reach into another region. */
+    private void failed(final Bot b, final String what, final Throwable why) {
+        this.errors.incrementAndGet();
+        this.getLogger().log(java.util.logging.Level.SEVERE, what + " of player " + b.index + " failed", why);
+    }
+
+    /** Highest ground around a spot, or NaN when a chunk there is not loaded. Never loads: that could reach into another region. */
     private static double surface(final ServerLevel level, final double x, final double z) {
         int y = level.getMinY();
         for (int dx = -1; dx <= 1; dx++) {
             for (int dz = -1; dz <= 1; dz++) {
                 final int bx = Mth.floor(x) + dx, bz = Mth.floor(z) + dz;
                 final var chunk = level.getChunkIfLoaded(bx >> 4, bz >> 4);
-                if (chunk != null) {
-                    y = Math.max(y, chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, bx & 15, bz & 15));
+                if (chunk == null) {
+                    return Double.NaN;
                 }
+                y = Math.max(y, chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, bx & 15, bz & 15));
             }
         }
         return y + 1.2;

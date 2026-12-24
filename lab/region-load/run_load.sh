@@ -2,7 +2,7 @@
 # One real-time run on a throwaway copy of a world. Linux (or macOS for small tests), Java 25 runtime only.
 # run_load.sh <server.jar> <world dir> <run dir> [load properties: players=24 warm=120 secs=180 seed=1 slots=0.3.6.8.9 farm=true label=folia-2t ...]
 # env: JAVA (java), HEAP (8G), JVM (extra flags), THREADS (region threads, Folia family only, default 2), GRID (grid exponent, default 4),
-#      PORT (25871), LIMIT (seconds before the server is killed, default warm + secs + 900), OVERLAY=1 (root on Linux: overlay mount instead of a copy)
+#      YML (more lines for config/paper-global.yml), PORT (25871), LIMIT (seconds before the server is killed, default warm + secs + 900), OVERLAY=1 (root on Linux: overlay mount instead of a copy)
 set -euo pipefail
 JAR=$(realpath "$1"); WORLD=$(realpath "$2"); mkdir -p "$3"; RUN=$(realpath "$3"); shift 3
 HERE=$(cd "$(dirname "$0")" && pwd); PLUGIN=${PLUGIN:-$HERE/RegionLoad.jar}; [ -f "$PLUGIN" ] || PLUGIN=$HERE/build/RegionLoad.jar
@@ -37,6 +37,7 @@ cat > "$S/config/paper-global.yml" <<P
 threaded-regions:
   threads: ${THREADS:-2}
   grid-exponent: ${GRID:-4}
+${YML:-}
 P
 # spigot.yml and bukkit.yml stay at each server's defaults, which are the same file in both families
 echo "$JAR world=$WORLD THREADS=${THREADS:-2} GRID=${GRID:-4} HEAP=${HEAP:-8G} JVM=${JVM:-} $*" > "$RUN/cmd.txt"
