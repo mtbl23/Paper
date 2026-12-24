@@ -25,7 +25,9 @@ numbers, and a player in front of a cliff rises 8 blocks per step before moving 
 ## Connections
 
 Every player has a TCP connection over 127.0.0.1, on the server's own event loops with its own socket options. One thread
-(`load-clients`) reads all of them and throws the bytes away; its CPU time is reported apart. No encryption. What players send goes
+(`load-clients`) reads all of them, answers keep-alives, teleports and chunk batches, and throws the rest away; its CPU time is
+reported apart. Nothing of the driver sits in the server's pipeline except an inbound handler: a handler that sees outgoing packets
+switches off shared packet encoding in our builds. A flight recording does that too. `packets` counts frames. No encryption. What players send goes
 straight to the server's handlers, not over the socket. `wire=local` brings back the in-process connections used until 2026-12-24. Do
 not use it for crowds: its clients share the server's network threads and have no flow control, so with 200 players in one place their
 inboxes filled the heap, and it doubles the network CPU.

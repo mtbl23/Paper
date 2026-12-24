@@ -101,7 +101,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
 
     private enum Role { FARM, EXPLORE, TELEPORT, NETHER, END, CHECK }
 
-    private static final class Bot {
+    private static final class Bot implements Clients.Answers {
         int index, dim;
         Role role;
         double cx, cz, angle, dirX, dirZ;
@@ -124,6 +124,22 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         volatile double x, z;
         volatile String lost;
         final AtomicLong bytes = new AtomicLong(), packets = new AtomicLong();
+
+        @Override
+        public void keepAlive(final long id) {
+            this.acks.add(new ServerboundKeepAlivePacket(id));
+        }
+
+        @Override
+        public void position(final int id, final double px, final double py, final double pz, final float yRot, final float xRot) {
+            this.unconfirmed.incrementAndGet();
+            this.acks.add(new ServerboundAcceptTeleportationPacket(id, px, py, pz, yRot, xRot));
+        }
+
+        @Override
+        public void chunkBatchFinished() {
+            this.acks.add(new ServerboundChunkBatchReceivedPacket(25.0F));
+        }
     }
 
     private final List<Bot> bots = new ArrayList<>();
@@ -651,7 +667,9 @@ public final class RegionLoad extends JavaPlugin implements Listener {
                 b.connection.configurePacketHandler(channel.pipeline());
                 // what a real login leaves behind: the decoder waits for the play protocol that placeNewPlayer sets
                 channel.pipeline().replace(net.minecraft.network.HandlerNames.DECODER, net.minecraft.network.HandlerNames.INBOUND_CONFIG, new net.minecraft.network.UnconfiguredPipelineHandler.Inbound());
-                channel.pipeline().addLast("lab_tap", new Tap(b));
+                if (!TCP) {
+                    channel.pipeline().addLast("lab_tap", new Tap(b));
+                }
                 channel.pipeline().addLast("lab_ready", new ChannelInboundHandlerAdapter() {
                     @Override
                     public void channelActive(final ChannelHandlerContext ctx) {
@@ -661,7 +679,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             }
         }).bind(address).syncUninterruptibly().channel();
         if (TCP) {
-            this.clients.connect((java.net.InetSocketAddress) listening.localAddress(), b.bytes);
+            this.clients.connect((java.net.InetSocketAddress) listening.localAddress(), b.bytes, b.packets, b);
         } else {
             new Bootstrap().channel(loops.channelCls()).group(loops.eventLoopGroup()).handler(new ChannelInboundHandlerAdapter() {
                 @Override
@@ -715,12 +733,11 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         @Override
         public void write(final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise) throws Exception {
             if (msg instanceof ClientboundKeepAlivePacket k) {
-                this.b.acks.add(new ServerboundKeepAlivePacket(k.getId()));
+                this.b.keepAlive(k.getId());
             } else if (msg instanceof ClientboundPlayerPositionPacket pp) {
-                this.b.unconfirmed.incrementAndGet();
-                this.b.acks.add(new ServerboundAcceptTeleportationPacket(pp.id(), pp.change().position().x, pp.change().position().y, pp.change().position().z, pp.change().yRot(), pp.change().xRot()));
+                this.b.position(pp.id(), pp.change().position().x, pp.change().position().y, pp.change().position().z, pp.change().yRot(), pp.change().xRot());
             } else if (msg instanceof ClientboundChunkBatchFinishedPacket) {
-                this.b.acks.add(new ServerboundChunkBatchReceivedPacket(25.0F));
+                this.b.chunkBatchFinished();
             }
             if (msg instanceof Packet<?>) {
                 this.b.packets.incrementAndGet();
