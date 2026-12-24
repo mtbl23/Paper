@@ -1,0 +1,1054 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:01:47 -0500
+Subject: [PATCH] Entities: remember what is known about the blocks around
+
+Most creatures stand still or walk inside one chunk section and ask the
+same questions about the same blocks every tick: fluid, inside effects,
+collisions, supporting block, suffocation, single block states. Each
+entity keeps the answers in one object. They hold while no block changed
+in the few chunk sections around it, which one flat table of counters per
+level tells (BlockStamps).
+
+-Dopt.blockMemo.off=true restores the old path, -Dopt.blockMemo.<part>.off
+one part (dry, inert, collision, support, wall, states),
+-Dopt.blockMemo.check=true recomputes every kept answer and compares.
+
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index 920205866df101608c73d2866130d44f6ff8c4c2..62acc515f5592a56b99fe1c243f7c7539a45f87a 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -1939,12 +1939,17 @@ public final class CollisionUtil {
+ 
+         final boolean loadChunks = (collisionFlags & COLLISION_FLAG_LOAD_CHUNKS) != 0;
+         final ChunkSource chunkSource = world.getChunkSource();
++        final net.minecraft.world.entity.BlockMemo memo = entity == null ? null : entity.blockMemo;
+ 
+         for (int currChunkZ = minChunkZ; currChunkZ <= maxChunkZ; ++currChunkZ) {
+             for (int currChunkX = minChunkX; currChunkX <= maxChunkX; ++currChunkX) {
+                 final ChunkAccess chunk = chunkSource.getChunk(currChunkX, currChunkZ, ChunkStatus.FULL, loadChunks);
+ 
+                 if (chunk == null) {
++                    if (memo != null) {
++                        memo.sawShape = true;
++                        memo.sawChangingShape = true;
++                    }
+                     if ((collisionFlags & COLLISION_FLAG_COLLIDE_WITH_UNLOADED_CHUNKS) != 0) {
+                         if (checkOnly) {
+                             return true;
+@@ -2022,6 +2027,9 @@ public final class CollisionUtil {
+                                 }
+ 
+                                 VoxelShape blockCollision = ((CollisionBlockState)blockData).moonrise$getConstantContextCollisionShape();
++                                if (memo != null) {
++                                    memo.see(blockData, entity, useEntityCollisionShape);
++                                }
+ 
+                                 if (edgeCount == 0 || ((edgeCount != 1 || blockData.hasLargeCollisionShape()) && (edgeCount != 2 || blockData.getBlock() == Blocks.MOVING_PISTON))) {
+                                     mutablePos.set(blockX, blockY, blockZ);
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 14e23840e552ace0525f61a76d907d1a4728c3e2..ee3ddce040cce2ee8c439f6ca1f97121384c3360 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -92,6 +92,9 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         } else {
+             this.fullChunks.put(key, chunk);
+         }
++        if (this.level.blockStamps != null) {
++            this.level.blockStamps.chunkChanged(chunkX, chunkZ, chunk); // Block memo
++        }
+     }
+ 
+     // Main thread map of full chunks start
+diff --git a/net/minecraft/world/entity/BlockMemo.java b/net/minecraft/world/entity/BlockMemo.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..26f0a79afcc6a12e2c4b367119615c89cb169c85
+--- /dev/null
++++ b/net/minecraft/world/entity/BlockMemo.java
+@@ -0,0 +1,336 @@
++package net.minecraft.world.entity;
++
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.Optional;
++import net.minecraft.core.BlockPos;
++import net.minecraft.server.MinecraftServer;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.BlockStamps;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * What one entity found out about the blocks around it: most creatures stand still or walk inside one chunk section, and ask the same questions
++ * about the same blocks every tick (is there fluid, does a block do something to me, what do I collide with, what do I stand on).
++ * <p>
++ * Everything in here is only about block states and holds for a few whole chunk sections (the area) while no block in them changes, see
++ * {@link BlockStamps}. Answers that also depend on something else keep it as their key. {@link #at} has to be asked before every use, it
++ * forgets everything if a block changed. Answers are kept as boxes of blocks for which something is true for each single block, so they also
++ * hold for every smaller box inside.
++ */
++public final class BlockMemo {
++
++    static final boolean ENABLED = BlockStamps.ENABLED;
++    static final boolean CHECK = Boolean.getBoolean("opt.blockMemo.check");
++    // Parts, to time them alone
++    static final boolean DRY = ENABLED && !Boolean.getBoolean("opt.blockMemo.dry.off");
++    static final boolean INERT = ENABLED && !Boolean.getBoolean("opt.blockMemo.inert.off");
++    static final boolean COLLISION = ENABLED && !Boolean.getBoolean("opt.blockMemo.collision.off");
++    static final boolean SUPPORT = ENABLED && !Boolean.getBoolean("opt.blockMemo.support.off");
++    static final boolean WALL = ENABLED && !Boolean.getBoolean("opt.blockMemo.wall.off");
++    static final boolean STATES = ENABLED && !Boolean.getBoolean("opt.blockMemo.states.off");
++    private static final int MAX_SECTIONS = 12;
++
++    // The area, in sections
++    private int minX;
++    private int minY;
++    private int minZ;
++    private int maxX;
++    private int maxY;
++    private int maxZ;
++    private int sum;
++    private int seenChanges;
++    private int startTick;
++    private @Nullable BlockStamps stamps; // null: nothing known
++    /** Changes when everything is forgotten. An answer may only be kept if this is the same before and after the blocks were read. */
++    int version;
++
++    // Boxes of blocks, inclusive. Empty (min > max) if unknown
++    private int dryMinX, dryMinY, dryMinZ, dryMaxX, dryMaxY, dryMaxZ; // no fluid
++    private int inertMinX, inertMinY, inertMinZ, inertMaxX, inertMaxY, inertMaxZ; // BlockStateBase#hasNoInsideEffect
++    private int freeMinX, freeMinY, freeMinZ, freeMaxX, freeMaxY, freeMaxZ; // no collision shape for this entity
++    private int openMinX, openMinY, openMinZ, openMaxX, openMaxY, openMaxZ; // no collision shape without an entity, so nothing to suffocate in
++    boolean mixedInside; // the palettes of the area have a block with an inside effect, do not look at them again
++
++    // Block states by position, one for each height of a stack of four
++    private long pos0, pos1, pos2, pos3;
++    private @Nullable BlockState state0, state1, state2, state3;
++
++    // Answers for exactly one bounding box
++    private double boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ;
++    private @Nullable Vec3 straightMovement; // up or down only
++    private @Nullable Vec3 straightResult;
++    private @Nullable Vec3 supportPosition;
++    private @Nullable Optional<BlockPos> support;
++
++    // Set by the collision searches: whether any block had a shape, and whether one had a shape that is not the same for everyone at any time
++    public boolean sawShape;
++    public boolean sawChangingShape;
++
++    /** Called for each block a collision search looks at. */
++    public void see(final BlockState state, final Entity entity, final boolean dependsOnEntity) {
++        final byte kind = dependsOnEntity ? BlockState.COLLISION_DEPENDS : state.collisionKind();
++        if (kind == BlockState.COLLISION_EMPTY
++            || kind == BlockState.COLLISION_LIQUID && !(entity instanceof LivingEntity living && !living.getLiquidCollisionShape().isEmpty())) {
++            return;
++        }
++        this.sawShape = true;
++        if (kind != BlockState.COLLISION_FIXED) {
++            this.sawChangingShape = true;
++        }
++    }
++
++    /** Returns the memo if it can be used for these blocks (inclusive), which must be close to the entity. */
++    static @Nullable BlockMemo at(
++        final Entity entity, final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ
++    ) {
++        final Level level = entity.level();
++        final BlockStamps stamps = level.blockStamps;
++        if (stamps == null || !stamps.isOwner() || level.captureTreeGeneration) {
++            return null;
++        }
++
++        final BlockMemo memo = entity.blockMemo;
++        if (memo.stamps == stamps
++            && minX >> 4 >= memo.minX && maxX >> 4 <= memo.maxX
++            && minZ >> 4 >= memo.minZ && maxZ >> 4 <= memo.maxZ
++            && minY >> 4 >= memo.minY && maxY >> 4 <= memo.maxY
++            && MinecraftServer.currentTick - memo.startTick < BlockStamps.MAX_AGE) {
++            final int changes = stamps.changes();
++            if (changes == memo.seenChanges) {
++                return memo;
++            }
++            if (memo.sum == stamps.sum(memo.minX, memo.minY, memo.minZ, memo.maxX, memo.maxY, memo.maxZ)) {
++                memo.seenChanges = changes;
++                return memo;
++            }
++        }
++
++        return memo.restart(entity, stamps, minX, minY, minZ, maxX, maxY, maxZ) ? memo : null;
++    }
++
++    private boolean restart(
++        final Entity entity, final BlockStamps stamps, final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ
++    ) {
++        this.version++;
++        this.stamps = null;
++        final AABB box = entity.getBoundingBox();
++        // A little more than asked for, or the next question or step would need another area
++        final int newMinX = Math.min(minX, net.minecraft.util.Mth.floor(box.minX) - 2) >> 4;
++        final int newMinY = Math.min(minY, net.minecraft.util.Mth.floor(box.minY) - 2) >> 4;
++        final int newMinZ = Math.min(minZ, net.minecraft.util.Mth.floor(box.minZ) - 2) >> 4;
++        final int newMaxX = Math.max(maxX, net.minecraft.util.Mth.floor(box.maxX) + 2) >> 4;
++        final int newMaxY = Math.max(maxY, net.minecraft.util.Mth.floor(box.maxY) + 2) >> 4;
++        final int newMaxZ = Math.max(maxZ, net.minecraft.util.Mth.floor(box.maxZ) + 2) >> 4;
++        if ((newMaxX - newMinX + 1L) * (newMaxY - newMinY + 1L) * (newMaxZ - newMinZ + 1L) > MAX_SECTIONS) {
++            return false;
++        }
++
++        this.minX = newMinX;
++        this.minY = newMinY;
++        this.minZ = newMinZ;
++        this.maxX = newMaxX;
++        this.maxY = newMaxY;
++        this.maxZ = newMaxZ;
++        this.sum = stamps.sum(newMinX, newMinY, newMinZ, newMaxX, newMaxY, newMaxZ);
++        this.seenChanges = stamps.changes();
++        this.startTick = MinecraftServer.currentTick;
++        this.dryMaxX = this.inertMaxX = this.freeMaxX = this.openMaxX = Integer.MIN_VALUE;
++        this.mixedInside = false;
++        this.state0 = this.state1 = this.state2 = this.state3 = null;
++        this.straightMovement = null;
++        this.supportPosition = null;
++        this.stamps = stamps;
++        return true;
++    }
++
++    boolean isDry(final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        return maxX <= this.dryMaxX && minX >= this.dryMinX && minY >= this.dryMinY && maxY <= this.dryMaxY && minZ >= this.dryMinZ && maxZ <= this.dryMaxZ;
++    }
++
++    void setDry(final int version, final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        if (version == this.version) {
++            this.dryMinX = minX;
++            this.dryMinY = minY;
++            this.dryMinZ = minZ;
++            this.dryMaxX = maxX;
++            this.dryMaxY = maxY;
++            this.dryMaxZ = maxZ;
++        }
++    }
++
++    boolean isInert(final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        return maxX <= this.inertMaxX && minX >= this.inertMinX && minY >= this.inertMinY && maxY <= this.inertMaxY
++            && minZ >= this.inertMinZ && maxZ <= this.inertMaxZ;
++    }
++
++    void setInert(final int version, final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        if (version == this.version) {
++            this.inertMinX = minX;
++            this.inertMinY = minY;
++            this.inertMinZ = minZ;
++            this.inertMaxX = maxX;
++            this.inertMaxY = maxY;
++            this.inertMaxZ = maxZ;
++        }
++    }
++
++    boolean isFree(final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        return maxX <= this.freeMaxX && minX >= this.freeMinX && minY >= this.freeMinY && maxY <= this.freeMaxY && minZ >= this.freeMinZ && maxZ <= this.freeMaxZ;
++    }
++
++    void setFree(final int version, final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        if (version == this.version) {
++            this.freeMinX = minX;
++            this.freeMinY = minY;
++            this.freeMinZ = minZ;
++            this.freeMaxX = maxX;
++            this.freeMaxY = maxY;
++            this.freeMaxZ = maxZ;
++        }
++    }
++
++    boolean isOpen(final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        return maxX <= this.openMaxX && minX >= this.openMinX && minY >= this.openMinY && maxY <= this.openMaxY && minZ >= this.openMinZ && maxZ <= this.openMaxZ;
++    }
++
++    void setOpen(final int version, final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        if (version == this.version) {
++            this.openMinX = minX;
++            this.openMinY = minY;
++            this.openMinZ = minZ;
++            this.openMaxX = maxX;
++            this.openMaxY = maxY;
++            this.openMaxZ = maxZ;
++        }
++    }
++
++    private boolean isBox(final AABB box) {
++        return this.boxMinY == box.minY && this.boxMinX == box.minX && this.boxMinZ == box.minZ
++            && this.boxMaxX == box.maxX && this.boxMaxY == box.maxY && this.boxMaxZ == box.maxZ;
++    }
++
++    private void setBox(final AABB box) {
++        if (!this.isBox(box)) {
++            this.boxMinX = box.minX;
++            this.boxMinY = box.minY;
++            this.boxMinZ = box.minZ;
++            this.boxMaxX = box.maxX;
++            this.boxMaxY = box.maxY;
++            this.boxMaxZ = box.maxZ;
++            this.straightMovement = null;
++            this.supportPosition = null;
++        }
++    }
++
++    /** What is left of this movement straight up or down after collisions with blocks, null if unknown. */
++    @Nullable Vec3 straightResult(final AABB box, final Vec3 movement) {
++        final Vec3 known = this.straightMovement;
++        return known != null && sameBits(known, movement) && this.isBox(box) ? this.straightResult : null;
++    }
++
++    void setStraightResult(final int version, final AABB box, final Vec3 movement, final Vec3 result) {
++        if (version == this.version) {
++            this.setBox(box);
++            this.straightMovement = movement;
++            this.straightResult = result;
++        }
++    }
++
++    static boolean sameBits(final Vec3 a, final Vec3 b) {
++        return Double.doubleToRawLongBits(a.x) == Double.doubleToRawLongBits(b.x)
++            && Double.doubleToRawLongBits(a.y) == Double.doubleToRawLongBits(b.y)
++            && Double.doubleToRawLongBits(a.z) == Double.doubleToRawLongBits(b.z);
++    }
++
++    /** The block that supports the entity, null if unknown. */
++    @Nullable Optional<BlockPos> support(final AABB box, final Vec3 position) {
++        final Vec3 known = this.supportPosition;
++        return known != null && (known == position || known.x == position.x && known.y == position.y && known.z == position.z) && this.isBox(box)
++            ? this.support : null;
++    }
++
++    void setSupport(final int version, final AABB box, final Vec3 position, final Optional<BlockPos> support) {
++        if (version == this.version) {
++            this.setBox(box);
++            this.supportPosition = position;
++            this.support = support;
++        }
++    }
++
++    private @Nullable BlockState knownState(final int slot, final long pos) {
++        return switch (slot) {
++            case 0 -> this.pos0 == pos ? this.state0 : null;
++            case 1 -> this.pos1 == pos ? this.state1 : null;
++            case 2 -> this.pos2 == pos ? this.state2 : null;
++            default -> this.pos3 == pos ? this.state3 : null;
++        };
++    }
++
++    private void setState(final int slot, final long pos, final BlockState state) {
++        switch (slot) {
++            case 0 -> {
++                this.pos0 = pos;
++                this.state0 = state;
++            }
++            case 1 -> {
++                this.pos1 = pos;
++                this.state1 = state;
++            }
++            case 2 -> {
++                this.pos2 = pos;
++                this.state2 = state;
++            }
++            default -> {
++                this.pos3 = pos;
++                this.state3 = state;
++            }
++        }
++    }
++
++    /** Same as {@code entity.level().getBlockState(pos)}, for positions close to the entity. */
++    static BlockState getBlockState(final Entity entity, final BlockPos pos) {
++        final BlockMemo memo = STATES ? at(entity, pos.getX(), pos.getY(), pos.getZ(), pos.getX(), pos.getY(), pos.getZ()) : null;
++        if (memo == null) {
++            return entity.level().getBlockState(pos);
++        }
++
++        final int slot = pos.getY() & 3;
++        final long key = pos.asLong();
++        final BlockState known = memo.knownState(slot, key);
++        if (known != null) {
++            if (CHECK) {
++                OptCheck.count("blockMemo.state");
++                final BlockState expected = entity.level().getBlockState(pos);
++                if (expected != known) {
++                    OptCheck.fail("blockMemo.state", entity + " at " + pos + " expected " + expected + " but got " + known);
++                }
++            }
++            return known;
++        }
++
++        final int version = memo.version;
++        final BlockState state = entity.level().getBlockState(pos);
++        if (version == memo.version) {
++            memo.setState(slot, key, state);
++        }
++        return state;
++    }
++
++    /** Same as {@code entity.level().getChunkIfLoadedImmediately(pos) != null}: a known state is from a chunk that is still loaded. */
++    static boolean isLoaded(final Entity entity, final BlockPos pos) {
++        final BlockMemo memo = STATES ? at(entity, pos.getX(), pos.getY(), pos.getZ(), pos.getX(), pos.getY(), pos.getZ()) : null;
++        if (memo != null && memo.knownState(pos.getY() & 3, pos.asLong()) != null) {
++            if (CHECK) {
++                OptCheck.count("blockMemo.loaded");
++                if (entity.level().getChunkIfLoadedImmediately(pos) == null) {
++                    OptCheck.fail("blockMemo.loaded", entity + " at " + pos);
++                }
++            }
++            return true;
++        }
++        return entity.level().getChunkIfLoadedImmediately(pos) != null;
++    }
++}
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 13b9bdebf7c5e6377fa14f9e087566e7bac2a27d..fa4fc4236624e6c812b43e235c6e437a60f2ebfe 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -407,6 +407,7 @@ public abstract class Entity
+     // Paper end
+     // Paper start - rewrite chunk system
+     private final boolean isHardColliding = this.moonrise$isHardCollidingUncached();
++    public final @Nullable BlockMemo blockMemo = BlockMemo.ENABLED ? new BlockMemo() : null; // Block memo
+     private net.minecraft.server.level.FullChunkStatus chunkStatus;
+     private ca.spottedleaf.moonrise.patches.chunk_system.level.chunk.ChunkData chunkData;
+     private int sectionX = Integer.MIN_VALUE;
+@@ -1126,7 +1127,7 @@ public abstract class Entity
+         if (onGround) {
+             AABB boundingBox = this.getBoundingBox();
+             AABB testArea = new AABB(boundingBox.minX, boundingBox.minY - 1.0E-6, boundingBox.minZ, boundingBox.maxX, boundingBox.minY, boundingBox.maxZ);
+-            Optional<BlockPos> supportingBlock = this.level.findSupportingBlock(this, testArea);
++            Optional<BlockPos> supportingBlock = this.findSupportingBlock(boundingBox, testArea);
+             if (supportingBlock.isPresent() || this.onGroundNoBlocks) {
+                 this.mainSupportingBlockPos = supportingBlock;
+             } else if (movement != null) {
+@@ -1144,6 +1145,53 @@ public abstract class Entity
+         }
+     }
+ 
++    // Block memo start - the search below the unmoved box again and again finds the same block
++    private Optional<BlockPos> findSupportingBlock(final AABB boundingBox, final AABB testArea) {
++        final BlockMemo memo = BlockMemo.SUPPORT ? this.blockMemoAround(testArea) : null;
++        if (memo == null) {
++            return this.level.findSupportingBlock(this, testArea);
++        }
++
++        final Optional<BlockPos> known = memo.support(boundingBox, this.position);
++        if (known != null) {
++            if (BlockMemo.CHECK) {
++                io.papermc.paper.optcheck.OptCheck.count("blockMemo.support");
++                final Optional<BlockPos> expected = this.level.findSupportingBlock(this, testArea);
++                if (!expected.equals(known)) {
++                    io.papermc.paper.optcheck.OptCheck.fail("blockMemo.support", this + " expected " + expected + " but got " + known);
++                }
++            }
++            return known;
++        }
++
++        final int version = memo.version;
++        memo.sawChangingShape = false;
++        final Optional<BlockPos> found = this.level.findSupportingBlock(this, testArea);
++        if (!memo.sawChangingShape) {
++            memo.setSupport(version, boundingBox, this.position, found);
++        }
++        return found;
++    }
++
++    // For all blocks a collision search of this box may look at
++    private @Nullable BlockMemo blockMemoAround(final AABB box) {
++        return this.blockMemo == null ? null : BlockMemo.at(
++            this,
++            Mth.floor(box.minX - ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_EPSILON) - 1,
++            Mth.floor(box.minY - ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_EPSILON) - 1,
++            Mth.floor(box.minZ - ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_EPSILON) - 1,
++            Mth.floor(box.maxX + ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_EPSILON) + 1,
++            Mth.floor(box.maxY + ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_EPSILON) + 1,
++            Mth.floor(box.maxZ + ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_EPSILON) + 1
++        );
++    }
++
++    /** Same as {@code level().getBlockState(pos)}, for positions close to this entity. */
++    protected final BlockState getBlockStateNearby(final BlockPos pos) {
++        return this.blockMemo == null ? this.level().getBlockState(pos) : BlockMemo.getBlockState(this, pos);
++    }
++    // Block memo end
++
+     public boolean onGround() {
+         return this.onGround;
+     }
+@@ -1255,7 +1303,7 @@ public abstract class Entity
+             }
+ 
+             BlockPos effectPos = this.getOnPosLegacy();
+-            BlockState effectState = this.level().getBlockState(effectPos);
++            BlockState effectState = this.getBlockStateNearby(effectPos); // Block memo
+             if (this.isLocalInstanceAuthoritative()) {
+                 this.checkFallDamage(movement.y, this.onGround(), effectState, effectPos);
+             }
+@@ -1389,7 +1437,7 @@ public abstract class Entity
+         float movedDistance = (float)(clippedMovement.length() * 0.6F);
+         float horizontalMovedDistance = (float)(clippedMovement.horizontalDistance() * 0.6F);
+         BlockPos supportingPos = this.getOnPos();
+-        BlockState supportingState = this.level().getBlockState(supportingPos);
++        BlockState supportingState = this.getBlockStateNearby(supportingPos); // Block memo
+         boolean climbing = this.isStateClimbable(supportingState);
+         this.moveDist += climbing ? movedDistance : horizontalMovedDistance;
+         this.flyDist += movedDistance;
+@@ -1469,7 +1517,7 @@ public abstract class Entity
+         if (this.isAffectedByBlocks()) {
+             if (this.onGround()) {
+                 BlockPos effectPos = this.getOnPosLegacy();
+-                BlockState effectState = this.level().getBlockState(effectPos);
++                BlockState effectState = this.getBlockStateNearby(effectPos); // Block memo
+                 effectState.getBlock().stepOn(this.level(), effectPos, effectState, this);
+             }
+ 
+@@ -1575,13 +1623,13 @@ public abstract class Entity
+     }
+ 
+     protected BlockPos getOnPos(final float offset) {
+-        if (this.mainSupportingBlockPos.isPresent() && this.level().getChunkIfLoadedImmediately(this.mainSupportingBlockPos.get()) != null) { // Paper - ensure no loads
++        if (this.mainSupportingBlockPos.isPresent() && (this.blockMemo == null ? this.level().getChunkIfLoadedImmediately(this.mainSupportingBlockPos.get()) != null : BlockMemo.isLoaded(this, this.mainSupportingBlockPos.get()))) { // Paper - ensure no loads // Block memo
+             BlockPos getOnPos = this.mainSupportingBlockPos.get();
+             if (!(offset > 1.0E-5F)) {
+                 return getOnPos;
+             }
+ 
+-            BlockState belowState = this.level().getBlockState(getOnPos);
++            BlockState belowState = this.getBlockStateNearby(getOnPos); // Block memo
+             return (!(offset <= 0.5) || !belowState.is(BlockTags.FENCES))
+                     && !belowState.is(BlockTags.WALLS)
+                     && !(belowState.getBlock() instanceof FenceGateBlock)
+@@ -1602,11 +1650,11 @@ public abstract class Entity
+     }
+ 
+     protected float getBlockSpeedFactor() {
+-        BlockState state = this.level().getBlockState(this.blockPosition());
++        BlockState state = this.getBlockStateNearby(this.blockPosition()); // Block memo
+         float speedFactorHere = state.getBlock().getSpeedFactor();
+         if (!state.is(Blocks.WATER) && !state.is(Blocks.BUBBLE_COLUMN)) {
+             return speedFactorHere == 1.0
+-                ? this.level().getBlockState(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getSpeedFactor()
++                ? this.getBlockStateNearby(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getSpeedFactor() // Block memo
+                 : speedFactorHere;
+         } else {
+             return speedFactorHere;
+@@ -1691,12 +1739,46 @@ public abstract class Entity
+             this.level, (Entity)(Object)this, entityQueryBox, entityAABBs, 0, null
+         );
+ 
++        // Block memo start - the border moves, so it is asked every time
++        final BlockMemo memo = BlockMemo.COLLISION
++            && !ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isCollidingWithBorder(this.level.getWorldBorder(), initialCollisionBox)
++            ? this.blockMemoAround(initialCollisionBox) : null;
++        final boolean straight = memo != null && xZero & zZero && entityAABBs.isEmpty();
++        final Vec3 knownResult = straight ? memo.straightResult(currentBox, movement) : null;
++        if (knownResult != null && !BlockMemo.CHECK) {
++            return knownResult;
++        }
++        final int memoVersion = memo == null ? 0 : memo.version;
++        if (memo == null || !this.isFreeOfCollisions(memo, initialCollisionBox)) {
++            if (memo != null) {
++                memo.sawShape = false;
++                memo.sawChangingShape = false;
++            }
++        // Block memo end
+         ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.getCollisionsForBlocksOrWorldBorder(
+             this.level, (Entity)(Object)this, initialCollisionBox, potentialCollisionsVoxel, potentialCollisionsBB,
+             ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_FLAG_CHECK_BORDER, null
+         );
++        // Block memo start
++            if (memo != null && !memo.sawShape) {
++                this.setFreeOfCollisions(memo, memoVersion, initialCollisionBox);
++            }
++        }
++        // Block memo end
+         potentialCollisionsBB.addAll(entityAABBs);
+         final Vec3 collided = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.performCollisions(movement, currentBox, potentialCollisionsVoxel, potentialCollisionsBB);
++        // Block memo start
++        if (straight) {
++            if (knownResult != null) {
++                io.papermc.paper.optcheck.OptCheck.count("blockMemo.straight");
++                if (!BlockMemo.sameBits(knownResult, collided)) {
++                    io.papermc.paper.optcheck.OptCheck.fail("blockMemo.straight", this + " " + movement + " expected " + collided + " but got " + knownResult);
++                }
++            } else if (!memo.sawChangingShape) {
++                memo.setStraightResult(memoVersion, currentBox, movement, collided);
++            }
++        }
++        // Block memo end
+ 
+         final boolean collidedX = collided.x != movement.x;
+         final boolean collidedY = collided.y != movement.y;
+@@ -1735,6 +1817,40 @@ public abstract class Entity
+         // Paper end - optimise collisions
+     }
+ 
++    // Block memo start - same box of blocks as in CollisionUtil#getCollisionsForBlocksOrWorldBorder
++    private boolean isFreeOfCollisions(final BlockMemo memo, final AABB box) {
++        final double epsilon = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_EPSILON;
++        if (!memo.isFree(
++            Mth.floor(box.minX - epsilon) - 1, Mth.floor(box.minY - epsilon) - 1, Mth.floor(box.minZ - epsilon) - 1,
++            Mth.floor(box.maxX + epsilon) + 1, Mth.floor(box.maxY + epsilon) + 1, Mth.floor(box.maxZ + epsilon) + 1
++        )) {
++            return false;
++        }
++
++        memo.sawChangingShape = false; // for the caller: nothing seen
++        if (BlockMemo.CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("blockMemo.free");
++            memo.sawShape = false;
++            ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.getCollisionsForBlocksOrWorldBorder(
++                this.level, this, box, new ArrayList<>(), new ArrayList<>(),
++                ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_FLAG_CHECK_BORDER, null
++            );
++            if (memo.sawShape) {
++                io.papermc.paper.optcheck.OptCheck.fail("blockMemo.free", this + " collides in " + box);
++            }
++        }
++        return true;
++    }
++
++    private void setFreeOfCollisions(final BlockMemo memo, final int version, final AABB box) {
++        final double epsilon = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_EPSILON;
++        memo.setFree(
++            version, Mth.floor(box.minX - epsilon) - 1, Mth.floor(box.minY - epsilon) - 1, Mth.floor(box.minZ - epsilon) - 1,
++            Mth.floor(box.maxX + epsilon) + 1, Mth.floor(box.maxY + epsilon) + 1, Mth.floor(box.maxZ + epsilon) + 1
++        );
++    }
++    // Block memo end
++
+     private static float[] collectCandidateStepUpHeights(
+         final AABB boundingBox, final List<VoxelShape> colliders, final float maxStepHeight, final float stepHeightToSkip
+     ) {
+@@ -1936,6 +2052,32 @@ public abstract class Entity
+             return false;
+         }
+ 
++        // Block memo start
++        final BlockMemo memo = BlockMemo.INERT && this.blockMemo != null ? BlockMemo.at(this, x0, y0, z0, x1, y1, z1) : null;
++        final int memoVersion = memo == null ? 0 : memo.version;
++        if (memo != null) {
++            if (memo.isInert(x0, y0, z0, x1, y1, z1)) {
++                if (BlockMemo.CHECK) {
++                    io.papermc.paper.optcheck.OptCheck.count("blockMemo.inert");
++                    for (final BlockPos pos : BlockPos.betweenClosed(x0, y0, z0, x1, y1, z1)) {
++                        if (!this.level.getBlockState(pos).hasNoInsideEffect()) {
++                            io.papermc.paper.optcheck.OptCheck.fail("blockMemo.inert", this + " would have skipped " + this.level.getBlockState(pos) + " at " + pos);
++                        }
++                    }
++                }
++                return true;
++            }
++            // Whole sections without such a block: then the answer also holds for the next steps
++            if (!memo.mixedInside) {
++                if (areSectionsInert(serverLevel, x0 >> 4, y0 >> 4, z0 >> 4, x1 >> 4, y1 >> 4, z1 >> 4)) {
++                    memo.setInert(memoVersion, x0 & ~15, y0 & ~15, z0 & ~15, x1 | 15, y1 | 15, z1 | 15);
++                    return true;
++                }
++                memo.mixedInside = true;
++            }
++        }
++        // Block memo end
++
+         for (int chunkX = x0 >> 4; chunkX <= x1 >> 4; ++chunkX) {
+             for (int chunkZ = z0 >> 4; chunkZ <= z1 >> 4; ++chunkZ) {
+                 final net.minecraft.world.level.chunk.LevelChunk chunk = serverLevel.getChunkSource().getChunkAtIfLoadedImmediately(chunkX, chunkZ);
+@@ -1964,9 +2106,38 @@ public abstract class Entity
+             }
+         }
+ 
++        if (memo != null) {
++            memo.setInert(memoVersion, x0, y0, z0, x1, y1, z1); // Block memo
++        }
+         return true;
+     }
+ 
++    // Block memo start
++    private static boolean areSectionsInert(
++        final ServerLevel level, final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ
++    ) {
++        for (int chunkX = minX; chunkX <= maxX; ++chunkX) {
++            for (int chunkZ = minZ; chunkZ <= maxZ; ++chunkZ) {
++                final net.minecraft.world.level.chunk.LevelChunk chunk = level.getChunkSource().getChunkAtIfLoadedImmediately(chunkX, chunkZ);
++                if (chunk == null) {
++                    return false;
++                }
++
++                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                for (int sectionY = minY; sectionY <= maxY; ++sectionY) {
++                    final int sectionIndex = chunk.getSectionIndexFromSectionY(sectionY);
++                    if (sectionIndex >= 0 && sectionIndex < sections.length && !sections[sectionIndex].hasOnlyAir()
++                        && (sections[sectionIndex].hasFluid() || sections[sectionIndex].maybeHas(state -> !state.hasNoInsideEffect()))) {
++                        return false;
++                    }
++                }
++            }
++        }
++
++        return true;
++    }
++    // Block memo end
++
+     private boolean checkingInertBlocks; // only with opt.insideBlocks.check: the normal path runs although it should find nothing
+ 
+     private void checkInsideBlocks(final List<Entity.Movement> movements, final InsideBlockEffectApplier.StepBasedCollector effectCollector) {
+@@ -3289,6 +3460,20 @@ public abstract class Entity
+         final int maxChunkY = maxBlockY >> 4;
+         final int maxChunkZ = maxBlockZ >> 4;
+ 
++        // Block memo start
++        final BlockMemo memo = BlockMemo.WALL && this.blockMemo != null
++            ? BlockMemo.at(this, minBlockX, minBlockY, minBlockZ, maxBlockX, maxBlockY, maxBlockZ) : null;
++        final boolean knownOpen = memo != null && memo.isOpen(minBlockX, minBlockY, minBlockZ, maxBlockX, maxBlockY, maxBlockZ);
++        if (knownOpen) {
++            if (!BlockMemo.CHECK) {
++                return false;
++            }
++            io.papermc.paper.optcheck.OptCheck.count("blockMemo.wall");
++        }
++        final int memoVersion = memo == null ? 0 : memo.version;
++        boolean open = true;
++        // Block memo end
++
+         final int minSection = ca.spottedleaf.moonrise.common.util.WorldUtil.getMinSection(world);
+         final net.minecraft.world.level.chunk.ChunkSource chunkSource = world.getChunkSource();
+         final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+@@ -3329,8 +3514,16 @@ public abstract class Entity
+ 
+                                 final BlockState blockState = blocks.get((currX) | (currZ << 4) | ((currY) << 8));
+ 
+-                                if (((ca.spottedleaf.moonrise.patches.collisions.block.CollisionBlockState)blockState).moonrise$emptyCollisionShape()
+-                                    || !blockState.isSuffocating(world, mutablePos)) {
++                                // Block memo start
++                                if (((ca.spottedleaf.moonrise.patches.collisions.block.CollisionBlockState)blockState).moonrise$emptyCollisionShape()) {
++                                    continue;
++                                }
++                                open = false;
++                                if (knownOpen) {
++                                    io.papermc.paper.optcheck.OptCheck.fail("blockMemo.wall", this + " would have skipped " + blockState + " at " + mutablePos);
++                                }
++                                if (!blockState.isSuffocating(world, mutablePos)) {
++                                // Block memo end
+                                     continue;
+                                 }
+ 
+@@ -3362,6 +3555,9 @@ public abstract class Entity
+             }
+         }
+ 
++        if (memo != null && open) {
++            memo.setOpen(memoVersion, minBlockX, minBlockY, minBlockZ, maxBlockX, maxBlockY, maxBlockZ); // Block memo
++        }
+         return false;
+         // Paper end - optimise collisions
+     }
+diff --git a/net/minecraft/world/entity/EntityFluidInteraction.java b/net/minecraft/world/entity/EntityFluidInteraction.java
+index 935f5d44f7474be9269a523740e61d2d17e2f576..de80a04df33d8e32613c2af8535369a5d31852eb 100644
+--- a/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -120,7 +120,28 @@ public class EntityFluidInteraction {
+         int z1 = Mth.ceil(box.maxZ) - 1;
+         // Without fluid in the sections of the box itself the loop below finds nothing, whatever the neighbour chunks hold and whether they are
+         // loaded or not: the result is false either way. Most boxes are inside one chunk, the box grown by one block often is not.
++        // Block memo start
++        final BlockMemo memo = fast && BlockMemo.DRY && entity.blockMemo != null ? BlockMemo.at(entity, x0, y0, z0, x1, y1, z1) : null;
++        final int memoVersion = memo == null ? 0 : memo.version;
++        if (memo != null) {
++            if (memo.isDry(x0, y0, z0, x1, y1, z1)) {
++                if (BlockMemo.CHECK) {
++                    io.papermc.paper.optcheck.OptCheck.count("blockMemo.dry");
++                    for (final BlockPos pos : BlockPos.betweenClosed(x0, y0, z0, x1, y1, z1)) {
++                        if (!entity.level().getFluidState(pos).isEmpty()) {
++                            io.papermc.paper.optcheck.OptCheck.fail("blockMemo.dry", entity + " would have skipped " + entity.level().getFluidState(pos) + " at " + pos);
++                        }
++                    }
++                }
++                return false;
++            }
++        }
++        boolean dry = true;
++        // Block memo end
+         if (fast && !hasFluidAndLoaded(entity.level(), x0, y0, z0, x1, y1, z1)) {
++            if (memo != null && isLoaded(entity.level(), x0, z0, x1, z1)) {
++                memo.setDry(memoVersion, x0 & ~15, y0 & ~15, z0 & ~15, x1 | 15, y1 | 15, z1 | 15); // Block memo - no fluid in the whole sections
++            }
+             return false;
+         }
+ 
+@@ -165,6 +186,7 @@ public class EntityFluidInteraction {
+                     fluidState = level.getFluidState(mutablePos);
+                     }
+                     if (!fluidState.isEmpty()) {
++                        dry = false; // Block memo
+                         double fluidBottom = mutablePos.getY();
+                         double fluidTop = fluidBottom + fluidState.getHeight(level, mutablePos);
+                         if (!(fluidTop < box.minY)) {
+@@ -206,9 +228,24 @@ public class EntityFluidInteraction {
+             }
+         }
+ 
++        if (memo != null && dry) {
++            memo.setDry(memoVersion, x0, y0, z0, x1, y1, z1); // Block memo
++        }
+         return lastFluidType != null;
+     }
+ 
++    // Block memo - without a missing chunk hasFluidAndLoaded has looked at all sections
++    private static boolean isLoaded(final Level level, final int x0, final int z0, final int x1, final int z1) {
++        for (int chunkZ = z0 >> 4; chunkZ <= z1 >> 4; chunkZ++) {
++            for (int chunkX = x0 >> 4; chunkX <= x1 >> 4; chunkX++) {
++                if (level.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false) == null) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++
+     // Same bounds as Level#getFluidState and LevelChunk#getFluidState
+     private static @Nullable LevelChunkSection getSectionWithFluid(
+         final Level level, final BlockPos pos, final int sectionX, final int sectionY, final int sectionZ
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 1decd69748fa8940882c713052b071fbc03f8d07..dc1171c8888cb0273e8aa311fcbc7f970aea4e0e 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -3169,7 +3169,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         BlockPos posBelow = this.getBlockPosBelowThatAffectsMyMovement();
+         float blockFriction = this.onGround()
+             ? computeModifiedFriction(
+-                this.level().getBlockState(posBelow).getBlock().getFriction(), (float)this.getAttributeValue(Attributes.FRICTION_MODIFIER)
++                this.getBlockStateNearby(posBelow).getBlock().getFriction(), (float)this.getAttributeValue(Attributes.FRICTION_MODIFIER) // Block memo
+             )
+             : 1.0F;
+         Vec3 movement = this.handleRelativeFrictionAndCalculateMovement(input, blockFriction);
+diff --git a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+index db16f4802235646d3e20eebf417951391f3193e8..af52c8b2e13753671bdf39db1a5ab2ab45122ce6 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
++++ b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+@@ -345,7 +345,7 @@ public abstract class AbstractMinecart extends VehicleEntity {
+             if (this.level().getBlockState(BlockPos.containing(xt, y, zt)).is(BlockTags.RAILS)) {
+                 yt = Mth.floor(y);
+             }
+-        } else if (this.level().getBlockState(new BlockPos(xt, yt - 1, zt)).is(BlockTags.RAILS)) {
++        } else if (this.getBlockStateNearby(new BlockPos(xt, yt - 1, zt)).is(BlockTags.RAILS)) { // Block memo
+             yt--;
+         }
+ 
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 7e40bb6fdd6ef324adb79ee0b24a871d425a75d9..51db339318ee28d7cfd77240a41893233c16bde3 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -175,6 +175,8 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     // Paper end - add paper world config
+ 
+     public static @Nullable BlockPos lastPhysicsProblem; // Spigot
++    public final net.minecraft.world.level.chunk.@Nullable BlockStamps blockStamps = net.minecraft.world.level.chunk.BlockStamps.ENABLED && this instanceof ServerLevel
++        ? new net.minecraft.world.level.chunk.BlockStamps() : null; // Block memo
+     public final Map<ServerExplosion.CacheKey, Float> explosionDensityCache = new java.util.HashMap<>(); // Paper - Optimize explosions
+     public java.util.ArrayDeque<net.minecraft.world.level.block.RedstoneTorchBlock.Toggle> redstoneUpdateInfos; // Paper - Faster redstone torch rapid clock removal; Move from Map in BlockRedstoneTorch to here
+ 
+@@ -707,6 +709,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+                                 if (edgeCount == 0 || ((edgeCount != 1 || blockData.hasLargeCollisionShape()) && (edgeCount != 2 || blockData.getBlock() == Blocks.MOVING_PISTON))) {
+                                     if (blockCollision == null) {
++                                        if (entity.blockMemo != null) {
++                                            entity.blockMemo.see(blockData, entity, false); // Block memo
++                                        }
+                                         blockCollision = blockData.getCollisionShape((Level)(Object)this, mutablePos, collisionShape);
+ 
+                                         if (blockCollision.isEmpty()) {
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index ddb5f936cf758eddc3404172dcba410679b22ac8..2a00b020cc78bee19dd3c602733d464d56e52eab 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -513,6 +513,32 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+             }
+         };
+ 
++        // Block memo start
++        public static final byte COLLISION_DEPENDS = 0; // on the entity that asks, or on a block entity
++        public static final byte COLLISION_EMPTY = 1;
++        public static final byte COLLISION_FIXED = 2; // always the same shape at a position
++        public static final byte COLLISION_LIQUID = 3; // empty, unless the entity has a shape to stand on liquids
++        private byte collisionKind;
++
++        /** What the collision shape of this state depends on. */
++        public final byte collisionKind() {
++            return this.collisionKind;
++        }
++
++        private byte findCollisionKind() {
++            final Block block = this.getBlock();
++            if (this.isAir) {
++                return COLLISION_EMPTY;
++            } else if (block instanceof net.minecraft.world.level.block.LiquidBlock) {
++                return COLLISION_LIQUID;
++            } else if (this.cache == null || block instanceof net.minecraft.world.level.block.ScaffoldingBlock
++                || block instanceof net.minecraft.world.level.block.PowderSnowBlock) {
++                return COLLISION_DEPENDS;
++            }
++            return this.cache.collisionShape.isEmpty() ? COLLISION_EMPTY : COLLISION_FIXED;
++        }
++        // Block memo end
++
+         /** True if an entity inside this block or its fluid is certainly not affected by that, nor the level. */
+         public final boolean hasNoInsideEffect() {
+             byte insideEffect = this.insideEffect;
+@@ -696,6 +722,7 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+             // Paper end - rewrite chunk system
+             // Paper start - optimise collisions
+             this.isSpecialCollidingBlock = isSpecialCollidingBlock(this);
++            this.collisionKind = this.findCollisionKind(); // Block memo
+             if (this.cache != null) {
+                 final VoxelShape collisionShape = this.cache.collisionShape;
+                 if (this.isAir()) {
+diff --git a/net/minecraft/world/level/chunk/BlockStamps.java b/net/minecraft/world/level/chunk/BlockStamps.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf35b5826dab0500c3fa32c33872e1eb3a90ad02
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/BlockStamps.java
+@@ -0,0 +1,79 @@
++package net.minecraft.world.level.chunk;
++
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Counts block changes per chunk section of one level, in one flat table: a reader that kept the sum over a few sections knows with one or two
++ * memory reads that no block there changed since. Sections 64 chunks or 16 sections apart share a counter, which can only report too much.
++ * <p>
++ * Counted are all ways blocks of a loaded chunk change:
++ * <ul>
++ * <li>{@link LevelChunk#setBlockState}</li>
++ * <li>edits of a section of a loaded chunk that do not go through the chunk: {@link LevelChunkSection#setBlockState} and
++ * {@link LevelChunkSection#recalcBlockCounts}</li>
++ * <li>a chunk becoming available to {@code ServerChunkCache#getChunk} or not any more ({@code moonrise$setFullChunk})</li>
++ * </ul>
++ * Not seen are writes to the palette of a section or to the section array of a chunk, which only plugins do. Readers must not rely on a sum
++ * for longer than {@link #MAX_AGE} ticks for that reason.
++ */
++public final class BlockStamps {
++
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.blockMemo.off");
++    public static final int MAX_AGE = 20;
++    private static final boolean BREAK = Boolean.getBoolean("opt.blockMemo.break"); // miss changes in every other section, to prove that the check mode notices
++
++    private final int[] stamps = new int[64 * 64 * 16];
++    private final Thread owner = Thread.currentThread();
++    private int changes;
++
++    /** Only the thread of the level may keep answers. */
++    public boolean isOwner() {
++        return Thread.currentThread() == this.owner;
++    }
++
++    /** Changes whenever any counter does. */
++    public int changes() {
++        return this.changes;
++    }
++
++    // The 16 counters of a chunk are one cache line, chunks next to each other in x are next to each other
++    static int index(final int sectionX, final int sectionY, final int sectionZ) {
++        return (sectionZ & 63) << 10 | (sectionX & 63) << 4 | sectionY & 15;
++    }
++
++    void changed(final int index) {
++        if (BREAK && (index & 1) == 0) {
++            return;
++        }
++        this.stamps[index]++;
++        this.changes++;
++    }
++
++    public void chunkChanged(final int chunkX, final int chunkZ, final @Nullable LevelChunk chunk) {
++        final int column = index(chunkX, 0, chunkZ);
++        for (int i = 0; i < 16; i++) {
++            this.stamps[column + i]++;
++        }
++        this.changes++;
++        if (chunk != null) {
++            final LevelChunkSection[] sections = chunk.getSections();
++            for (int i = 0; i < sections.length; i++) {
++                sections[i].reportChangesTo(this, index(chunkX, chunk.getSectionYFromSectionIndex(i), chunkZ));
++            }
++        }
++    }
++
++    /** The counters only grow, so an equal sum means that all of them are equal. */
++    public int sum(final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        final int[] stamps = this.stamps;
++        int sum = 0;
++        for (int z = minZ; z <= maxZ; z++) {
++            for (int x = minX; x <= maxX; x++) {
++                for (int y = minY; y <= maxY; y++) {
++                    sum += stamps[index(x, y, z)];
++                }
++            }
++        }
++        return sum;
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index bd6571ad6227d7754b892f77980c4db584f88f48..0fb80912ca0010b133300343152f85010707efeb 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -420,6 +420,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         if (oldState == state) {
+             return null;
+         }
++        // Block memo - also when the section reports it, as a section that a plugin put into the chunk does not
++        final BlockStamps blockStamps = this.level.blockStamps;
++        if (blockStamps != null) {
++            blockStamps.changed(BlockStamps.index(this.chunkPos.x(), SectionPos.blockToSectionCoord(y), this.chunkPos.z()));
++        }
+ 
+         Block newBlock = state.getBlock();
+         this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).update(localX, y, localZ, state);
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 550760735ca1fbfde659ba9e6c26dc5270755ffa..717447d71d3c03c3966becc3f43045df301afffb 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -18,6 +18,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     // Random tick sections: the chunk to tell when tickingBlockCount changes, set by the chunk itself
+     volatile @org.jspecify.annotations.Nullable RandomTickSections randomTickSections;
+     int randomTickIndex;
++    // Block memo: where to count changes of the blocks, set while the section is in a loaded chunk
++    private @org.jspecify.annotations.Nullable BlockStamps blockStamps;
++    private int blockStampIndex;
+     private final PalettedContainer<BlockState> states;
+     private PalettedContainer<Holder<Biome>> biomes; // CraftBukkit - read/write
+ 
+@@ -179,6 +182,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         // Spawn solid sections end
+ 
+         this.updateBlockCallback(sectionX, sectionY, sectionZ, state, previous); // Paper - block counting
++        if (previous != state) {
++            this.reportChange(); // Block memo
++        }
+         if (previous.isRandomlyTicking() != state.isRandomlyTicking()) {
+             this.updateRandomTickSections();
+         }
+@@ -318,7 +324,22 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         }
+         // Paper end - block counting
+         this.updateRandomTickSections();
++        this.reportChange(); // Block memo
++    }
++
++    // Block memo start
++    void reportChangesTo(final BlockStamps blockStamps, final int index) {
++        this.blockStampIndex = index;
++        this.blockStamps = blockStamps;
++    }
++
++    private void reportChange() {
++        final BlockStamps blockStamps = this.blockStamps;
++        if (blockStamps != null) {
++            blockStamps.changed(this.blockStampIndex);
++        }
+     }
++    // Block memo end
+ 
+     private void updateRandomTickSections() {
+         final RandomTickSections randomTickSections = this.randomTickSections;
