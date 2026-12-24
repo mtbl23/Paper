@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:19:04 -0500
+Subject: [PATCH] Entities: leave the parts alone that have nothing to do
+
+Each of these kept small objects or lists that every entity tick read, reset
+or cleared, almost always without anything in them: the fluid trackers and
+accumulators, the ten lists and three arrays of the block effect collector,
+the two sight sets of a mob, and the swing and elytra animation states. One
+boolean each now says whether there is anything to do.
+
+-Dopt.idleParts.off=true restores the old paths.
+-Dopt.idleParts.check=true looks into every part that is skipped and throws if there
+was something to do.
+
+diff --git a/net/minecraft/world/entity/ElytraAnimationState.java b/net/minecraft/world/entity/ElytraAnimationState.java
+index 020a3d24d1ff27e88fce0bd31f0f2eea07aadc54..a35cb3a786b7f1853a6f63f2a3e756aad2c68885 100644
+--- a/net/minecraft/world/entity/ElytraAnimationState.java
++++ b/net/minecraft/world/entity/ElytraAnimationState.java
+@@ -18,6 +18,29 @@ public class ElytraAnimationState {
+         this.entity = entity;
+     }
+ 
++    // Ticks like tick() and returns true if that changed nothing and the entity neither glides nor crouches: the same tick would change nothing again
++    boolean tickUntilResting() {
++        final float x = this.rotX;
++        final float y = this.rotY;
++        final float z = this.rotZ;
++        final boolean oldSame = x == this.rotXOld && y == this.rotYOld && z == this.rotZOld;
++        this.tick();
++        return oldSame && x == this.rotX && y == this.rotY && z == this.rotZ && !this.entity.isFallFlying() && !this.entity.isCrouching();
++    }
++
++    // A tick while resting, only to check that it changes nothing
++    void checkResting() {
++        final float x = this.rotX;
++        final float y = this.rotY;
++        final float z = this.rotZ;
++        final boolean oldSame = x == this.rotXOld && y == this.rotYOld && z == this.rotZOld;
++        this.tick();
++        io.papermc.paper.optcheck.OptCheck.count("idleParts.elytra");
++        if (!oldSame || x != this.rotX || y != this.rotY || z != this.rotZ) {
++            io.papermc.paper.optcheck.OptCheck.fail("idleParts.elytra", this.entity.toString());
++        }
++    }
++
+     public void tick() {
+         this.rotXOld = this.rotX;
+         this.rotYOld = this.rotY;
+diff --git a/net/minecraft/world/entity/EntityFluidInteraction.java b/net/minecraft/world/entity/EntityFluidInteraction.java
+index 03bea8adc4ec3367565c89a9ac157a78fed354df..b24ceaacb0aecb6a70df5ce6f59d18dc3f863fe6 100644
+--- a/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -32,6 +32,11 @@ public class EntityFluidInteraction {
+     private final Reference2ObjectMap<TagKey<Fluid>, EntityFluidInteraction.CurrentAccumulator> currentAccumulators = new Reference2ObjectArrayMap<>();
+     private final EntityFluidInteraction.CurrentAccumulator[] accumulatorArray; // the values of currentAccumulators, which never changes after the constructor
+ 
++    // False while there is no tracker and every accumulator is reset, so nothing has to be reset or searched. Most entities never touch a fluid
++    private static final boolean SKIP_IDLE = !Boolean.getBoolean("opt.idleParts.off");
++    private static final boolean CHECK_IDLE = Boolean.getBoolean("opt.idleParts.check");
++    private boolean touched;
++
+     public EntityFluidInteraction(final Set<TagKey<Fluid>> fluidsWithCurrent) {
+         for (TagKey<Fluid> fluid : fluidsWithCurrent) {
+             this.currentAccumulators.put(fluid, new EntityFluidInteraction.CurrentAccumulator());
+@@ -68,7 +73,25 @@ public class EntityFluidInteraction {
+     }
+ 
+     private boolean update(final Entity entity, final boolean ignoreCurrent, final boolean fast) {
+-        if (fast) {
++        if (SKIP_IDLE) {
++            if (this.touched) {
++                this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
++                for (final EntityFluidInteraction.CurrentAccumulator accumulator : this.accumulatorArray) {
++                    accumulator.reset();
++                }
++                this.touched = !this.fluidTrackers.isEmpty();
++            } else if (CHECK_IDLE) {
++                io.papermc.paper.optcheck.OptCheck.count("idleParts.fluid");
++                if (!this.fluidTrackers.isEmpty()) {
++                    io.papermc.paper.optcheck.OptCheck.fail("idleParts.fluid", entity + " has trackers");
++                }
++                for (final EntityFluidInteraction.CurrentAccumulator accumulator : this.accumulatorArray) {
++                    if (accumulator.height != 0.0 || !accumulator.accumulatedCurrent.equals(Vec3.ZERO) || accumulator.currentCount != 0) {
++                        io.papermc.paper.optcheck.OptCheck.fail("idleParts.fluid", entity + " has a current");
++                    }
++                }
++            }
++        } else if (fast) {
+             if (!this.fluidTrackers.isEmpty()) {
+                 this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
+             }
+@@ -143,6 +166,7 @@ public class EntityFluidInteraction {
+                             Holder<Fluid> fluidType = fluidState.typeHolder();
+                             if (fluidType != lastFluidType) {
+                                 lastFluidType = fluidType;
++                                this.touched = true;
+                                 tracker = this.getOrCreateTrackerFor(fluidType);
+                                 if (!ignoreCurrent) {
+                                     current = this.getCurrentAccumulatorFor(fluidType);
+@@ -259,6 +283,10 @@ public class EntityFluidInteraction {
+     }
+ 
+     public double getFluidHeight(final TagKey<Fluid> fluid) {
++        if (SKIP_IDLE && !this.touched) {
++            return 0.0;
++        }
++
+         double height = 0.0;
+ 
+         for (EntityFluidInteraction.Tracker tracker : this.fluidTrackers) {
+@@ -275,6 +303,10 @@ public class EntityFluidInteraction {
+     }
+ 
+     public boolean isEyeInFluid(final TagKey<Fluid> fluid) {
++        if (SKIP_IDLE && !this.touched) {
++            return false;
++        }
++
+         for (EntityFluidInteraction.Tracker tracker : this.fluidTrackers) {
+             if (tracker.eyesInside && tracker.fluidType.is(fluid)) {
+                 return true;
+diff --git a/net/minecraft/world/entity/InsideBlockEffectApplier.java b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+index eb63158301b042613b4c8299b46ba00dc35aea42..91e464d6d53a221d155951d50959f903c1e8e2fe 100644
+--- a/net/minecraft/world/entity/InsideBlockEffectApplier.java
++++ b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+@@ -38,6 +38,11 @@ public interface InsideBlockEffectApplier {
+         private final List<Consumer<Entity>>[] afterEffectsInStep = createEffectLists();
+         private final List<Consumer<Entity>> finalEffects = new ArrayList<>();
+         private int lastStep = -1;
++        // False while no effect waits in the lists of the step, or in finalEffects. An entity rarely has any
++        private static final boolean SKIP_IDLE = !Boolean.getBoolean("opt.idleParts.off");
++        private static final boolean CHECK_IDLE = Boolean.getBoolean("opt.idleParts.check");
++        private boolean stepPending;
++        private boolean finalPending;
+ 
+         private static List<Consumer<Entity>>[] createEffectLists() {
+             final List<Consumer<Entity>>[] lists = new List[APPLY_ORDER.length];
+@@ -58,6 +63,13 @@ public interface InsideBlockEffectApplier {
+ 
+         public void applyAndClear(final Entity entity) {
+             this.flushStep();
++            if (SKIP_IDLE && !this.finalPending) {
++                if (CHECK_IDLE && !this.finalEffects.isEmpty()) {
++                    io.papermc.paper.optcheck.OptCheck.fail("idleParts.effects", entity + " has effects left");
++                }
++                this.lastStep = -1;
++                return;
++            }
+ 
+             for (Consumer<Entity> effect : this.finalEffects) {
+                 if (!entity.isAlive()) {
+@@ -68,10 +80,25 @@ public interface InsideBlockEffectApplier {
+             }
+ 
+             this.finalEffects.clear();
++            this.finalPending = false;
+             this.lastStep = -1;
+         }
+ 
+         private void flushStep() {
++            if (SKIP_IDLE && !this.stepPending) {
++                if (CHECK_IDLE) {
++                    io.papermc.paper.optcheck.OptCheck.count("idleParts.effects");
++                    for (int i = 0; i < APPLY_ORDER.length; i++) {
++                        if (this.effectsInStep[i] != null || !this.beforeEffectsInStep[i].isEmpty() || !this.afterEffectsInStep[i].isEmpty()) {
++                            io.papermc.paper.optcheck.OptCheck.fail("idleParts.effects", APPLY_ORDER[i] + " waits in the step");
++                        }
++                    }
++                }
++                return;
++            }
++
++            this.stepPending = false;
++            this.finalPending = true;
+             for (int i = 0; i < APPLY_ORDER.length; i++) {
+                 List<Consumer<Entity>> beforeEffects = this.beforeEffectsInStep[i];
+                 if (!beforeEffects.isEmpty()) {
+@@ -95,16 +122,19 @@ public interface InsideBlockEffectApplier {
+ 
+         @Override
+         public void apply(final InsideBlockEffectType type) {
++            this.stepPending = true;
+             this.effectsInStep[type.ordinal()] = recorded(type); // Paper - track position inside effect was triggered on
+         }
+ 
+         @Override
+         public void runBefore(final InsideBlockEffectType type, final Consumer<Entity> effect) {
++            this.stepPending = true;
+             this.beforeEffectsInStep[type.ordinal()].add(effect);
+         }
+ 
+         @Override
+         public void runAfter(final InsideBlockEffectType type, final Consumer<Entity> effect) {
++            this.stepPending = true;
+             this.afterEffectsInStep[type.ordinal()].add(effect);
+         }
+         // Leaf port end
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 75c6c170f24e0221a49fcda0ee37bde4bb52e67a..2956a88c1f8a765d01ac8f7e4640d3900b795623 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -244,6 +244,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     private final boolean serverEntityClass = this.getClass().getClassLoader() == LivingEntity.class.getClassLoader();
+     private boolean lastEquipmentHasItems = false; // false only if every stack in lastEquipmentItems is empty
+     private final LivingEntity.SwingState swingState = new LivingEntity.SwingState();
++    // The swing and elytra states of an entity that does neither are objects of their own which a tick reads and writes without changing them
++    private static final boolean SKIP_IDLE_PARTS = !Boolean.getBoolean("opt.idleParts.off");
++    private static final boolean CHECK_IDLE_PARTS = Boolean.getBoolean("opt.idleParts.check");
++    private boolean swingResting; // no swing and both animation values 0; only startIfAble ends that
++    private boolean elytraResting; // see ElytraAnimationState#tickUntilResting
+     private boolean discardFriction = false;
+     public int removeArrowTime;
+     public int removeStingerTime;
+@@ -444,7 +449,19 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     @Override
+     public void baseTick() {
+-        this.swingState.tick();
++        if (!SKIP_IDLE_PARTS) {
++            this.swingState.tick();
++        } else if (!this.swingResting) {
++            this.swingState.tick();
++            this.swingResting = this.swingState.currentSwing == null && this.swingState.oldAnimation == 0.0F && this.swingState.animation == 0.0F;
++        } else if (CHECK_IDLE_PARTS) {
++            this.swingState.tick();
++            io.papermc.paper.optcheck.OptCheck.count("idleParts.swing");
++            if (this.swingState.currentSwing != null || this.swingState.oldAnimation != 0.0F || this.swingState.animation != 0.0F) {
++                io.papermc.paper.optcheck.OptCheck.fail("idleParts.swing", this.toString());
++            }
++        }
++
+         if (this.firstTick) {
+             this.getSleepingPos().ifPresent(bedPosition -> {
+                 if (!this.setPosToBed(bedPosition)) {
+@@ -2683,6 +2700,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public boolean swing(final InteractionHand hand, final SwingAnimation animation, final boolean sendToSwingingEntity) {
++        this.swingResting = false;
+         if (this.swingState.startIfAble(hand, animation, this.getModifiedSwingDuration(animation))) {
+             if (this.level() instanceof ServerLevel serverLevel) {
+                 ClientboundSwingAnimationPacket packet = new ClientboundSwingAnimationPacket(this, hand, animation);
+@@ -3500,7 +3518,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             }
+         }
+ 
+-        if (this.swingState.animation > 0.0F) {
++        if (!this.swingResting && this.swingState.animation > 0.0F) {
+             yBodyRotT = this.getYRot();
+         }
+ 
+@@ -3532,7 +3550,14 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         }
+ 
+         this.refreshDirtyAttributes();
+-        this.elytraAnimationState.tick();
++        if (!SKIP_IDLE_PARTS) {
++            this.elytraAnimationState.tick();
++        } else if (!this.elytraResting || this.isFallFlying() || this.isCrouching()) {
++            this.elytraResting = this.elytraAnimationState.tickUntilResting();
++        } else if (CHECK_IDLE_PARTS) {
++            this.elytraAnimationState.checkResting();
++        }
++
+         if (this.currentImpulseContextResetGraceTime > 0) {
+             this.currentImpulseContextResetGraceTime--;
+         }
+diff --git a/net/minecraft/world/entity/ai/sensing/Sensing.java b/net/minecraft/world/entity/ai/sensing/Sensing.java
+index 0da4d7d500e4297457081b4c83862296c9b92e72..f935d0a6dc953836fc635502b7ad1094e28a6016 100644
+--- a/net/minecraft/world/entity/ai/sensing/Sensing.java
++++ b/net/minecraft/world/entity/ai/sensing/Sensing.java
+@@ -11,30 +11,48 @@ public class Sensing {
+     private final Mob mob;
+     private final IntSet seen = new IntOpenHashSet();
+     private final IntSet unseen = new IntOpenHashSet();
++    // False while both sets are empty
++    private static final boolean SKIP_IDLE = !Boolean.getBoolean("opt.idleParts.off");
++    private static final boolean CHECK_IDLE = Boolean.getBoolean("opt.idleParts.check");
++    private boolean anySeenOrUnseen;
+ 
+     public Sensing(final Mob mob) {
+         this.mob = mob;
+     }
+ 
+     public void tick() {
++        if (SKIP_IDLE && !this.anySeenOrUnseen) {
++            if (CHECK_IDLE) {
++                io.papermc.paper.optcheck.OptCheck.count("idleParts.sensing");
++                if (!this.seen.isEmpty() || !this.unseen.isEmpty()) {
++                    io.papermc.paper.optcheck.OptCheck.fail("idleParts.sensing", this.mob.toString());
++                }
++            }
++            return;
++        }
++
++        this.anySeenOrUnseen = false;
+         this.seen.clear();
+         this.unseen.clear();
+     }
+ 
+     public boolean hasLineOfSight(final Entity target) {
+         int targetId = target.getId();
+-        if (this.seen.contains(targetId)) {
+-            return true;
+-        }
++        if (!SKIP_IDLE || this.anySeenOrUnseen) {
++            if (this.seen.contains(targetId)) {
++                return true;
++            }
+ 
+-        if (this.unseen.contains(targetId)) {
+-            return false;
++            if (this.unseen.contains(targetId)) {
++                return false;
++            }
+         }
+ 
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("hasLineOfSight");
+         boolean hasLineOfSight = this.mob.hasLineOfSight(target);
+         profiler.pop();
++        this.anySeenOrUnseen = true;
+         if (hasLineOfSight) {
+             this.seen.add(targetId);
+         } else {

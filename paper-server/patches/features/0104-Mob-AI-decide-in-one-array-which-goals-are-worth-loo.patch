@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:18:53 -0500
+Subject: [PATCH] Mob AI: decide in one array which goals are worth looking at
+
+A mob has 5 to 15 goals, each a WrappedGoal, a goal and a flag set. Every tick
+read all of them to find the running ones, and every second tick to find the
+startable ones. The selector now keeps the running goals as bits and priority
+and flags in one array, written by WrappedGoal#start and #stop and
+Goal#setFlags and #addFlag, and only reads the goals that pass. Order, tests
+and calls into goals are unchanged. Goals of plugin classes use the old loop.
+
+-Dopt.goalArrays.off=true restores the old loops.
+-Dopt.goalArrays.check=true compares the copies with the goals on every step
+and throws on a difference.
+
+diff --git a/net/minecraft/world/entity/ai/goal/Goal.java b/net/minecraft/world/entity/ai/goal/Goal.java
+index 60e0d618c603caef5e3516c9fdfc63ff45a7cdff..e2023f8f190db1c6131ee7efb37f642489cc91f0 100644
+--- a/net/minecraft/world/entity/ai/goal/Goal.java
++++ b/net/minecraft/world/entity/ai/goal/Goal.java
+@@ -48,6 +48,7 @@ public abstract class Goal {
+             this.goalTypes.addUnchecked(Flag.UNKNOWN_BEHAVIOR);
+         }
+         // Paper end - remove streams from GoalSelector
++        this.flagsChanged();
+     }
+ 
+     @Override
+@@ -69,9 +70,18 @@ public abstract class Goal {
+ 
+     public void addFlag(final Goal.Flag flag) {
+         this.goalTypes.addUnchecked(flag); // Paper - remove streams from GoalSelector
++        this.flagsChanged();
+     }
+     // Paper end - Mob Goal API
+ 
++    @org.jspecify.annotations.Nullable GoalSelector flagObserver; // the selector that keeps a copy of the flags of this goal
++
++    private void flagsChanged() {
++        if (this.flagObserver != null) {
++            this.flagObserver.onFlagsChanged();
++        }
++    }
++
+     protected int adjustedTickDelay(final int ticks) {
+         return this.requiresUpdateEveryTick() ? ticks : reducedTickDelay(ticks);
+     }
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+index f74dadb149ae79f542d8ab3f11150ea848554b06..834495781db67decc66d9d7f3a5fb876551ff59d 100644
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -29,6 +29,18 @@ public class GoalSelector {
+     private boolean goalArrayDirty;
+     // Leaf port end
+     private final Set<WrappedGoal> availableGoals = new ObjectLinkedOpenHashSet<>();
++    // What decides whether a goal is worth looking at, for goalArray[i] in one place: bit i of runningGoals, and priority and flags in goalInfo[i].
++    // Without it every tick reads the WrappedGoal, the goal and the flag set of every goal of the mob, most of which have nothing to do.
++    private static final boolean COMPACT = !Boolean.getBoolean("opt.goalArrays.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.goalArrays.check");
++    private static final int FLAG_BITS = 32; // goalInfo: priority << FLAG_BITS | flags
++    private long runningGoals;
++    private long[] goalInfo = new long[0];
++    private Goal[] plainGoals = new Goal[0]; // the goals inside goalArray
++    private long disabledFlags; // same as goalTypes
++    private boolean compact; // false if the goals of this selector can not be watched
++    private boolean liveSetExposed; // someone got the live set, so its size has to be compared
++    private int layout; // counts the rebuilds of goalArray
+     private final ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<net.minecraft.world.entity.ai.goal.Goal.Flag> goalTypes = new ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<>(Goal.Flag.class); // Paper - remove streams from GoalSelector
+     private int curRate; // Paper - EAR 2
+ 
+@@ -40,14 +52,106 @@ public class GoalSelector {
+     // Leaf port start - the goals in insertion order; rebuilt after any change (also if the live set was changed through getAvailableGoals)
+     private WrappedGoal[] goals() {
+         WrappedGoal[] goals = this.goalArray;
+-        if (this.goalArrayDirty || goals.length != this.availableGoals.size()) {
++        if (this.goalArrayDirty || (!COMPACT || this.liveSetExposed) && goals.length != this.availableGoals.size()) {
++            if (COMPACT) {
++                this.unwatchGoals(goals);
++            }
+             goals = this.availableGoals.toArray(new WrappedGoal[0]);
+             this.goalArray = goals;
+             this.goalArrayDirty = false;
++            if (COMPACT) {
++                this.watchGoals(goals);
++            }
+         }
+ 
+         return goals;
+     }
++
++    private void unwatchGoals(final WrappedGoal[] goals) {
++        for (final WrappedGoal goal : goals) {
++            if (goal.runningObserver == this) {
++                goal.runningObserver = null;
++            }
++            if (goal.getGoal().flagObserver == this) {
++                goal.getGoal().flagObserver = null;
++            }
++        }
++    }
++
++    private void watchGoals(final WrappedGoal[] goals) {
++        this.layout++;
++        this.compact = false;
++        this.runningGoals = 0L;
++        if (goals.length > Long.SIZE) {
++            return;
++        }
++
++        for (final WrappedGoal goal : goals) {
++            // A class of a plugin may override isRunning or getFlags. A goal that is part of two selectors only reports to the first
++            if (goal.getClass() != WrappedGoal.class
++                || goal.getGoal().getClass().getClassLoader() != GoalSelector.class.getClassLoader()
++                || goal.getGoal() instanceof WrappedGoal
++                || goal.runningObserver != null
++                || goal.getGoal().flagObserver != null) {
++                this.unwatchGoals(goals);
++                return;
++            }
++
++            goal.runningObserver = this;
++            goal.getGoal().flagObserver = this;
++        }
++
++        this.goalInfo = new long[goals.length];
++        this.plainGoals = new Goal[goals.length];
++        for (int i = 0; i < goals.length; i++) {
++            this.plainGoals[i] = goals[i].getGoal();
++            goals[i].runningBit = 1L << i;
++            if (goals[i].isRunning()) {
++                this.runningGoals |= 1L << i;
++            }
++        }
++
++        this.compact = true;
++        this.onFlagsChanged();
++    }
++
++    void onRunningChanged(final long bit, final boolean running) {
++        if (running) {
++            this.runningGoals |= bit;
++        } else {
++            this.runningGoals &= ~bit;
++        }
++    }
++
++    void onFlagsChanged() {
++        if (!this.compact) {
++            return;
++        }
++
++        final WrappedGoal[] goals = this.goalArray;
++        for (int i = 0; i < goals.length; i++) {
++            this.goalInfo[i] = (long)goals[i].getPriority() << FLAG_BITS | goals[i].getFlags().getBackingSet();
++        }
++    }
++
++    // Whether runningGoals and goalInfo still belong to the array a loop walks: a goal may add or remove goals while it runs
++    private boolean isCurrent(final int layout) {
++        return this.compact && this.layout == layout;
++    }
++
++    private void check(final WrappedGoal[] goals) {
++        if (this.disabledFlags != this.goalTypes.getBackingSet()) {
++            io.papermc.paper.optcheck.OptCheck.fail("goalArrays", "disabled flags " + this.disabledFlags + " expected " + this.goalTypes.getBackingSet());
++        }
++
++        for (int i = 0; i < goals.length; i++) {
++            final long info = (long)goals[i].getPriority() << FLAG_BITS | goals[i].getFlags().getBackingSet();
++            io.papermc.paper.optcheck.OptCheck.count("goalArrays");
++            if (this.goalInfo[i] != info || (this.runningGoals & 1L << i) != 0L != goals[i].isRunning()) {
++                io.papermc.paper.optcheck.OptCheck.fail("goalArrays", goals[i].getGoal() + " at " + i);
++            }
++        }
++    }
+     // Leaf port end
+ 
+     public void removeAllGoals(final Predicate<Goal> predicate) {
+@@ -68,6 +172,13 @@ public class GoalSelector {
+     }
+ 
+     public boolean hasTasks() {
++        if (COMPACT) {
++            this.goals();
++            if (this.compact) {
++                return this.runningGoals != 0L;
++            }
++        }
++
+         for (final WrappedGoal task : this.goals()) { // Leaf port
+             if (task.isRunning()) {
+                 return true;
+@@ -102,12 +213,58 @@ public class GoalSelector {
+         return true;
+     }
+ 
++    // The first set bit at or after index (below 64), or 64
++    private static int nextSetBit(final long bits, final int index) {
++        return Long.numberOfTrailingZeros(bits & -1L << index);
++    }
++
++    // Same as goalCanBeReplacedForAllFlags
++    private static boolean canBeReplacedForAllFlags(final int priority, final long info, final WrappedGoal[] lockedFlags) {
++        for (int flags = (int)info; flags != 0; flags &= flags - 1) {
++            final WrappedGoal locked = lockedFlags[Integer.numberOfTrailingZeros(flags)];
++            if (locked == null ? priority == Integer.MAX_VALUE : !locked.isInterruptable() || priority >= locked.getPriority()) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    private static void startGoal(final WrappedGoal goal, final WrappedGoal[] lockedFlags) {
++        long flagIterator = goal.getFlags().getBackingSet();
++        int wrappedGoalSize = goal.getFlags().size();
++        for (int i = 0; i < wrappedGoalSize; ++i) {
++            final Goal.Flag flag = GOAL_FLAG_VALUES[Long.numberOfTrailingZeros(flagIterator)];
++            flagIterator ^= ca.spottedleaf.common.util.IntegerUtil.getTrailingBit(flagIterator);
++            // Paper end
++            WrappedGoal currentGoal = lockedFlags[flag.ordinal()]; // Leaf port
++            if (currentGoal != null) {
++                currentGoal.stop();
++            }
++            lockedFlags[flag.ordinal()] = goal; // Leaf port
++        }
++
++        goal.start();
++    }
++
+     public void tick() {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("goalCleanup");
+ 
+         final WrappedGoal[] goals = this.goals(); // Leaf port
+-        for (WrappedGoal goal : goals) {
++        final int layout = this.layout;
++        for (int index = 0; index < goals.length; index++) {
++            if (this.isCurrent(layout)) {
++                if (CHECK) {
++                    this.check(goals);
++                }
++                index = nextSetBit(this.runningGoals, index);
++                if (index >= goals.length) {
++                    break;
++                }
++            }
++
++            final WrappedGoal goal = goals[index];
+             if (goal.isRunning() && (goalContainsAnyFlags(goal, this.goalTypes) || !goal.canContinueToUse())) { // Paper - Perf: optimize goal types by removing streams
+                 goal.stop();
+             }
+@@ -125,23 +282,35 @@ public class GoalSelector {
+         profiler.pop();
+         profiler.push("goalUpdate");
+ 
+-        for (WrappedGoal goal : goals) { // Leaf port
+-            // Paper start
+-            if (!goal.isRunning() && !goalContainsAnyFlags(goal, this.goalTypes) && goalCanBeReplacedForAllFlags(goal, lockedFlags) && goal.canUse()) {
+-                long flagIterator = goal.getFlags().getBackingSet();
+-                int wrappedGoalSize = goal.getFlags().size();
+-                for (int i = 0; i < wrappedGoalSize; ++i) {
+-                    final Goal.Flag flag = GOAL_FLAG_VALUES[Long.numberOfTrailingZeros(flagIterator)];
+-                    flagIterator ^= ca.spottedleaf.common.util.IntegerUtil.getTrailingBit(flagIterator);
+-                    // Paper end
+-                    WrappedGoal currentGoal = lockedFlags[flag.ordinal()]; // Leaf port
+-                    if (currentGoal != null) {
+-                        currentGoal.stop();
++        for (int index = 0; index < goals.length; index++) { // Leaf port
++            if (this.isCurrent(layout)) {
++                if (CHECK) {
++                    this.check(goals);
++                }
++                index = nextSetBit(~this.runningGoals, index);
++                if (index >= goals.length) {
++                    break;
++                }
++
++                // The same tests as below, in the same order, up to canUse
++                final long info = this.goalInfo[index];
++                if ((info & this.disabledFlags) != 0L || !canBeReplacedForAllFlags((int)(info >> FLAG_BITS), info, lockedFlags)) {
++                    if (CHECK && !goalContainsAnyFlags(goals[index], this.goalTypes) && goalCanBeReplacedForAllFlags(goals[index], lockedFlags)) {
++                        io.papermc.paper.optcheck.OptCheck.fail("goalArrays", "skipped " + goals[index].getGoal());
+                     }
+-                    lockedFlags[flag.ordinal()] = goal; // Leaf port
++                    continue;
++                }
++
++                if (this.plainGoals[index].canUse()) {
++                    startGoal(goals[index], lockedFlags);
+                 }
++                continue;
++            }
+ 
+-                goal.start();
++            final WrappedGoal goal = goals[index];
++            // Paper start
++            if (!goal.isRunning() && !goalContainsAnyFlags(goal, this.goalTypes) && goalCanBeReplacedForAllFlags(goal, lockedFlags) && goal.canUse()) {
++                startGoal(goal, lockedFlags);
+             }
+         }
+ 
+@@ -153,7 +322,20 @@ public class GoalSelector {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("goalTick");
+ 
+-        for (WrappedGoal goal : this.goals()) { // Leaf port
++        final WrappedGoal[] goals = this.goals(); // Leaf port
++        final int layout = this.layout;
++        for (int index = 0; index < goals.length; index++) {
++            if (this.isCurrent(layout)) {
++                if (CHECK) {
++                    this.check(goals);
++                }
++                index = nextSetBit(this.runningGoals, index);
++                if (index >= goals.length) {
++                    break;
++                }
++            }
++
++            final WrappedGoal goal = goals[index];
+             if (goal.isRunning() && (forceTickAllRunningGoals || goal.requiresUpdateEveryTick())) {
+                 goal.tick();
+             }
+@@ -163,15 +345,18 @@ public class GoalSelector {
+     }
+ 
+     public Set<WrappedGoal> getAvailableGoals() {
++        this.liveSetExposed = true;
+         return this.availableGoals;
+     }
+ 
+     public void disableControlFlag(final Goal.Flag flag) {
+         this.goalTypes.addUnchecked(flag); // Paper - remove streams from GoalSelector
++        this.disabledFlags |= 1L << flag.ordinal();
+     }
+ 
+     public void enableControlFlag(final Goal.Flag flag) {
+         this.goalTypes.removeUnchecked(flag); // Paper - remove streams from GoalSelector
++        this.disabledFlags &= ~(1L << flag.ordinal());
+     }
+ 
+     public void setControlFlag(final Goal.Flag flag, final boolean enabled) {
+diff --git a/net/minecraft/world/entity/ai/goal/WrappedGoal.java b/net/minecraft/world/entity/ai/goal/WrappedGoal.java
+index 0203405b8abefa82cf9cafd9bc0ab2a3ee866240..7290dad820d31b87d8b718508c08d18a72ae49dd 100644
+--- a/net/minecraft/world/entity/ai/goal/WrappedGoal.java
++++ b/net/minecraft/world/entity/ai/goal/WrappedGoal.java
+@@ -7,6 +7,8 @@ public class WrappedGoal extends Goal {
+     private final Goal goal;
+     private final int priority;
+     private boolean isRunning;
++    @Nullable GoalSelector runningObserver; // the selector that keeps a copy of isRunning
++    long runningBit;
+ 
+     public WrappedGoal(final int priority, final Goal goal) {
+         this.priority = priority;
+@@ -36,6 +38,9 @@ public class WrappedGoal extends Goal {
+     public void start() {
+         if (!this.isRunning) {
+             this.isRunning = true;
++            if (this.runningObserver != null) {
++                this.runningObserver.onRunningChanged(this.runningBit, true);
++            }
+             this.goal.start();
+         }
+     }
+@@ -44,6 +49,9 @@ public class WrappedGoal extends Goal {
+     public void stop() {
+         if (this.isRunning) {
+             this.isRunning = false;
++            if (this.runningObserver != null) {
++                this.runningObserver.onRunningChanged(this.runningBit, false);
++            }
+             this.goal.stop();
+         }
+     }
