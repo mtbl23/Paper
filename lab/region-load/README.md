@@ -70,3 +70,5 @@ It is compiled against Folia and runs on both. Tested on Folia 78a3f62 and Paper
 `KEEP=<new world dir> ./run_load.sh <jar> <world> <run dir> players=96 pregen=320` joins no players: it generates every chunk that the
 scripted players come near in 320 seconds and keeps the world. A later run on that world with the same seed, at most that many players and
 at most that long (join + warm + secs) loads chunks and generates almost none.
+
+`crowd=<0-8>` puts every player at one machine area.

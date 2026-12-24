@@ -89,6 +89,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     private static final double MAX_RISE = 8.0; // blocks per step
     private static final int STALL_MS = Integer.getInteger("load.stall", 0); // tests only: every 40th tick of every player lasts this much longer
     private static final long STEP_NS = 50_000_000L;
+    private static final int CROWD = Integer.getInteger("load.crowd", -1); // >= 0: every player walks at this machine area
     private static final int PREGEN = Integer.getInteger("load.pregen", 0); // > 0: no players, only generate what the players of this many seconds see
     private static final int PREGEN_RADIUS = Integer.getInteger("load.pregen.radius", 12); // chunks, for view distance 10
 
@@ -523,7 +524,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         b.rng = new Random(SEED * 1000003L + who * 7919L);
         final String slots = System.getProperty("load.slots");
         final int slot = slots == null ? who % 10 : Integer.parseInt(slots.split("\\.")[i % slots.split("\\.").length]);
-        b.role = slot < 3 ? Role.FARM : slot < 6 ? Role.EXPLORE : slot < 8 ? Role.TELEPORT : slot == 8 ? Role.NETHER : Role.END;
+        b.role = CROWD >= 0 || slot < 3 ? Role.FARM : slot < 6 ? Role.EXPLORE : slot < 8 ? Role.TELEPORT : slot == 8 ? Role.NETHER : Role.END;
         b.nextTeleport = TELEPORT_EVERY - who * 37L % TELEPORT_EVERY; // the first step > 0 at which LabReplay teleports this player
         b.angle = b.rng.nextDouble() * Math.PI * 2.0;
         b.dirX = Math.cos(b.angle);
@@ -538,7 +539,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
                 b.fixedY = FarmCheck.SPAWNER_Y;
             }
             case FARM -> {
-                final int[] f = FARMS[(who / 10 * 3 + slot) % FARMS.length];
+                final int[] f = FARMS[CROWD >= 0 ? CROWD : (who / 10 * 3 + slot) % FARMS.length];
                 b.dim = f[0];
                 b.cx = f[1] + (b.rng.nextDouble() - 0.5) * 32.0;
                 b.cz = f[2] + (b.rng.nextDouble() - 0.5) * 32.0;
@@ -626,12 +627,11 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         final CommonListenerCookie cookie = CommonListenerCookie.createInitial(profile, false);
         final ServerPlayer p = new ServerPlayer(this.server, level, profile, cookie.clientInformation());
         p.snapTo(b.cx, y, b.cz, 0.0F, 0.0F);
-        if (FOLIA) {
-            FoliaSide.register(b.connection); // the region ticks it from placeNewPlayer on
-        }
         this.byPlayer.put(p, b);
         this.server.getPlayerList().placeNewPlayer(b.connection, p, cookie);
-        if (!FOLIA) {
+        if (FOLIA) {
+            FoliaSide.register(b.connection); // only now: the global tick would tick a connection that is still joining, on the wrong thread
+        } else {
             this.server.getConnection().getConnections().add(b.connection); // ticked like any other connection
         }
         p.connection.handleAcceptPlayerLoad(new ServerboundPlayerLoadedPacket());
