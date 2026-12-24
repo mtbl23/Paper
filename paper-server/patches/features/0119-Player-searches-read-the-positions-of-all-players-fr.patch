@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:03:56 -0500
+Subject: [PATCH] Player searches: read the positions of all players from one
+ array
+
+Every creature looks for the nearest player at least once per tick. The
+positions are copied again after a player moved. Tempt goals, and target
+searches without a filter of their own, leave out players that are out of
+range before looking at their hands or state.
+
+-Dopt.playerPositions.off=true restores the old path,
+-Dopt.playerPositions.check=true compares with the players.
+
+diff --git a/net/minecraft/server/level/PlayerPositions.java b/net/minecraft/server/level/PlayerPositions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a78bc8bd5a99c4b491adddb4edaf4e0e8234770c
+--- /dev/null
++++ b/net/minecraft/server/level/PlayerPositions.java
+@@ -0,0 +1,70 @@
++package net.minecraft.server.level;
++
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.List;
++import net.minecraft.world.phys.Vec3;
++
++/**
++ * The positions of the players of one level in one flat array, in the order of the player list. Every creature looks for the nearest player at
++ * least once per tick, while players move once per tick.
++ * <p>
++ * Read again after a player of the level moved ({@code Entity#setPosRaw} is the only writer of a position) and after the list changed (only
++ * when a player starts or stops being in the level).
++ */
++public final class PlayerPositions {
++
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.playerPositions.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.playerPositions.check");
++    static final boolean CHECK_TARGETS = CHECK;
++    private static final boolean BREAK = Boolean.getBoolean("opt.playerPositions.break"); // miss moves, to prove that the check mode notices
++
++    private final Thread owner = Thread.currentThread();
++    private final List<ServerPlayer> players;
++    private double[] positions = new double[0];
++    private boolean stale = true;
++
++    PlayerPositions(final List<ServerPlayer> players) {
++        this.players = players;
++    }
++
++    public void onMove() {
++        if (!BREAK) {
++            this.stale = true;
++        }
++    }
++
++    void onListChange() {
++        this.stale = true;
++    }
++
++    /** x, y and z of each player, or null on any other thread than that of the level. Only valid until something moves. */
++    public double[] get() {
++        if (Thread.currentThread() != this.owner) {
++            return null;
++        }
++
++        if (this.stale || this.positions.length != this.players.size() * 3) {
++            this.stale = false;
++            this.positions = this.read();
++        } else if (CHECK) {
++            OptCheck.count("playerPositions");
++            final double[] expected = this.read();
++            if (!java.util.Arrays.equals(expected, this.positions)) {
++                OptCheck.fail("playerPositions", "expected " + java.util.Arrays.toString(expected) + " but got " + java.util.Arrays.toString(this.positions));
++            }
++        }
++        return this.positions;
++    }
++
++    private double[] read() {
++        final int size = this.players.size();
++        final double[] positions = this.positions.length == size * 3 && !CHECK ? this.positions : new double[size * 3];
++        for (int i = 0; i < size; i++) {
++            final Vec3 position = this.players.get(i).position();
++            positions[i * 3] = position.x;
++            positions[i * 3 + 1] = position.y;
++            positions[i * 3 + 2] = position.z;
++        }
++        return positions;
++    }
++}
+diff --git a/net/minecraft/server/level/ServerEntityGetter.java b/net/minecraft/server/level/ServerEntityGetter.java
+index cc6f4e2845ef1e95c765d65f17c8aa1b06652927..a21a60344e8400dc73b32474c0383d7b1d2d0030 100644
+--- a/net/minecraft/server/level/ServerEntityGetter.java
++++ b/net/minecraft/server/level/ServerEntityGetter.java
+@@ -16,15 +16,55 @@ public interface ServerEntityGetter extends EntityGetter {
+     ServerLevel getLevel();
+ 
+     default @Nullable Player getNearestPlayer(final TargetingConditions targetConditions, final LivingEntity source) {
+-        return this.getNearestEntity(this.players(), targetConditions, source, source.getX(), source.getY(), source.getZ());
++        return this.nearestPlayer(targetConditions, source, source.getX(), source.getY(), source.getZ()); // Player positions
+     }
+ 
+     default @Nullable Player getNearestPlayer(
+         final TargetingConditions targetConditions, final LivingEntity source, final double x, final double y, final double z
+     ) {
+-        return this.getNearestEntity(this.players(), targetConditions, source, x, y, z);
++        return this.nearestPlayer(targetConditions, source, x, y, z); // Player positions
+     }
+ 
++    // Player positions start - players out of range are left out by their position alone
++    private @Nullable Player nearestPlayer(
++        final TargetingConditions targetConditions, final LivingEntity source, final double x, final double y, final double z
++    ) {
++        final double maxDistanceSqr = targetConditions.maxDistanceSqr();
++        final double[] positions = source != null && maxDistanceSqr != Double.POSITIVE_INFINITY && this.getLevel().playerPositions != null
++            ? this.getLevel().playerPositions.get() : null;
++        if (positions == null) {
++            return this.getNearestEntity(this.players(), targetConditions, source, x, y, z);
++        }
++
++        double best = -1.0;
++        Player result = null;
++        final List<? extends Player> players = this.players();
++        for (int i = 0, offset = 0; offset < positions.length; i++, offset += 3) {
++            // as in TargetingConditions#test
++            if (source.distanceToSqr(positions[offset], positions[offset + 1], positions[offset + 2]) > maxDistanceSqr) {
++                if (PlayerPositions.CHECK_TARGETS) {
++                    io.papermc.paper.optcheck.OptCheck.count("playerPositions.target");
++                    if (targetConditions.test(this.getLevel(), source, players.get(i))) {
++                        io.papermc.paper.optcheck.OptCheck.fail("playerPositions.target", source + " would have skipped " + players.get(i));
++                    }
++                }
++                continue;
++            }
++
++            final Player player = players.get(i);
++            if (targetConditions.test(this.getLevel(), source, player)) {
++                final double dist = player.distanceToSqr(x, y, z);
++                if (best == -1.0 || dist < best) {
++                    best = dist;
++                    result = player;
++                }
++            }
++        }
++
++        return result;
++    }
++    // Player positions end
++
+     default @Nullable Player getNearestPlayer(final TargetingConditions targetConditions, final double x, final double y, final double z) {
+         return this.getNearestEntity(this.players(), targetConditions, null, x, y, z);
+     }
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 1c1ffeb6357e6ef6b47a29b7c16fb65c30882329..d597f23ed0284615a12d577fc6aa0828cdea34e3 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -194,6 +194,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private static final int MAX_SCHEDULED_TICKS_PER_TICK = 65536;
+     private static final AtomicInteger ENTITY_COUNTER = new AtomicInteger();
+     private final List<ServerPlayer> players = Lists.newArrayList();
++    public final @Nullable PlayerPositions playerPositions = PlayerPositions.ENABLED ? new PlayerPositions(this.players) : null; // Player positions
+     private final ServerChunkCache chunkSource;
+     public final net.minecraft.world.level.NaturalSpawner.LazyPick lazySpawnPick = new net.minecraft.world.level.NaturalSpawner.LazyPick(); // Spawn lazy pick
+     private final MinecraftServer server;
+@@ -3228,6 +3229,9 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             // ServerLevel.this.getChunkSource().addEntity(entity); // Paper - ignore and warn about illegal addEntity calls instead of crashing server; moved down below valid=true
+             if (entity instanceof ServerPlayer player) {
+                 ServerLevel.this.players.add(player);
++                if (ServerLevel.this.playerPositions != null) {
++                    ServerLevel.this.playerPositions.onListChange(); // Player positions
++                }
+                 if (player.isReceivingWaypoints()) {
+                     ServerLevel.this.getWaypointManager().addPlayer(player);
+                 }
+@@ -3306,6 +3310,9 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             ServerLevel.this.getChunkSource().removeEntity(entity);
+             if (entity instanceof ServerPlayer player) {
+                 ServerLevel.this.players.remove(player);
++                if (ServerLevel.this.playerPositions != null) {
++                    ServerLevel.this.playerPositions.onListChange(); // Player positions
++                }
+                 ServerLevel.this.getWaypointManager().removePlayer(player);
+                 ServerLevel.this.updateSleepingPlayerList();
+             }
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 39f61ccb7306d42ee739091643faa1bb901fe3fc..be8ba0f0ab97623d9c0c84a9746e69a24c941db5 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -5574,6 +5574,9 @@ public abstract class Entity
+             synchronized (this.posLock) { // Paper - detailed watchdog information
+             this.position = new Vec3(x, y, z);
+             } // Paper - detailed watchdog information
++            if (this instanceof ServerPlayer && this.level instanceof ServerLevel serverLevel && serverLevel.playerPositions != null) {
++                serverLevel.playerPositions.onMove(); // Player positions
++            }
+             int fx = Mth.floor(x);
+             int fy = Mth.floor(y);
+             int fz = Mth.floor(z);
+diff --git a/net/minecraft/world/entity/ai/goal/TemptGoal.java b/net/minecraft/world/entity/ai/goal/TemptGoal.java
+index af2bd8a5cf760792a63dfb9c2370360f288beab6..59081b0a7479e2b4864f558ef77dad901d3838f4 100644
+--- a/net/minecraft/world/entity/ai/goal/TemptGoal.java
++++ b/net/minecraft/world/entity/ai/goal/TemptGoal.java
+@@ -45,7 +45,7 @@ public class TemptGoal extends Goal {
+         this.canScare = canScare;
+         this.stopDistance = stopDistance;
+         this.setFlags(EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK));
+-        this.targetingConditions = TEMPT_TARGETING.copy().selector((target, level) -> this.shouldFollow(target));
++        this.targetingConditions = TEMPT_TARGETING.copy().selector((target, level) -> this.shouldFollow(target)).selectorOnlyReads(); // Player positions
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/entity/ai/targeting/TargetingConditions.java b/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
+index 28c7f12039931b621983594cfb53f9e7d979f2db..6edef904fc8b5e9704eebf4722ba416a25becae3 100644
+--- a/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
++++ b/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
+@@ -33,9 +33,29 @@ public class TargetingConditions {
+         clone.checkLineOfSight = this.checkLineOfSight;
+         clone.testInvisible = this.testInvisible;
+         clone.selector = this.selector;
++        clone.selectorOnlyReads = this.selectorOnlyReads;
+         return clone;
+     }
+ 
++    // Player positions start
++    private boolean selectorOnlyReads;
++
++    /** Promises that it does not matter whether the selector is asked about a target that is out of range. */
++    public TargetingConditions selectorOnlyReads() {
++        this.selectorOnlyReads = true;
++        return this;
++    }
++
++    /** The squared distance above which {@link #test} is false for every target and does nothing else, or infinity. */
++    public double maxDistanceSqr() {
++        if (this.range <= 0.0 || this.selector != null && !this.selectorOnlyReads) {
++            return Double.POSITIVE_INFINITY;
++        }
++        final double max = Math.max(this.range * (this.testInvisible ? net.minecraft.world.item.component.MobVisibility.MAX_VISIBILITY : 1.0), 2.0);
++        return max * max;
++    }
++    // Player positions end
++
+     public TargetingConditions range(final double range) {
+         this.range = range;
+         return this;
+@@ -53,6 +73,7 @@ public class TargetingConditions {
+ 
+     public TargetingConditions selector(final TargetingConditions.@Nullable Selector selector) {
+         this.selector = selector;
++        this.selectorOnlyReads = false;
+         return this;
+     }
+ 
+diff --git a/net/minecraft/world/level/EntityGetter.java b/net/minecraft/world/level/EntityGetter.java
+index 53f9555580f759150808cd940797285cc8f736d7..63173870dce1ae2ea412f60973dad492bfe70460 100644
+--- a/net/minecraft/world/level/EntityGetter.java
++++ b/net/minecraft/world/level/EntityGetter.java
+@@ -120,7 +120,9 @@ public interface EntityGetter extends ca.spottedleaf.moonrise.patches.chunk_syst
+ 
+     default @Nullable Player getNearestPlayer(final double x, final double y, final double z, final double range, final @Nullable Predicate<Entity> predicate) {
+         if (EntityGetterOptions.DISTANCE_FIRST && EntitySelector.isPurePlayerFilter(predicate)) {
+-            final Player nearest = EntityGetterOptions.nearestPlayer(this.players(), x, y, z, range, predicate);
++            final double[] positions = this instanceof net.minecraft.server.level.ServerLevel level && level.playerPositions != null ? level.playerPositions.get() : null; // Player positions
++            final Player nearest = positions != null ? EntityGetterOptions.nearestPlayer(this.players(), positions, x, y, z, range, predicate)
++                : EntityGetterOptions.nearestPlayer(this.players(), x, y, z, range, predicate);
+             if (EntityGetterOptions.CHECK) {
+                 EntityGetterOptions.checkNearestPlayer(this.players(), x, y, z, range, predicate, nearest);
+             }
+diff --git a/net/minecraft/world/level/EntityGetterOptions.java b/net/minecraft/world/level/EntityGetterOptions.java
+index 816d18bbdf0ec8acb255c005422417417a39b674..08ea9dfc98e6cbeaca8651be28d7c81f64c719e1 100644
+--- a/net/minecraft/world/level/EntityGetterOptions.java
++++ b/net/minecraft/world/level/EntityGetterOptions.java
+@@ -38,6 +38,31 @@ final class EntityGetterOptions {
+         return result;
+     }
+ 
++    // Player positions - the same search on the positions alone, a player is only looked at to filter it
++    static @Nullable Player nearestPlayer(
++        final List<? extends Player> players, final double[] positions, final double x, final double y, final double z, final double range,
++        final @Nullable Predicate<Entity> filter
++    ) {
++        double best = -1.0;
++        Player result = null;
++
++        for (int i = 0, offset = 0; offset < positions.length; i++, offset += 3) {
++            final double xd = positions[offset] - x;
++            final double yd = positions[offset + 1] - y;
++            final double zd = positions[offset + 2] - z;
++            final double dist = xd * xd + yd * yd + zd * zd;
++            if ((range < 0.0 || dist < range * range) && (best == -1.0 || dist < best)) {
++                final Player player = players.get(i);
++                if (filter == null || filter.test(player)) {
++                    best = dist;
++                    result = player;
++                }
++            }
++        }
++
++        return result;
++    }
++
+     static boolean hasNearbyPlayer(
+         final List<? extends Player> players, final double x, final double y, final double z, final double range, final Predicate<Entity> filter
+     ) {
