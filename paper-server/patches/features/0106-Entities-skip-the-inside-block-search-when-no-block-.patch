@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:21:31 -0500
+Subject: [PATCH] Entities: skip the inside block search when no block around
+ does anything
+
+After moving, an entity walks every block its box passed through, once per
+axis, with a hash set, iterators and a new box each time. For air, grass and
+every other block without an entityInside of its own the walk has no result.
+Look at the blocks around the whole movement first, and only walk if one of
+them (or its fluid) can have an effect. Long movements, entities that observe
+the blocks they are in, unloaded chunks and block debugging always walk.
+
+-Dopt.insideBlocks.off=true always walks.
+-Dopt.insideBlocks.check=true always walks and throws if a block with an effect
+would have been skipped.
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index e842e6da1124915ab2d37e019cd3fea16b866a7f..c3c675aaf09e8e519248eabc01fcd4ccb21bd985 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1841,8 +1841,119 @@ public abstract class Entity
+         return SoundEvents.GENERIC_SPLASH;
+     }
+ 
++    private static final boolean SKIP_INERT_INSIDE_BLOCKS = !Boolean.getBoolean("opt.insideBlocks.off");
++    private static final boolean CHECK_INERT_INSIDE_BLOCKS = Boolean.getBoolean("opt.insideBlocks.check");
++    private static final int MAX_INERT_SCAN = 64; // blocks; larger boxes and longer movements take the normal path
++    // Entity classes that are told about every block they are inside of, or whose box is not the same everywhere
++    private static final ClassValue<Boolean> OBSERVES_INSIDE_BLOCKS = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            try {
++                for (Class<?> clazz = type; clazz != null && clazz != Entity.class; clazz = clazz.getSuperclass()) {
++                    for (final java.lang.reflect.Method method : clazz.getDeclaredMethods()) {
++                        if (method.getName().equals("onInsideBlock") || method.getName().equals("makeBoundingBox")) {
++                            return true;
++                        }
++                    }
++                }
++            } catch (final LinkageError error) {
++                return true; // a class of a plugin with a missing dependency
++            }
++
++            return false;
++        }
++    };
++    private final boolean observesInsideBlocks = OBSERVES_INSIDE_BLOCKS.get(this.getClass());
++
++    /**
++     * Whether every block that the boxes of the movements touch is one that does nothing to an entity inside. Usually it is air, grass or the like,
++     * and then finding out which of them the entity passed, in which order, has no result. The box around all movements, a little larger than
++     * needed, contains every block the normal path can visit.
++     */
++    private boolean areInsideBlocksInert(final List<Entity.Movement> movements) {
++        if (this.observesInsideBlocks || !(this.level instanceof ServerLevel serverLevel) || serverLevel.captureTreeGeneration
++            || serverLevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS)) {
++            return false;
++        }
++
++        double minX = Double.POSITIVE_INFINITY;
++        double minY = Double.POSITIVE_INFINITY;
++        double minZ = Double.POSITIVE_INFINITY;
++        double maxX = Double.NEGATIVE_INFINITY;
++        double maxY = Double.NEGATIVE_INFINITY;
++        double maxZ = Double.NEGATIVE_INFINITY;
++        for (int i = 0, len = movements.size(); i < len; ++i) {
++            final Entity.Movement movement = movements.get(i);
++            final Vec3 from = movement.from();
++            final Vec3 to = movement.to();
++            minX = Math.min(minX, Math.min(from.x, to.x));
++            minY = Math.min(minY, Math.min(from.y, to.y));
++            minZ = Math.min(minZ, Math.min(from.z, to.z));
++            maxX = Math.max(maxX, Math.max(from.x, to.x));
++            maxY = Math.max(maxY, Math.max(from.y, to.y));
++            maxZ = Math.max(maxZ, Math.max(from.z, to.z));
++        }
++
++        final double margin = 1.0E-4;
++        final double halfWidth = this.dimensions.width() / 2.0F + margin;
++        final int x0 = Mth.floor(minX - halfWidth);
++        final int y0 = Mth.floor(minY - margin);
++        final int z0 = Mth.floor(minZ - halfWidth);
++        final int x1 = Mth.floor(maxX + halfWidth);
++        final int y1 = Mth.floor(maxY + this.dimensions.height() + margin);
++        final int z1 = Mth.floor(maxZ + halfWidth);
++        if (((long)x1 - x0 + 1L) * ((long)y1 - y0 + 1L) * ((long)z1 - z0 + 1L) > MAX_INERT_SCAN
++            || !ChunkPos.isValid(x0 >> 4, z0 >> 4) || !ChunkPos.isValid(x1 >> 4, z1 >> 4)) {
++            return false;
++        }
++
++        for (int chunkX = x0 >> 4; chunkX <= x1 >> 4; ++chunkX) {
++            for (int chunkZ = z0 >> 4; chunkZ <= z1 >> 4; ++chunkZ) {
++                final net.minecraft.world.level.chunk.LevelChunk chunk = serverLevel.getChunkSource().getChunkAtIfLoadedImmediately(chunkX, chunkZ);
++                if (chunk == null) {
++                    return false; // the normal path loads it
++                }
++
++                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                for (int sectionY = y0 >> 4; sectionY <= y1 >> 4; ++sectionY) {
++                    final int sectionIndex = chunk.getSectionIndexFromSectionY(sectionY);
++                    if (sectionIndex < 0 || sectionIndex >= sections.length || sections[sectionIndex].hasOnlyAir()) {
++                        continue;
++                    }
++
++                    final net.minecraft.world.level.chunk.PalettedContainer<BlockState> states = sections[sectionIndex].getStates();
++                    for (int y = Math.max(y0, sectionY << 4), yEnd = Math.min(y1, (sectionY << 4) + 15); y <= yEnd; ++y) {
++                        for (int z = Math.max(z0, chunkZ << 4), zEnd = Math.min(z1, (chunkZ << 4) + 15); z <= zEnd; ++z) {
++                            for (int x = Math.max(x0, chunkX << 4), xEnd = Math.min(x1, (chunkX << 4) + 15); x <= xEnd; ++x) {
++                                if (!states.get((y & 15) << 8 | (z & 15) << 4 | x & 15).hasNoInsideEffect()) {
++                                    return false;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        return true;
++    }
++
++    private boolean checkingInertBlocks; // only with opt.insideBlocks.check: the normal path runs although it should find nothing
++
+     private void checkInsideBlocks(final List<Entity.Movement> movements, final InsideBlockEffectApplier.StepBasedCollector effectCollector) {
+         if (this.isAffectedByBlocks()) {
++            if (SKIP_INERT_INSIDE_BLOCKS && this.areInsideBlocksInert(movements)) {
++                if (!CHECK_INERT_INSIDE_BLOCKS) {
++                    return;
++                }
++
++                this.checkingInertBlocks = true;
++                io.papermc.paper.optcheck.OptCheck.count("insideBlocks.inert");
++            } else if (CHECK_INERT_INSIDE_BLOCKS) {
++                this.checkingInertBlocks = false;
++                io.papermc.paper.optcheck.OptCheck.count("insideBlocks.normal");
++            }
++
+             LongSet visitedBlocks = this.visitedBlocks;
+ 
+             for (Entity.Movement movement : movements) {
+@@ -1902,6 +2013,9 @@ public abstract class Entity
+ 
+                 iterations.set(iteration);
+                 BlockState state = this.getInsideBlockState(blockIntersection, cachedChunk, cachedChunkKey); // Leaf port
++                if (CHECK_INERT_INSIDE_BLOCKS && this.checkingInertBlocks && !state.hasNoInsideEffect()) {
++                    io.papermc.paper.optcheck.OptCheck.fail("insideBlocks", this + " would have skipped " + state + " at " + blockIntersection);
++                }
+                 if (state.isAir()) {
+                     if (debugEntityBlockIntersections) {
+                         this.debugBlockIntersection((ServerLevel)this.level(), blockIntersection.immutable(), false, false);
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 44d7a378852c3d0a33edd845341c10213a16faef..fa9b15f814b89ee8b50445d6667ec859c547543b 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -491,6 +491,38 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+         private boolean emptyConstantCollisionShape;
+         private VoxelShape constantCollisionShape;
+         private boolean isSpecialCollidingBlock;
++        private byte insideEffect; // 0 not known yet, 1 none, 2 possible
++
++        // Block classes that replace what happens to an entity inside the block, or the shape that decides whether it is inside
++        private static final ClassValue<Boolean> HAS_INSIDE_EFFECT = new ClassValue<>() {
++            @Override
++            protected Boolean computeValue(final Class<?> type) {
++                try {
++                    for (Class<?> clazz = type; clazz != null && clazz != BlockBehaviour.class; clazz = clazz.getSuperclass()) {
++                        for (final java.lang.reflect.Method method : clazz.getDeclaredMethods()) {
++                            if (method.getName().equals("entityInside") || method.getName().equals("getEntityInsideCollisionShape")) {
++                                return true;
++                            }
++                        }
++                    }
++                } catch (final LinkageError error) {
++                    return true; // a class of a plugin with a missing dependency
++                }
++
++                return false;
++            }
++        };
++
++        /** True if an entity inside this block or its fluid is certainly not affected by that, nor the level. */
++        public final boolean hasNoInsideEffect() {
++            byte insideEffect = this.insideEffect;
++            if (insideEffect == 0) {
++                insideEffect = this.isAir || this.getFluidState().isEmpty() && !HAS_INSIDE_EFFECT.get(this.getBlock().getClass()) ? (byte)1 : (byte)2;
++                this.insideEffect = insideEffect;
++            }
++
++            return insideEffect == 1;
++        }
+ 
+         private static boolean isSpecialCollidingBlock(final net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase block) {
+             // note: cannot reference Blocks here, as Blocks#<clinit> initialises the state caches in parallel

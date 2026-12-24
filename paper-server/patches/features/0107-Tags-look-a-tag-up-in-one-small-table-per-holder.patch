@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:21:31 -0500
+Subject: [PATCH] Tags: look a tag up in one small table per holder
+
+The tag set of a block or entity type was two read-only wrappers around a hash
+set with its own array. Holder.Reference#bindTags, the only writer, now also
+builds one identity table.
+
+-Dopt.tagTable.off=true asks the set again.
+-Dopt.tagTable.check=true compares every answer and throws on a difference.
+
+diff --git a/net/minecraft/core/Holder.java b/net/minecraft/core/Holder.java
+index a10c092dfe5ca300da9d97ef00c9adbcd8e018a6..9e4e718eb94de33fbbdf0f84471863745d7c8bb2 100644
+--- a/net/minecraft/core/Holder.java
++++ b/net/minecraft/core/Holder.java
+@@ -183,6 +183,44 @@ public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+             return this.key() == key;
+         }
+ 
++        // The tags as one open addressed table, a quarter full at most, by identity like the set (TagKeys are interned). The set is two read-only
++        // wrappers and a hash set with an array of its own, and one entity tick asks about ten tags of the blocks and types around it.
++        private static final boolean TAG_TABLE = !Boolean.getBoolean("opt.tagTable.off");
++        private static final boolean TAG_TABLE_CHECK = Boolean.getBoolean("opt.tagTable.check");
++        private TagKey<?> @Nullable [] tagTable;
++
++        private static TagKey<?>[] createTagTable(final Collection<? extends TagKey<?>> tags) {
++            final TagKey<?>[] table = new TagKey<?>[it.unimi.dsi.fastutil.HashCommon.nextPowerOfTwo(Math.max(1, tags.size()) * 4)];
++            final int mask = table.length - 1;
++            for (final TagKey<?> tag : tags) {
++                int index = tagHash(tag) & mask;
++                while (table[index] != null && table[index] != tag) {
++                    index = index + 1 & mask;
++                }
++                table[index] = tag;
++            }
++
++            return table;
++        }
++
++        private static int tagHash(final TagKey<?> tag) {
++            return it.unimi.dsi.fastutil.HashCommon.mix(System.identityHashCode(tag));
++        }
++
++        private static boolean isInTable(final TagKey<?>[] table, final TagKey<?> tag) {
++            final int mask = table.length - 1;
++            int index = tagHash(tag) & mask;
++            TagKey<?> found;
++            while ((found = table[index]) != null) {
++                if (found == tag) {
++                    return true;
++                }
++                index = index + 1 & mask;
++            }
++
++            return false;
++        }
++
+         private Set<TagKey<T>> boundTags() {
+             if (this.tags == null) {
+                 throw new IllegalStateException("Tags not bound");
+@@ -193,6 +231,19 @@ public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+ 
+         @Override
+         public boolean is(final TagKey<T> tag) {
++            final TagKey<?>[] table = this.tagTable;
++            if (TAG_TABLE && table != null) {
++                final boolean contained = isInTable(table, tag);
++                if (TAG_TABLE_CHECK) {
++                    io.papermc.paper.optcheck.OptCheck.count("tagTable." + contained);
++                    if (contained != this.boundTags().contains(tag)) {
++                        io.papermc.paper.optcheck.OptCheck.fail("tagTable", this + " " + tag + " got " + contained);
++                    }
++                }
++
++                return contained;
++            }
++
+             return this.boundTags().contains(tag);
+         }
+ 
+@@ -254,6 +305,7 @@ public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+ 
+         void bindTags(final Collection<TagKey<T>> tags) {
+             this.tags = it.unimi.dsi.fastutil.objects.ReferenceSets.unmodifiable(new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(tags)); // Paper - use reference set because TagKey are interned
++            this.tagTable = createTagTable(tags);
+         }
+ 
+         public void bindComponents(final DataComponentMap components) {

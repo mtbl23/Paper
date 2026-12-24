@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:17:05 -0500
+Subject: [PATCH] Profiler: plain field instead of an atomic counter while no
+ profiler ever ran
+
+Profiler.get() is called several times per entity tick and per chunk.
+
+-Dopt.profilerGet.off=true reads the counter again.
+
+diff --git a/net/minecraft/util/profiling/Profiler.java b/net/minecraft/util/profiling/Profiler.java
+index ae5974d304abd7d240453f0376c5fd79359a9585..0a021219ff984f0d1d4b8524ca915b250c586cf7 100644
+--- a/net/minecraft/util/profiling/Profiler.java
++++ b/net/minecraft/util/profiling/Profiler.java
+@@ -9,6 +9,10 @@ public final class Profiler {
+     private static final ThreadLocal<TracyZoneFiller> TRACY_FILLER = ThreadLocal.withInitial(TracyZoneFiller::new);
+     private static final ThreadLocal<@Nullable ProfilerFiller> ACTIVE = new ThreadLocal<>();
+     private static final AtomicInteger ACTIVE_COUNT = new AtomicInteger();
++    // Set before the first filler of any thread becomes active, never reset. A plain field is enough: ACTIVE is per thread, so only
++    // a filler started by the calling thread itself matters, and a thread always sees its own writes.
++    private static final boolean SKIP_COUNT = !Boolean.getBoolean("opt.profilerGet.off");
++    private static boolean everActive;
+ 
+     private Profiler() {
+     }
+@@ -28,6 +32,7 @@ public final class Profiler {
+         }
+ 
+         ProfilerFiller active = decorateFiller(filler);
++        everActive = true;
+         ACTIVE.set(active);
+         ACTIVE_COUNT.incrementAndGet();
+         active.startTick();
+@@ -49,6 +54,10 @@ public final class Profiler {
+     }
+ 
+     public static ProfilerFiller get() {
++        if (SKIP_COUNT && !everActive) {
++            return getDefaultFiller();
++        }
++
+         return ACTIVE_COUNT.get() == 0 ? getDefaultFiller() : Objects.requireNonNullElseGet(ACTIVE.get(), Profiler::getDefaultFiller);
+     }
+ 

@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:17:36 -0500
+Subject: [PATCH] Entities: keep the attribute values that mobs read every tick
+ in an array
+
+A mob reads about ten attribute values per tick, each through the attribute
+map, or the immutable map of the entity type, and the attribute instance.
+Twelve of them now sit in one array per entity; AttributeInstance#setDirty
+forgets the entry. The powder snow speed modifier is only searched again after
+an attribute of the entity changed, and the frozen ticks are read before the
+block below.
+
+-Dopt.attributeValues.off=true restores the old path.
+-Dopt.attributeValues.check=true compares every cached read and throws on a
+difference.
+
+diff --git a/net/minecraft/core/Holder.java b/net/minecraft/core/Holder.java
+index 72582907823feecd39ba89e47e818d5a6b8e9051..a10c092dfe5ca300da9d97ef00c9adbcd8e018a6 100644
+--- a/net/minecraft/core/Holder.java
++++ b/net/minecraft/core/Holder.java
+@@ -138,6 +138,7 @@ public sealed interface Holder<T> permits Holder.Direct, Holder.Reference {
+         private final Holder.Reference.Type type;
+         private @Nullable ResourceKey<T> key;
+         private @Nullable T value;
++        public int attributeSlot = -1; // set once by AttributeMap for the attributes whose value every entity keeps in an array
+ 
+         protected Reference(final Holder.Reference.Type type, final HolderOwner<T> owner, final @Nullable ResourceKey<T> key, final @Nullable T value) {
+             this.owner = owner;
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index d7d63190dd985329a6c79b94ce50ec3681b493a9..75c6c170f24e0221a49fcda0ee37bde4bb52e67a 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -559,15 +559,36 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     protected void removeFrost() {
++        if (this.attributes.isPowderSnowSpeedAbsent()) {
++            if (AttributeMap.checksValues()) {
++                final AttributeInstance instance = this.getAttribute(Attributes.MOVEMENT_SPEED);
++                io.papermc.paper.optcheck.OptCheck.count("powderSnowSpeedAbsent");
++                if (instance != null && instance.getModifier(SPEED_MODIFIER_POWDER_SNOW_ID) != null) {
++                    io.papermc.paper.optcheck.OptCheck.fail("powderSnowSpeedAbsent", this.toString());
++                }
++            }
++
++            return;
++        }
++
+         AttributeInstance speed = this.getAttribute(Attributes.MOVEMENT_SPEED);
+         if (speed != null) {
+             if (speed.getModifier(SPEED_MODIFIER_POWDER_SNOW_ID) != null) {
+                 speed.removeModifier(SPEED_MODIFIER_POWDER_SNOW_ID);
+             }
+         }
++
++        this.attributes.markPowderSnowSpeedAbsent();
+     }
+ 
++    // Look at the frozen ticks, usually 0, before the block below
++    private static final boolean FROZEN_TICKS_FIRST = !Boolean.getBoolean("opt.attributeValues.off");
++
+     protected void tryAddFrost() {
++        if (FROZEN_TICKS_FIRST && this.getTicksFrozen() <= 0) {
++            return;
++        }
++
+         if (!this.getBlockStateOnLegacy().isAir()) {
+             int ticksFrozen = this.getTicksFrozen();
+             if (ticksFrozen > 0) {
+diff --git a/net/minecraft/world/entity/ai/attributes/AttributeInstance.java b/net/minecraft/world/entity/ai/attributes/AttributeInstance.java
+index 82fb9b7092ee37bb4b46ad9a352df64821259ddc..c15850c32242daa3284ca3a7b5d0ffc8b404e2ba 100644
+--- a/net/minecraft/world/entity/ai/attributes/AttributeInstance.java
++++ b/net/minecraft/world/entity/ai/attributes/AttributeInstance.java
+@@ -27,6 +27,8 @@ public class AttributeInstance {
+     private boolean dirty = true;
+     private double cachedValue;
+     private final Consumer<AttributeInstance> onDirty;
++    private @Nullable AttributeMap map; // the map that caches the value of this instance
++    private int slot = -1;
+ 
+     public AttributeInstance(final Holder<Attribute> attribute, final Consumer<AttributeInstance> onDirty) {
+         this.attribute = attribute;
+@@ -109,8 +111,17 @@ public class AttributeInstance {
+         }
+     }
+ 
++    final void link(final AttributeMap map, final int slot) {
++        this.map = map;
++        this.slot = slot;
++    }
++
+     protected void setDirty() {
+         this.dirty = true;
++        if (this.map != null) {
++            this.map.onInstanceDirty(this.slot);
++        }
++
+         this.onDirty.accept(this);
+     }
+ 
+diff --git a/net/minecraft/world/entity/ai/attributes/AttributeMap.java b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+index 68bad6752bd313ca3ebde7fd4e3b2c46c5dee3ef..9a2c3541913955fa66be5f1913d4e979f2d2d6c7 100644
+--- a/net/minecraft/world/entity/ai/attributes/AttributeMap.java
++++ b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+@@ -18,6 +18,72 @@ public class AttributeMap {
+     private final Set<AttributeInstance> attributesToSync = new ObjectOpenHashSet<>();
+     private final Set<AttributeInstance> attributesToUpdate = new ObjectOpenHashSet<>();
+     private final AttributeSupplier supplier;
++    // The values of the attributes that mobs read every tick, without the way through the map (or the immutable map of the supplier) and the
++    // instance. NaN means not known. An entry is what AttributeInstance#getValue returned, and AttributeInstance#setDirty, which every change of
++    // an instance ends in, forgets it. The values of the supplier never change.
++    private static final boolean VALUE_CACHE = !Boolean.getBoolean("opt.attributeValues.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.attributeValues.check");
++    private static final int CACHED_ATTRIBUTES = assignSlots(
++        // read by every moving mob in every tick, next to each other
++        Attributes.MOVEMENT_SPEED, Attributes.MOVEMENT_EFFICIENCY, Attributes.FRICTION_MODIFIER, Attributes.AIR_DRAG_MODIFIER,
++        Attributes.GRAVITY, Attributes.STEP_HEIGHT, Attributes.BOUNCINESS, Attributes.WAYPOINT_TRANSMIT_RANGE,
++        // read often
++        Attributes.FOLLOW_RANGE, Attributes.MAX_HEALTH, Attributes.WATER_MOVEMENT_EFFICIENCY, Attributes.SCALE
++    );
++    private final double[] values = newValues();
++    private boolean powderSnowSpeedAbsent; // see isPowderSnowSpeedAbsent
++
++    @SafeVarargs
++    private static int assignSlots(final Holder<Attribute>... attributes) {
++        int slots = 0;
++        for (final Holder<Attribute> attribute : attributes) {
++            if (attribute instanceof Holder.Reference<Attribute> reference) {
++                reference.attributeSlot = slots++;
++            }
++        }
++
++        return slots;
++    }
++
++    private static double[] newValues() {
++        final double[] values = new double[CACHED_ATTRIBUTES];
++        java.util.Arrays.fill(values, Double.NaN);
++        return values;
++    }
++
++    private static int slotOf(final Holder<Attribute> attribute) {
++        return attribute instanceof Holder.Reference<Attribute> reference ? reference.attributeSlot : -1;
++    }
++
++    // An instance became part of this map, possibly in place of another one
++    private void link(final AttributeInstance instance) {
++        instance.link(this, slotOf(instance.getAttribute()));
++        this.onInstanceDirty(slotOf(instance.getAttribute()));
++    }
++
++    final void onInstanceDirty(final int slot) {
++        if (slot >= 0) {
++            this.values[slot] = Double.NaN;
++        }
++
++        this.powderSnowSpeedAbsent = false;
++    }
++
++    /**
++     * True if the movement speed was seen without the powder snow modifier and no instance of this map changed since,
++     * so there is nothing to remove. The instance itself exists by then.
++     */
++    public final boolean isPowderSnowSpeedAbsent() {
++        return VALUE_CACHE && this.powderSnowSpeedAbsent;
++    }
++
++    public final void markPowderSnowSpeedAbsent() {
++        this.powderSnowSpeedAbsent = true;
++    }
++
++    public static boolean checksValues() {
++        return CHECK;
++    }
+ 
+     public AttributeMap(final AttributeSupplier supplier) {
+         this.supplier = supplier;
+@@ -43,6 +109,19 @@ public class AttributeMap {
+     }
+ 
+     public @Nullable AttributeInstance getInstance(final Holder<Attribute> attribute) {
++        if (VALUE_CACHE) {
++            AttributeInstance instance = this.attributes.get(attribute);
++            if (instance == null) {
++                instance = this.supplier.createInstance(this::onAttributeModified, attribute);
++                if (instance != null) {
++                    this.attributes.put(attribute, instance);
++                    this.link(instance);
++                }
++            }
++
++            return instance;
++        }
++
+         return this.attributes.computeIfAbsent(attribute, key -> this.supplier.createInstance(this::onAttributeModified, (Holder<Attribute>)key));
+     }
+ 
+@@ -56,6 +135,29 @@ public class AttributeMap {
+     }
+ 
+     public double getValue(final Holder<Attribute> attribute) {
++        if (VALUE_CACHE) {
++            final int slot = slotOf(attribute);
++            if (slot >= 0) {
++                double value = this.values[slot];
++                if (value != value) {
++                    value = this.lookupValue(attribute);
++                    this.values[slot] = value;
++                } else if (CHECK) {
++                    final double expected = this.lookupValue(attribute);
++                    io.papermc.paper.optcheck.OptCheck.count("attributeValues");
++                    if (Double.compare(expected, value) != 0) {
++                        io.papermc.paper.optcheck.OptCheck.fail("attributeValues", attribute + " expected " + expected + " but got " + value);
++                    }
++                }
++
++                return value;
++            }
++        }
++
++        return this.lookupValue(attribute);
++    }
++
++    private double lookupValue(final Holder<Attribute> attribute) {
+         AttributeInstance ownAttribute = this.attributes.get(attribute);
+         return ownAttribute != null ? ownAttribute.getValue() : this.supplier.getValue(attribute);
+     }
+@@ -152,6 +254,7 @@ public class AttributeMap {
+     public void registerAttribute(Holder<Attribute> attributeBase) {
+         AttributeInstance attributeModifiable = new AttributeInstance(attributeBase, AttributeInstance::getAttribute);
+         attributes.put(attributeBase, attributeModifiable);
++        this.link(attributeModifiable);
+     }
+     // Paper - end - living entity allow attribute registration
+ 

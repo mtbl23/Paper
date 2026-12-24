@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:17:05 -0500
+Subject: [PATCH] Entities: no lock around position and movement writes
+
+Entity.posLock is taken about ten times per entity tick, but no code reads
+under it, and the start and vector that move() stores under it are read by
+nothing. The field stays for binary compatibility.
+
+-Dopt.entityPosLock.off=true takes the lock again.
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 6d0fe05480ee2f8e1bc327f8d79d26be8738d7a8..e842e6da1124915ab2d37e019cd3fea16b866a7f 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1150,6 +1150,8 @@ public abstract class Entity
+ 
+     // Paper start - detailed watchdog information
+     public final Object posLock = new Object(); // Paper - log detailed entity tick information
++    // Nothing ever reads under posLock: it only guards single reference writes of the owning thread, and move() keeps start and vector that no code reads
++    private static final boolean SKIP_POS_LOCK = !Boolean.getBoolean("opt.entityPosLock.off");
+ 
+     @Nullable
+     private Vec3 moveVector;
+@@ -1168,7 +1170,7 @@ public abstract class Entity
+         final Vec3 originalMovement = delta; // Paper - Expose pre-collision velocity
+         // Paper start - detailed watchdog information
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread("Cannot move an entity off-main");
+-        synchronized (this.posLock) {
++        if (!SKIP_POS_LOCK) synchronized (this.posLock) {
+             this.moveStartX = this.getX();
+             this.moveStartY = this.getY();
+             this.moveStartZ = this.getZ();
+@@ -1300,7 +1302,7 @@ public abstract class Entity
+         }
+         // Paper start - detailed watchdog information
+         } finally {
+-            synchronized (this.posLock) { // Paper
++            if (!SKIP_POS_LOCK) synchronized (this.posLock) { // Paper
+                 this.moveVector = null;
+             } // Paper
+         }
+@@ -5111,6 +5113,9 @@ public abstract class Entity
+ 
+     public void setDeltaMovement(final Vec3 deltaMovement) {
+         if (deltaMovement.isFinite()) {
++            if (SKIP_POS_LOCK) {
++                this.deltaMovement = deltaMovement;
++            } else
+             synchronized (this.posLock) { // Paper - detailed watchdog information
+             this.deltaMovement = deltaMovement;
+             } // Paper - detailed watchdog information
+@@ -5218,6 +5223,9 @@ public abstract class Entity
+         }
+         // Paper end - Block invalid positions and bounding box
+         if (this.position.x != x || this.position.y != y || this.position.z != z) {
++            if (SKIP_POS_LOCK) {
++                this.position = new Vec3(x, y, z);
++            } else
+             synchronized (this.posLock) { // Paper - detailed watchdog information
+             this.position = new Vec3(x, y, z);
+             } // Paper - detailed watchdog information

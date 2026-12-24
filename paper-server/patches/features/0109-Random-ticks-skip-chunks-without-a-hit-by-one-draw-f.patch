@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:37:44 -0500
+Subject: [PATCH] Random ticks: skip chunks without a hit by one draw for all
+ of them
+
+SAME ODDS: every pick hits every block with the same probability as before, and all picks stay independent, but other random numbers are
+drawn. The misses of all chunks are skipped with a single exponential draw per hit, which needs one number per chunk from a flat array.
+Chunks without a hit are not touched, their ice and snow picks included. Within a chunk that is hit the live block counts are used for every
+pick. The order of the chunks, sections and picks does not change.
+
+-Dopt.randomTickSkip.off=true restores the tick of every chunk, -Dopt.randomTickSkip.check=true compares the number of every skipped chunk with
+its sections and throws on a difference.
+
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 76455ef07f3914179c3d23db1c41d149b519f3ac..14e23840e552ace0525f61a76d907d1a4728c3e2 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -232,6 +232,10 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+             this.tickChunksWithFarBatching(raw, size, randomTickSpeed, farBatch);
+             return;
+         }
++        if (ServerLevel.RANDOM_TICK_SKIP) {
++            world.randomTickChunks(raw, size, randomTickSpeed);
++            return;
++        }
+         for (int i = 0; i < size; ++i) {
+             world.tickChunk(raw[i], randomTickSpeed);
+ 
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index a3b04495c69fda73e25fced88dc190464af98926..313098ba32df44840cd8e638c5516bba14136685 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1029,6 +1029,52 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     }
+     // Paper end - optimise random ticking
+ 
++    // Random tick skip: same odds as tickChunk for every chunk, see RandomTickIndex
++    public static final boolean RANDOM_TICK_SKIP = !Boolean.getBoolean("opt.randomTickSkip.off");
++    private final net.minecraft.world.level.chunk.RandomTickIndex randomTickIndex = new net.minecraft.world.level.chunk.RandomTickIndex();
++    private final net.minecraft.world.level.chunk.RandomTickIndex.Ticker randomTicker = new net.minecraft.world.level.chunk.RandomTickIndex.Ticker() {
++        private final boolean doubleTickFluids = !ca.spottedleaf.moonrise.common.PlatformHooks.get().configFixMC224294();
++        private int tickedChunks;
++
++        @Override
++        public void tickBlock(final LevelChunk chunk, final LevelChunkSection section, final int sectionIndex, final int location) {
++            final ServerLevel level = ServerLevel.this;
++            final BlockState state = section.getStates().get(location);
++            final ChunkPos chunkPos = chunk.getPos();
++            // do not use a mutable pos, as some random tick implementations store the input without calling immutable()!
++            final BlockPos pos = new BlockPos(
++                (location & 15) | (chunkPos.x() << 4),
++                (location >>> 8) | ((sectionIndex + level.getMinSectionY()) << 4),
++                ((location >>> 4) & 15) | (chunkPos.z() << 4)
++            );
++            state.randomTick(level, pos, level.simpleRandom);
++            if (this.doubleTickFluids) {
++                final FluidState fluidState = state.getFluidState();
++                if (fluidState.isRandomlyTicking()) {
++                    fluidState.randomTick(level, pos, level.simpleRandom);
++                }
++            }
++        }
++
++        @Override
++        public void tickIceAndSnow(final LevelChunk chunk) {
++            final ChunkPos chunkPos = chunk.getPos();
++            ServerLevel.this.tickPrecipitation(ServerLevel.this.getBlockRandomPos(chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ(), 15));
++        }
++
++        @Override
++        public void afterChunk() {
++            // call mid-tick tasks for chunk system
++            if ((this.tickedChunks++ & 7) == 0) {
++                ServerLevel.this.getServer().moonrise$executeMidTickTasks();
++            }
++        }
++    };
++
++    void randomTickChunks(final LevelChunk[] chunks, final int size, final int tickSpeed) {
++        this.randomTickIndex.tick(chunks, size, tickSpeed, !this.paperConfig().environment.disableIceAndSnow, this.simpleRandom, this.randomTicker);
++    }
++
+     public void tickChunk(final LevelChunk chunk, final int tickSpeed) {
+         final ca.spottedleaf.moonrise.common.util.SimpleThreadUnsafeRandom simpleRandom = this.simpleRandom; // Paper - optimise random ticking
+         ChunkPos chunkPos = chunk.getPos();
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 195621cb82fab9f4dcc69c7381f168a071e98842..22c99c5948600736ce39e5b2da2b5fa005e631d8 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -168,7 +168,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         }
+ 
+         this.updateBlockCallback(sectionX, sectionY, sectionZ, state, previous); // Paper - block counting
+-        this.updateRandomTickSections();
++        if (previous.isRandomlyTicking() != state.isRandomlyTicking()) {
++            this.updateRandomTickSections();
++        }
+ 
+         return previous;
+     }
+@@ -295,6 +297,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         final RandomTickSections randomTickSections = this.randomTickSections;
+         if (randomTickSections != null) {
+             randomTickSections.update(this.randomTickIndex, this.isRandomlyTickingBlocks());
++            randomTickSections.countChanged();
+         }
+     }
+ 
+diff --git a/net/minecraft/world/level/chunk/RandomTickIndex.java b/net/minecraft/world/level/chunk/RandomTickIndex.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bc397c993cad1ca53d455847d8c155bc90c05d9
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/RandomTickIndex.java
+@@ -0,0 +1,198 @@
++package net.minecraft.world.level.chunk;
++
++import it.unimi.dsi.fastutil.floats.FloatArrays;
++import java.util.Arrays;
++import net.minecraft.util.RandomSource;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Random ticks for all ticking chunks of a level, without looking at the chunks in which nothing is hit.
++ * <p>
++ * Every pick is an independent trial that hits with the probability p = ticking blocks / 4096 (1 / 48 for ice and snow). Such a trial has the
++ * same odds as "at least one point of a Poisson process of rate 1 falls into an interval of length -ln(1 - p)". So all trials of the tick are
++ * put one after the other on a line, and the distance to the next point is a single exponential draw: every trial that ends before the point
++ * is a miss, the trial which contains it is a hit. After a hit the next trial starts with a new draw, the process has no memory.
++ * <p>
++ * Only the length per pick of each chunk is needed to skip it, and these lie side by side in an array. Inside a chunk that is hit, the live
++ * counters and lists of the sections are used for every pick, so blocks that change between two picks count at once, as with single draws.
++ * <p>
++ * An infinite length means "not known, look at the chunk". It is set for new chunks and whenever the number of ticking blocks changes.
++ */
++public final class RandomTickIndex {
++
++    private static final boolean CHECK = Boolean.getBoolean("opt.randomTickSkip.check");
++    private static final int SECTION_SIZE = 16 * 16 * 16;
++    private static final int INITIAL_CAPACITY = 64;
++
++    /** Plugins may put another section into the array of a chunk, which nobody reports: every chunk is looked at once in this many ticks. */
++    public static final int SWEEP_INTERVAL = 16;
++
++    static final float UNKNOWN = Float.POSITIVE_INFINITY;
++
++    private static final double ICE_AND_SNOW_LENGTH = -Math.log1p(-1.0 / 48.0);
++
++    // by number of ticking blocks: length of one pick
++    private static final double[] LENGTHS = new double[SECTION_SIZE + 1];
++    static {
++        for (int i = 0; i < SECTION_SIZE; i++) {
++            LENGTHS[i] = -Math.log1p(-i / (double)SECTION_SIZE);
++        }
++        LENGTHS[SECTION_SIZE] = 64.0; // always hits, a miss has the probability 1.6e-28
++    }
++
++    private @Nullable LevelChunk[] chunks = new LevelChunk[INITIAL_CAPACITY];
++    private float[] lengths = new float[INITIAL_CAPACITY]; // per pick, without ice and snow
++    private int size;
++    private int sweep;
++
++    public interface Ticker {
++
++        void tickBlock(LevelChunk chunk, LevelChunkSection section, int sectionIndex, int location);
++
++        void tickIceAndSnow(LevelChunk chunk);
++
++        void afterChunk();
++    }
++
++    static double length(final int tickingBlocks) {
++        return LENGTHS[tickingBlocks];
++    }
++
++    void setUnknown(final int slot) {
++        this.lengths[slot] = UNKNOWN;
++    }
++
++    public void tick(final LevelChunk[] raw, final int size, final int tickSpeed, final boolean iceAndSnow, final RandomSource random, final Ticker ticker) {
++        this.sync(raw, size);
++        if (tickSpeed <= 0) {
++            return;
++        }
++
++        final LevelChunk[] chunks = this.chunks;
++        final float[] lengths = this.lengths;
++        final double iceAndSnowLength = iceAndSnow ? ICE_AND_SNOW_LENGTH : 0.0;
++        final int sweep = this.sweep = (this.sweep + 1) & (SWEEP_INTERVAL - 1);
++
++        double distance = nextDistance(random);
++        for (int i = 0; i < size; i++) {
++            // read again for every chunk: a random tick can change the blocks of a chunk further on
++            final double length = tickSpeed * (iceAndSnowLength + lengths[i]);
++            if (distance >= length && (i & (SWEEP_INTERVAL - 1)) != sweep) {
++                if (CHECK) {
++                    check(chunks[i], lengths[i]);
++                }
++                distance -= length;
++                continue;
++            }
++
++            final LevelChunk chunk = chunks[i];
++            final RandomTickSections sections = chunk.getRandomTickSections();
++            distance = tickChunk(chunk, sections, tickSpeed, iceAndSnowLength, distance, random, ticker);
++            if (lengths[i] == UNKNOWN) {
++                lengths[i] = sections.length();
++            }
++            ticker.afterChunk();
++        }
++    }
++
++    /** Returns the distance from the end of the chunk to the next hit. */
++    private static double tickChunk(final LevelChunk chunk, final RandomTickSections tickSections, final int tickSpeed, final double iceAndSnowLength,
++                                    double distance, final RandomSource random, final Ticker ticker) {
++        if (iceAndSnowLength > 0.0) {
++            int picks = tickSpeed;
++            while (picks > 0) {
++                final double misses = distance / iceAndSnowLength;
++                if (misses >= picks) {
++                    distance -= picks * iceAndSnowLength;
++                    break;
++                }
++                picks -= (int)misses + 1;
++                distance = nextDistance(random);
++                ticker.tickIceAndSnow(chunk);
++            }
++        }
++
++        final LevelChunkSection[] sections = chunk.getSections();
++        // the next section is looked up after the previous one ticked, which may have changed the sections above it
++        for (int sectionIndex = tickSections.next(0); sectionIndex < sections.length; sectionIndex = tickSections.next(sectionIndex + 1)) {
++            final LevelChunkSection section = sections[sectionIndex];
++            if (!section.isRandomlyTickingBlocks()) {
++                continue;
++            }
++
++            final ca.spottedleaf.moonrise.common.list.ShortList tickList = section.moonrise$getTickingBlockList();
++            int picks = tickSpeed;
++            while (picks > 0) {
++                final int tickingBlocks = tickList.size();
++                if (tickingBlocks == 0) {
++                    break;
++                }
++                final double length = LENGTHS[tickingBlocks];
++                final double misses = distance / length;
++                if (misses >= picks) {
++                    distance -= picks * length;
++                    break;
++                }
++                picks -= (int)misses + 1;
++                final int location = (int)tickList.getRaw(random.nextInt(tickingBlocks)) & 0xFFFF;
++                distance = nextDistance(random);
++                ticker.tickBlock(chunk, section, sectionIndex, location);
++            }
++        }
++        return distance;
++    }
++
++    private static double nextDistance(final RandomSource random) {
++        // not nextDouble: it calculates with floats and returns 1 once in 2^25 calls, which would be an infinite distance
++        final long bits = ((long)(random.nextInt() >>> 6) << 27) | (random.nextInt() >>> 5);
++        return -Math.log((bits + 1L) * 0x1.0p-53);
++    }
++
++    /**
++     * Makes slot i belong to raw[i]. The list of ticking chunks moves its last entry on removal, so few slots change per tick.
++     */
++    private void sync(final LevelChunk[] raw, final int size) {
++        if (size > this.chunks.length) {
++            final int capacity = Math.max(size, this.chunks.length * 2);
++            this.chunks = Arrays.copyOf(this.chunks, capacity);
++            this.lengths = FloatArrays.forceCapacity(this.lengths, capacity, this.lengths.length);
++        }
++        final LevelChunk[] chunks = this.chunks;
++        for (int i = 0; i < size; i++) {
++            if (chunks[i] != raw[i]) {
++                this.set(i, raw[i]);
++            }
++        }
++        for (int i = size; i < this.size; i++) {
++            this.set(i, null);
++        }
++        this.size = size;
++    }
++
++    private void set(final int slot, final @Nullable LevelChunk chunk) {
++        final LevelChunk previous = this.chunks[slot];
++        if (previous != null) {
++            previous.getRandomTickSections().leaveSlot(this, slot);
++        }
++        this.chunks[slot] = chunk;
++        this.lengths[slot] = UNKNOWN;
++        if (chunk != null) {
++            chunk.getRandomTickSections().enterSlot(this, slot);
++        }
++    }
++
++    private static void check(final LevelChunk chunk, final float length) {
++        if (chunk.getRandomTickSections().hasReplacedSections()) {
++            return; // found by the sweep
++        }
++        double expected = 0.0;
++        for (final LevelChunkSection section : chunk.getSections()) {
++            if (section.isRandomlyTickingBlocks()) {
++                expected += LENGTHS[section.moonrise$getTickingBlockList().size()];
++            }
++        }
++        if ((float)expected != length) {
++            throw new IllegalStateException("Skipped chunk " + chunk.getPos() + " with length " + length + " instead of " + (float)expected);
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/RandomTickSections.java b/net/minecraft/world/level/chunk/RandomTickSections.java
+index a7c47b3cb75eca42505468fcd9b57cb7d62ff587..08c60a7ac5ee07dd7ae8da8edf12ef728ac95996 100644
+--- a/net/minecraft/world/level/chunk/RandomTickSections.java
++++ b/net/minecraft/world/level/chunk/RandomTickSections.java
+@@ -32,6 +32,9 @@ public final class RandomTickSections {
+     private final @Nullable LevelChunkSection[] seen;
+     private volatile long mask;
+     private volatile boolean unusable;
++    // Random tick skip: where the chunk is in the index of its level, to be told when the number of ticking blocks changes
++    private volatile @Nullable RandomTickIndex tickIndex;
++    private int slot;
+ 
+     public RandomTickSections(final LevelChunkSection[] sections) {
+         this.sections = sections;
+@@ -80,12 +83,52 @@ public final class RandomTickSections {
+ 
+         if (section.randomTickSections != null) {
+             section.randomTickSections.unusable = true;
++            section.randomTickSections.countChanged();
+             this.unusable = true;
++            this.countChanged();
+             return;
+         }
+         section.randomTickIndex = index;
+         section.randomTickSections = this;
+         this.update(index, section.isRandomlyTickingBlocks());
++        this.countChanged();
++    }
++
++    boolean hasReplacedSections() {
++        return !java.util.Arrays.equals(this.sections, this.seen); // sections do not override equals
++    }
++
++    void enterSlot(final RandomTickIndex index, final int slot) {
++        this.slot = slot;
++        this.tickIndex = index;
++    }
++
++    void leaveSlot(final RandomTickIndex index, final int slot) {
++        // the chunk may have entered another slot already
++        if (this.tickIndex == index && this.slot == slot) {
++            this.tickIndex = null;
++        }
++    }
++
++    void countChanged() {
++        final RandomTickIndex index = this.tickIndex;
++        if (index != null) {
++            index.setUnknown(this.slot);
++        }
++    }
++
++    /**
++     * Returns the sum of the lengths of one pick in every section, see {@link RandomTickIndex}.
++     */
++    float length() {
++        double length = 0.0;
++        for (int i = this.next(0); i < this.sections.length; i = this.next(i + 1)) {
++            final LevelChunkSection section = this.sections[i];
++            if (section.isRandomlyTickingBlocks()) {
++                length += RandomTickIndex.length(section.moonrise$getTickingBlockList().size());
++            }
++        }
++        return this.unusable ? RandomTickIndex.UNKNOWN : (float)length;
+     }
+ 
+     // Atomic, because sections that are edited off the main thread by plugins must not lose the bits of other sections

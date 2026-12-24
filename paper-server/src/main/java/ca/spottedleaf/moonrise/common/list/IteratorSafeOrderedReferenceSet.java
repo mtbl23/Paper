@@ -98,6 +98,11 @@ public final class IteratorSafeOrderedReferenceSet<E> {
         return 1.0 - ((double)this.indexMap.size() / (double)this.listSize);
     }
 
+    // The element at the raw index, null for a gravestone or an index outside of the list
+    public E peekRaw(final int index) {
+        return index >= 0 && index < this.listSize ? this.listElements[index] : null;
+    }
+
     public int createRawIterator() {
         ++this.iteratorCount;
         if (this.indexMap.isEmpty()) {
@@ -250,6 +255,9 @@ public final class IteratorSafeOrderedReferenceSet<E> {
 
         public void finishedIterating();
 
+        // The raw index at which the search for the next element starts
+        public int nextRawIndex();
+
     }
 
     private static final class BaseIterator<E> implements IteratorSafeOrderedReferenceSet.Iterator<E> {
@@ -313,6 +321,11 @@ public final class IteratorSafeOrderedReferenceSet<E> {
             }
             this.lastReturned = null;
             this.set.remove(lastReturned);
+        }
+
+        @Override
+        public int nextRawIndex() {
+            return this.nextIndex;
         }
 
         @Override

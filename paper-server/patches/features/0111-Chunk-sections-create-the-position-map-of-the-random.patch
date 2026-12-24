@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:37:44 -0500
+Subject: [PATCH] Chunk sections: create the position map of the random tick
+ list on the first change
+
+The list of randomly ticking positions of a section has a hash map to find a position when a block changes. It was filled for every section when
+the section was counted, and an empty one was created for sections without such blocks. Sections that never change do not need it. The order
+of the list is the same.
+
+-Dopt.tickListLazyMap.off=true creates the maps at once again, -Dopt.tickListLazyMap.check=true throws if a position is added twice.
+
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 22c99c5948600736ce39e5b2da2b5fa005e631d8..ebfc10aa2a764ae043440463cb6a9fdeb55e6446 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -202,7 +202,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     }
+ 
+     void addPlacedTickingBlock(final int index) {
+-        this.tickingBlocks.add((short)index);
++        this.tickingBlocks.addNew((short)index); // every position is placed once, on air
+     }
+     // Paper end - direct terrain fill
+ 
+@@ -271,11 +271,15 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+ 
+                     final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.tickingBlocks;
+ 
++                    if (ca.spottedleaf.moonrise.common.list.ShortList.LAZY_MAP) {
++                        tickingBlocks.setMinCapacity(tickingBlocks.size() + paletteCount);
++                    } else {
+                     tickingBlocks.setMinCapacity(Math.min((rawLen + tickingBlocks.size()) * 3 / 2, 16 * 16 * 16));
++                    }
+ 
+                     java.util.Objects.checkFromToIndex(0, paletteCount, raw.length);
+                     for (int k = 0; k < paletteCount; ++k) {
+-                        tickingBlocks.add(raw[k]);
++                        tickingBlocks.addNew(raw[k]); // a position has one state
+                     }
+                 }
+ 
