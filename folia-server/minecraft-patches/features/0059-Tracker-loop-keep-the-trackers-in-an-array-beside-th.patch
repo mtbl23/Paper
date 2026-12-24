@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:24:10 -0500
+Subject: [PATCH] Tracker loop: keep the trackers in an array beside the
+ entities
+
+The loop followed entity -> tracker for every entity; both are now loaded side by side. The list orders entities exactly like Moonrise's
+ReferenceList, and the entity's own tracker field still decides, so an entry replaced or removed during the loop behaves as before.
+
+Switch: -Dopt.trackerArray.off=true (read the tracker from the entity).
+
+Folia: one list per region, merged and split with the region.
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index e0c68b7e40871c243f6f99d749da13a6d23f019e..dbdb37cf7a9f91889802af3e3719d122104f135c 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -102,9 +102,7 @@ public final class RegionizedWorldData {
+             for (final Iterator<Mob> iterator = from.navigatingMobs.unsafeIterator(); iterator.hasNext();) {
+                 into.navigatingMobs.add(iterator.next());
+             }
+-            for (final Iterator<Entity> iterator = from.trackerEntities.iterator(); iterator.hasNext();) {
+-                into.trackerEntities.add(iterator.next());
+-            }
++            into.trackerEntities.addAll(from.trackerEntities); // opt-tracker - trackers beside the entities
+             // block ticking
+             into.blockEvents.addAll(from.blockEvents);
+             // ticklists use game time
+@@ -201,9 +199,7 @@ public final class RegionizedWorldData {
+                 if (entity instanceof Mob mob && from.navigatingMobs.contains(mob)) {
+                     into.navigatingMobs.add(mob);
+                 }
+-                if (from.trackerEntities.contains(entity)) {
+-                    into.trackerEntities.add(entity);
+-                }
++                into.trackerEntities.addFrom(from.trackerEntities, entity); // opt-tracker - trackers beside the entities
+                 entity.getBukkitEntity().taskScheduler.registerTo(into.entitySchedulerTickList);
+             }
+             // block ticking
+@@ -361,7 +357,7 @@ public final class RegionizedWorldData {
+     private final ReferenceList<Entity> loadedEntities = new ReferenceList<>(EMPTY_ENTITY_ARRAY);
+     private final IteratorSafeOrderedReferenceSet<Entity> entityTickList = new IteratorSafeOrderedReferenceSet<>();
+     private final IteratorSafeOrderedReferenceSet<Mob> navigatingMobs = new IteratorSafeOrderedReferenceSet<>();
+-    public ReferenceList<Entity> trackerEntities = new ReferenceList<>(EMPTY_ENTITY_ARRAY); // Moonrise - entity tracker
++    public net.minecraft.server.level.TrackedEntityList trackerEntities = new net.minecraft.server.level.TrackedEntityList(); // Moonrise - entity tracker // opt-tracker - trackers beside the entities
+     public boolean iteratingTrackerEntities;
+ 
+     // block ticking
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 19c1940d88558c8abc3161a220d09fc35d43b204..eeb5f5f1412731fc992a25ee6f2664aa97465e42 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1043,14 +1043,18 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 }
+                 ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$setTrackedEntity(trackedEntity);
+                 // note: the tick loop is OK when adding entities
+-                this.level.getCurrentWorldData().trackerEntities.add(entity); // Folia - region threading
++                this.level.getCurrentWorldData().trackerEntities.add(entity, trackedEntity); // Folia - region threading // opt-tracker - trackers beside the entities
+                 // Paper end - optimise entity tracker
+                 trackedEntity.updatePlayers(this.level.getLocalPlayers()); // Folia - region threading
+                 if (entity instanceof ServerPlayer player) {
+                     this.updatePlayerStatus(player, true);
+ 
+                     // Folia start - region threading
+-                    for (Entity possible : this.level.getCurrentWorldData().trackerEntities) {
++                    // opt-tracker start - as before over the live list: what is added on the way is visited as well
++                    final TrackedEntityList possibles = this.level.getCurrentWorldData().trackerEntities;
++                    for (int possibleIndex = 0; possibleIndex < possibles.size(); ++possibleIndex) {
++                        final Entity possible = possibles.entities()[possibleIndex];
++                    // opt-tracker end
+                         ChunkMap.TrackedEntity e = possible.moonrise$getTrackedEntity();
+                         if (e == null) {
+                             continue;
+@@ -1127,6 +1131,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         };
+     }
+     // Paper end - rewrite chunk system
++    private static final boolean TRACKER_ARRAY = !Boolean.getBoolean("opt.trackerArray.off"); // opt-tracker
+     private static final boolean TRACKER_LOOP = !Boolean.getBoolean("opt.trackerLoop.off"); // opt-tracker
+     private static final boolean TRACKER_LOOP_CHECK = Boolean.getBoolean("opt.trackerLoop.check"); // opt-tracker
+     // Paper start - optimise entity tracker
+@@ -1155,11 +1160,19 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+         worldData.iteratingTrackerEntities = true; // Folia - region threading
+         try {
+-            final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.entity.Entity> trackerEntities = worldData.trackerEntities; // Folia - region threading
+-            final Entity[] trackerEntitiesRaw = trackerEntities.getRawDataUnchecked();
++            // opt-tracker start - trackers beside the entities
++            final TrackedEntityList trackerEntities = worldData.trackerEntities; // Folia - region threading
++            final Entity[] trackerEntitiesRaw = trackerEntities.entities();
++            final ChunkMap.TrackedEntity[] trackersRaw = trackerEntities.trackers();
++            // opt-tracker end
+             for (int i = 0, len = totalEntities = trackerEntities.size(); i < len; ++i) { // Folia - region profiler
+                 final Entity entity = trackerEntitiesRaw[i];
+-                final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
++                // opt-tracker start - trackers beside the entities; the entity's own field decides (removed or replaced during this loop, or by a plugin)
++                ChunkMap.TrackedEntity tracker = TRACKER_ARRAY ? trackersRaw[i] : null;
++                if (!TRACKER_ARRAY || tracker != ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity()) {
++                    tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
++                }
++                // opt-tracker end
+                 if (tracker == null) {
+                     continue;
+                 }
+diff --git a/net/minecraft/server/level/TrackedEntityList.java b/net/minecraft/server/level/TrackedEntityList.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..354e4cdeb8e29d6aa72e69b2f7216a3232a9dfb9
+--- /dev/null
++++ b/net/minecraft/server/level/TrackedEntityList.java
+@@ -0,0 +1,98 @@
++package net.minecraft.server.level;
++
++import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
++import java.util.Arrays;
++import net.minecraft.world.entity.Entity;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The entities the tracker visits every tick, with each entity's tracker beside it in a second array, so that the loop can load both without
++ * following the entity first. Adding, removing (the last entry takes the free place) and copying order the entities exactly as Moonrise's
++ * ReferenceList does, because that order decides the order of the packets.
++ * <p>
++ * One list per region (Folia): only the thread that ticks the region, or the one that merges or splits it, uses it.
++ */
++public final class TrackedEntityList {
++    private final Reference2IntOpenHashMap<Entity> indices;
++    private Entity[] entities;
++    private ChunkMap.TrackedEntity[] trackers;
++    private int size;
++
++    public TrackedEntityList() {
++        this(new Reference2IntOpenHashMap<>(2, 0.8F), new Entity[4], new ChunkMap.TrackedEntity[4], 0);
++        this.indices.defaultReturnValue(Integer.MIN_VALUE);
++    }
++
++    private TrackedEntityList(
++        final Reference2IntOpenHashMap<Entity> indices, final Entity[] entities, final ChunkMap.TrackedEntity[] trackers, final int size
++    ) {
++        this.indices = indices;
++        this.entities = entities;
++        this.trackers = trackers;
++        this.size = size;
++    }
++
++    TrackedEntityList copy() {
++        return new TrackedEntityList(this.indices.clone(), this.entities.clone(), this.trackers.clone(), this.size);
++    }
++
++    int size() {
++        return this.size;
++    }
++
++    @Nullable Entity[] entities() {
++        return this.entities;
++    }
++
++    ChunkMap.@Nullable TrackedEntity[] trackers() {
++        return this.trackers;
++    }
++
++    void add(final Entity entity, final ChunkMap.TrackedEntity tracker) {
++        final int index = this.size;
++        if (this.indices.putIfAbsent(entity, index) != Integer.MIN_VALUE) {
++            return;
++        }
++        if (index == this.entities.length) {
++            this.entities = Arrays.copyOf(this.entities, index * 2);
++            this.trackers = Arrays.copyOf(this.trackers, index * 2);
++        }
++        this.entities[index] = entity;
++        this.trackers[index] = tracker;
++        this.size = index + 1;
++    }
++
++    public boolean contains(final Entity entity) {
++        return this.indices.containsKey(entity);
++    }
++
++    /** Adds all entities of the other list, in its order. */
++    public void addAll(final TrackedEntityList from) {
++        for (int i = 0; i < from.size; i++) {
++            this.add(from.entities[i], from.trackers[i]);
++        }
++    }
++
++    /** Adds an entity of the other list, if it is in there. */
++    public void addFrom(final TrackedEntityList from, final Entity entity) {
++        final int index = from.indices.getInt(entity);
++        if (index != Integer.MIN_VALUE) {
++            this.add(entity, from.trackers[index]);
++        }
++    }
++
++    void remove(final Entity entity) {
++        final int index = this.indices.removeInt(entity);
++        if (index == Integer.MIN_VALUE) {
++            return;
++        }
++        final int last = --this.size;
++        if (index != last) {
++            this.entities[index] = this.entities[last];
++            this.trackers[index] = this.trackers[last];
++            this.indices.put(this.entities[index], index);
++        }
++        this.entities[last] = null;
++        this.trackers[last] = null;
++    }
++}

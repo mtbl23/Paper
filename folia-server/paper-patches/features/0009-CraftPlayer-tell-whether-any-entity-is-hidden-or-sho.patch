@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:33:48 -0500
+Subject: [PATCH] CraftPlayer: tell whether any entity is hidden or shown by a
+ plugin
+
+For the short visibility test of the entity tracker (-Dopt.plainVisibility.off=true).
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index 8852a7116c6d1978ebe7c2ad333dbf871ad281ae..72f44f0fbd55be80223688fa2260430d9ba3b710 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -2104,6 +2104,11 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+         return this.equals(entity) || entity.isVisibleByDefault() ^ this.invertedVisibilityEntities.containsKey(entity.getUniqueId()); // SPIGOT-7312: Can always see self
+     }
+ 
++    /** True while no plugin hides or shows any entity for this player: it then sees every entity that is visible by default. */
++    public boolean hasPlainVisibility() {
++        return this.invertedVisibilityEntities.isEmpty() && this.getClass() == CraftPlayer.class;
++    }
++
+     public boolean canSeePlayer(UUID uuid) {
+         org.bukkit.entity.Entity entity = this.getServer().getPlayer(uuid);
+ 

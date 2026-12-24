@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:38:48 -0500
+Subject: [PATCH] Tracker packets: one place in the queue and one task per
+ connection
+
+On Folia every packet takes a place in the queue of its connection, a task
+for the event loop and usually a wake-up of it. While the tracker of a
+region runs, the packets that its thread sends without a flush share them.
+
+The batch is a place in the queue, taken by its first packet and closed
+before anything else gets a place behind it, from whatever thread that
+comes. So packets keep the order in which they were sent. The window belongs
+to one tracker run of one region, nothing is static: a connection may leave
+the region or be closed meanwhile, and other regions do not notice.
+
+-Dopt.trackerBatch.off=true sends every packet for itself,
+-Dopt.trackerBatch.check=true checks that batches are written closed, once
+and in order.
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index dbdb37cf7a9f91889802af3e3719d122104f135c..d7b8632b28ffe30266979796a2df444d76bef488 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -359,6 +359,8 @@ public final class RegionizedWorldData {
+     private final IteratorSafeOrderedReferenceSet<Mob> navigatingMobs = new IteratorSafeOrderedReferenceSet<>();
+     public net.minecraft.server.level.TrackedEntityList trackerEntities = new net.minecraft.server.level.TrackedEntityList(); // Moonrise - entity tracker // opt-tracker - trackers beside the entities
+     public boolean iteratingTrackerEntities;
++    @Nullable
++    public net.minecraft.network.Connection.BatchWindow batchWindow; // Tracker batch - only while the tracker of this region runs, so never during a merge or split
+ 
+     // block ticking
+     private final ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new ObjectLinkedOpenHashSet<>();
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 2cd70b595e828db9b03ec038dba76007c938b98e..93f904fe242c175fff23dc6f51cc68c71ad274bc 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -459,6 +459,12 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             // Write the packets to the queue, then flush - antixray hooks there already
+             final java.util.List<Packet<?>> extraPackets = InnerUtil.buildExtraPackets(packet);
+             final boolean hasExtraPackets = extraPackets != null && !extraPackets.isEmpty();
++            // Tracker batch start
++            if (!flush && listener == null && !hasExtraPackets && this.addToBatch(packet)) {
++                return;
++            }
++            this.closeBatch();
++            // Tracker batch end
+             if (!hasExtraPackets) {
+                 this.pendingActions.add(new PacketSendAction(packet, listener, flush));
+             } else {
+@@ -484,6 +490,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             this.flushQueue();
+             action.accept(this);
+         } else {
++            this.closeBatch(); // Tracker batch
+             this.pendingActions.add(new WrappedConsumer(action)); // Paper - Optimize network
+             this.flushQueue(); // Folia - region threading - connection fixes
+         }
+@@ -507,6 +514,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         if (false && connected && this.pendingActions.isEmpty()) { // Folia - region threading - connection fixes
+             this.channel.eventLoop().execute(task);
+         } else {
++            this.closeBatch(); // Tracker batch
+             this.pendingActions.add(new WrappedConsumer(connection -> connection.channel.eventLoop().execute(task)));
+             this.flushQueue();
+         }
+@@ -530,6 +538,115 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+     // Paper end - Add netty task scheduling helper
+ 
++    // Tracker batch start
++    // Every packet takes a place in the queue, a task for the event loop and usually a wake-up of it. While the entity tracker of a region runs, the
++    // packets that its thread sends without a flush and without a listener share one place and one task per connection. The place is taken by the
++    // first packet, and the batch is closed before anything else gets a place behind it, from whatever thread that comes. So the queue holds the
++    // packets in the order in which they were sent, as without batches. An open batch is not ready to be written, like a chunk that is still being
++    // prepared; whoever closes it goes on to write the queue.
++    // A window belongs to the tracker run of one region and is known to nobody else: a connection may leave the region, or be closed, while it is
++    // open, and the windows of other regions have nothing to do with it.
++    private static final boolean TRACKER_BATCH = !Boolean.getBoolean("opt.trackerBatch.off");
++    private static final boolean TRACKER_BATCH_CHECK = Boolean.getBoolean("opt.trackerBatch.check");
++    private final Object batchLock = new Object();
++    private volatile @Nullable PacketBatch openBatch; // written under batchLock
++    private long batchesOpened; // under batchLock
++    private long batchesWritten; // only by the thread that writes the queue
++
++    public static final class BatchWindow {
++        private final java.util.ArrayList<Connection> connections = new java.util.ArrayList<>();
++
++        /** Null if packets are not batched. For {@code RegionizedWorldData#batchWindow}. */
++        public static @Nullable BatchWindow open() {
++            return TRACKER_BATCH ? new BatchWindow() : null;
++        }
++
++        /** After it was taken out of the region data. */
++        public void close() {
++            for (int i = 0, len = this.connections.size(); i < len; ++i) {
++                final Connection connection = this.connections.get(i);
++                if (connection.openBatch != null) {
++                    connection.closeBatch();
++                    connection.flushQueue();
++                }
++            }
++        }
++    }
++
++    private static final class PacketBatch extends WrappedConsumer {
++        private final java.util.ArrayList<Packet<?>> packets = new java.util.ArrayList<>(8); // under batchLock until it is closed, then never changed
++        private final long number;
++        private volatile boolean closed;
++
++        private PacketBatch(final long number) {
++            super(connection -> {});
++            this.number = number;
++        }
++
++        @Override
++        public void accept(final Connection connection) {
++            connection.sendBatch(this);
++        }
++    }
++
++    private boolean addToBatch(final Packet<?> packet) {
++        if (!TRACKER_BATCH) {
++            return false;
++        }
++        final io.papermc.paper.threadedregions.RegionizedWorldData region = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionizedWorldData();
++        final BatchWindow window = region == null ? null : region.batchWindow;
++        if (window == null || !packet.isReady()) {
++            return false;
++        }
++        synchronized (this.batchLock) {
++            PacketBatch batch = this.openBatch;
++            if (batch == null) {
++                batch = new PacketBatch(this.batchesOpened++);
++                this.openBatch = batch;
++                this.pendingActions.add(batch);
++                window.connections.add(this);
++            }
++            batch.packets.add(packet);
++        }
++        return true;
++    }
++
++    /** Before anything is added to the queue; the caller writes the queue afterwards. */
++    private void closeBatch() {
++        if (this.openBatch == null) {
++            return;
++        }
++        synchronized (this.batchLock) {
++            final PacketBatch batch = this.openBatch;
++            if (batch != null) { // else another thread was faster
++                this.openBatch = null;
++                batch.closed = true;
++            }
++        }
++    }
++
++    private void sendBatch(final PacketBatch batch) {
++        this.sentPackets += batch.packets.size();
++        if (TRACKER_BATCH_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("trackerBatch");
++            if (!batch.closed || batch.packets.isEmpty() || batch.number != this.batchesWritten++) {
++                io.papermc.paper.optcheck.OptCheck.fail("trackerBatch", "batch " + batch.number + " after " + this.batchesWritten + ", " + batch.packets.size() + " packets, closed " + batch.closed);
++            }
++        }
++        if (this.channel.eventLoop().inEventLoop()) {
++            this.writeBatch(batch.packets);
++        } else {
++            this.channel.eventLoop().execute(() -> this.writeBatch(batch.packets));
++        }
++    }
++
++    private void writeBatch(final java.util.ArrayList<Packet<?>> packets) {
++        for (int i = 0, len = packets.size(); i < len; ++i) {
++            this.doSendPacket(packets.get(i), null, false);
++        }
++    }
++    // Tracker batch end
++
+     private void sendPacket(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
+         this.sentPackets++;
+         if (this.channel.eventLoop().inEventLoop()) {
+@@ -575,6 +692,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         if (false && this.isConnected()) { // Folia - region threading - connection fixes
+             this.flush();
+         } else {
++            this.closeBatch(); // Tracker batch
+             this.pendingActions.add(new WrappedConsumer(Connection::flush)); // Paper - Optimize network
+             this.flushQueue(); // Folia - region threading - connection fixes
+         }
+@@ -599,6 +717,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     private final java.util.concurrent.atomic.AtomicBoolean flushingQueue = new java.util.concurrent.atomic.AtomicBoolean();
+ 
+     private static boolean canWrite(WrappedConsumer queued) {
++        if (queued instanceof PacketBatch batch) return batch.closed; // Tracker batch
+         return queued != null && (!(queued instanceof PacketSendAction packet) || packet.packet.isReady());
+     }
+ 
+@@ -1015,6 +1134,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         final net.minecraft.server.level.ServerPlayer player = getPlayer();
+         // Folia start - region threading - connection fixes
+         java.util.List<Connection.PacketSendAction> queuedPackets = new java.util.ArrayList<>();
++        this.closeBatch(); // Tracker batch
+         // synchronise so that flushQueue does not poll values while the queue is being cleared
+         synchronized (this.pendingActions) {
+             Connection.WrappedConsumer consumer;
+@@ -1022,6 +1142,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                 if (consumer instanceof Connection.PacketSendAction packetHolder) {
+                     queuedPackets.add(packetHolder);
+                 }
++                // Tracker batch start
++                if (consumer instanceof PacketBatch batch) {
++                    for (final Packet<?> packet : batch.packets) {
++                        queuedPackets.add(new PacketSendAction(packet, null, false));
++                    }
++                }
++                // Tracker batch end
+             }
+         }
+ 
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index eeb5f5f1412731fc992a25ee6f2664aa97465e42..884105fff4aaf80de6f795423edd28ccfc90f089 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1158,6 +1158,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.level.getCurrentWorldData(); // Folia - region threading
+         final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = this.level.moonrise$getNearbyPlayers(); // Folia - region threading
+ 
++        final net.minecraft.network.Connection.BatchWindow batchWindow = net.minecraft.network.Connection.BatchWindow.open(); // Tracker batch
++        worldData.batchWindow = batchWindow; // Tracker batch
+         worldData.iteratingTrackerEntities = true; // Folia - region threading
+         try {
+             // opt-tracker start - trackers beside the entities
+@@ -1183,6 +1185,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 }
+             }
+         } finally {
++            // Tracker batch start
++            worldData.batchWindow = null;
++            if (batchWindow != null) {
++                batchWindow.close();
++            }
++            // Tracker batch end
+             worldData.iteratingTrackerEntities = false; // Folia - region threading
+         }
+         profiler.addCounter(ca.spottedleaf.leafprofiler.LProfilerRegistry.TRACKED_ENTITY_COUNTS, (long)totalEntities); // Folia - profiler

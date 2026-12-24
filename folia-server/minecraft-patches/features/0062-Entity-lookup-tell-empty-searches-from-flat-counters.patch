@@ -1,0 +1,583 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:02:27 -0500
+Subject: [PATCH] Entity lookup: tell empty searches from flat counters
+
+Counts entities per chunk section, hard colliding ones as well, and per
+chunk for every class that is searched for. Pushing, collisions with
+boats and minecarts, and the target and avoid goals mostly search where
+nobody is, which now takes one or two memory reads.
+
+-Dopt.entityPresence.off=true restores the old path,
+-Dopt.entityPresence.check=true searches anyway and compares.
+
+Folia: one set of counters per level that all region threads count into with atomic additions, so there is nothing to merge or split. The searched classes are a fixed list.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index f7577652ed8e71fd362f1c6600094a6887339b77..97ff6eb715c153305fb2be8dd72471b614ce8ca9 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -58,6 +58,33 @@ public final class ChunkEntitySlices {
+ 
+     private boolean isTransient;
+ 
++    // Entity presence start - set while these slices are part of the entity lookup
++    private EntityPresence presence;
++
++    void setPresence(final EntityPresence presence) {
++        final EntityPresence old = this.presence;
++        this.presence = presence;
++        this.forEachEntity((final Entity entity, final int sectionY) -> {
++            if (old != null) {
++                old.remove(entity, this.chunkX, sectionY, this.chunkZ);
++            }
++            if (presence != null) {
++                presence.add(entity, this.chunkX, sectionY, this.chunkZ);
++            }
++        });
++    }
++
++    void forEachEntity(final java.util.function.ObjIntConsumer<Entity> consumer) {
++        final BasicEntityList<Entity>[] entitiesBySection = this.allEntities.entitiesBySection;
++        for (int i = 0; i < entitiesBySection.length; ++i) {
++            final BasicEntityList<Entity> list = entitiesBySection[i];
++            for (int k = 0; list != null && k < list.size(); ++k) {
++                consumer.accept(list.storage[k], i + this.minSection);
++            }
++        }
++    }
++    // Entity presence end
++
+     public boolean isTransient() {
+         return this.isTransient;
+     }
+@@ -265,6 +292,9 @@ public final class ChunkEntitySlices {
+         final int sectionIndex = chunkSection - this.minSection;
+ 
+         this.allEntities.addEntity(entity, sectionIndex);
++        if (this.presence != null) {
++            this.presence.add(entity, this.chunkX, chunkSection, this.chunkZ);
++        }
+ 
+         if (((ChunkSystemEntity)entity).moonrise$isHardColliding()) {
+             this.hardCollidingEntities.addEntity(entity, sectionIndex);
+@@ -298,6 +328,9 @@ public final class ChunkEntitySlices {
+         ((ChunkSystemEntity)entity).moonrise$setChunkData(null);
+         final int sectionIndex = chunkSection - this.minSection;
+ 
++        if (this.presence != null && this.allEntities.contains(entity, sectionIndex)) {
++            this.presence.remove(entity, this.chunkX, chunkSection, this.chunkZ);
++        }
+         this.allEntities.removeEntity(entity, sectionIndex);
+ 
+         if (((ChunkSystemEntity)entity).moonrise$isHardColliding()) {
+@@ -539,6 +572,11 @@ public final class ChunkEntitySlices {
+             this.entitiesBySection = new BasicEntityList[sectionCount];
+         }
+ 
++        private boolean contains(final Entity entity, final int sectionIndex) { // Entity presence
++            final BasicEntityList<Entity> list = this.entitiesBySection[sectionIndex];
++            return list != null && list.has(entity);
++        }
++
+         public void addEntity(final Entity entity, final int sectionIndex) {
+             BasicEntityList<Entity> list = this.entitiesBySection[sectionIndex];
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index e03e31cdd423d73701d48ee3ec6109ea85c6bb4f..3de4b142a7a510e4658832f737f5cee7b169e44c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -55,8 +55,19 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+     public EntityLookup(final Level world, final LevelCallback<Entity> worldCallback) {
+         this.world = world;
+         this.worldCallback = worldCallback;
++        this.presence = EntityPresence.ENABLED && world instanceof net.minecraft.server.level.ServerLevel
++            ? new EntityPresence(WorldUtil.getMinSection(world), WorldUtil.getMaxSection(world)) : null; // Entity presence
+     }
+ 
++    // Entity presence start
++    private final EntityPresence presence;
++
++    /** Whether a search for all entities but this one certainly finds nothing in the box. Parts of ender dragons are not in the lookup. */
++    public final boolean isNobodyElseIn(final Entity except, final AABB box) {
++        return this.presence != null && this.presence.isNobodyElseIn(except, box);
++    }
++    // Entity presence end
++
+     protected abstract Boolean blockTicketUpdates();
+ 
+     protected abstract void setBlockTicketUpdates(final Boolean value);
+@@ -582,6 +593,20 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+     }
+ 
+     public void getEntities(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate) {
++        // Entity presence start
++        final boolean none = this.presence != null && this.presence.isNobodyElseIn(except, box);
++        if (none && !EntityPresence.CHECK) {
++            return;
++        }
++        final int sizeBefore = EntityPresence.CHECK ? into.size() : 0;
++        this.getEntities0(except, box, into, predicate);
++        if (EntityPresence.CHECK && this.presence != null) {
++            EntityPresence.check(this.world, "all", none, into.size() - sizeBefore, except, box);
++        }
++        // Entity presence end
++    }
++
++    private void getEntities0(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate) {
+         final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
+         final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
+         final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
+@@ -662,6 +687,20 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+     // Crowd activation end
+ 
+     public void getHardCollidingEntities(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate) {
++        // Entity presence start
++        final boolean none = this.presence != null && this.presence.isNothingHardIn(box);
++        if (none && !EntityPresence.CHECK) {
++            return;
++        }
++        final int sizeBefore = EntityPresence.CHECK ? into.size() : 0;
++        this.getHardCollidingEntities0(except, box, into, predicate);
++        if (EntityPresence.CHECK && this.presence != null) {
++            EntityPresence.check(this.world, "hard", none, into.size() - sizeBefore, except, box);
++        }
++        // Entity presence end
++    }
++
++    private void getHardCollidingEntities0(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate) {
+         final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
+         final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
+         final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
+@@ -742,6 +781,21 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+ 
+     public <T extends Entity> void getEntities(final Class<? extends T> clazz, final Entity except, final AABB box, final List<? super T> into,
+                                                final Predicate<? super T> predicate) {
++        // Entity presence start
++        final boolean none = this.presence != null && this.presence.isNoneIn(clazz, box);
++        if (none && !EntityPresence.CHECK) {
++            return;
++        }
++        final int sizeBefore = EntityPresence.CHECK ? into.size() : 0;
++        this.getEntities0(clazz, except, box, into, predicate);
++        if (EntityPresence.CHECK && this.presence != null) {
++            EntityPresence.check(this.world, "class", none, into.size() - sizeBefore, except, box);
++        }
++        // Entity presence end
++    }
++
++    private <T extends Entity> void getEntities0(final Class<? extends T> clazz, final Entity except, final AABB box, final List<? super T> into,
++                                               final Predicate<? super T> predicate) {
+         final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
+         final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
+         final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
+@@ -868,6 +922,21 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+ 
+     public <T extends Entity> void getEntities(final Class<? extends T> clazz, final Entity except, final AABB box, final List<? super T> into,
+                                                final Predicate<? super T> predicate, final int maxCount) {
++        // Entity presence start
++        final boolean none = this.presence != null && this.presence.isNoneIn(clazz, box);
++        if (none && !EntityPresence.CHECK) {
++            return;
++        }
++        final int sizeBefore = EntityPresence.CHECK ? into.size() : 0;
++        this.getEntities0(clazz, except, box, into, predicate, maxCount);
++        if (EntityPresence.CHECK && this.presence != null) {
++            EntityPresence.check(this.world, "class.limited", none, into.size() - sizeBefore, except, box);
++        }
++        // Entity presence end
++    }
++
++    private <T extends Entity> void getEntities0(final Class<? extends T> clazz, final Entity except, final AABB box, final List<? super T> into,
++                                               final Predicate<? super T> predicate, final int maxCount) {
+         final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
+         final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
+         final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
+@@ -959,6 +1028,9 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+         final int relIndex = (chunkX & REGION_MASK) | ((chunkZ & REGION_MASK) << REGION_SHIFT);
+ 
+         final ChunkSlicesRegion region = this.regions.get(key);
++        if (this.presence != null) {
++            region.get(relIndex).setPresence(null); // Entity presence
++        }
+         final int remaining = region.remove(relIndex);
+ 
+         if (remaining == 0) {
+@@ -978,6 +1050,9 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+             region.add(relIndex, slices);
+             this.regions.put(key, region);
+         }
++        if (this.presence != null) {
++            slices.setPresence(this.presence); // Entity presence
++        }
+     }
+ 
+     public static final class ChunkSlicesRegion {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fad3f647d70d3b8e9e05f4afba8ce2969af185af
+--- /dev/null
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java
+@@ -0,0 +1,318 @@
++package ca.spottedleaf.moonrise.patches.chunk_system.level.entity;
++
++import io.papermc.paper.optcheck.OptCheck;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.VarHandle;
++import java.util.Arrays;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicInteger;
++import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.util.Mth;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.entity.Mob;
++import net.minecraft.world.entity.animal.Animal;
++import net.minecraft.world.entity.animal.armadillo.Armadillo;
++import net.minecraft.world.entity.animal.axolotl.Axolotl;
++import net.minecraft.world.entity.animal.bee.Bee;
++import net.minecraft.world.entity.animal.chicken.Chicken;
++import net.minecraft.world.entity.animal.equine.AbstractChestedHorse;
++import net.minecraft.world.entity.animal.equine.Llama;
++import net.minecraft.world.entity.animal.feline.Cat;
++import net.minecraft.world.entity.animal.feline.Ocelot;
++import net.minecraft.world.entity.animal.fox.Fox;
++import net.minecraft.world.entity.animal.golem.IronGolem;
++import net.minecraft.world.entity.animal.panda.Panda;
++import net.minecraft.world.entity.animal.polarbear.PolarBear;
++import net.minecraft.world.entity.animal.rabbit.Rabbit;
++import net.minecraft.world.entity.animal.turtle.Turtle;
++import net.minecraft.world.entity.animal.wolf.Wolf;
++import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
++import net.minecraft.world.entity.decoration.Cushion;
++import net.minecraft.world.entity.decoration.LeashFenceKnotEntity;
++import net.minecraft.world.entity.item.ItemEntity;
++import net.minecraft.world.entity.monster.Endermite;
++import net.minecraft.world.entity.monster.Guardian;
++import net.minecraft.world.entity.monster.Monster;
++import net.minecraft.world.entity.monster.PatrollingMonster;
++import net.minecraft.world.entity.monster.Strider;
++import net.minecraft.world.entity.monster.Vex;
++import net.minecraft.world.entity.monster.Zoglin;
++import net.minecraft.world.entity.monster.creaking.Creaking;
++import net.minecraft.world.entity.monster.cubemob.SulfurCube;
++import net.minecraft.world.entity.monster.illager.AbstractIllager;
++import net.minecraft.world.entity.monster.illager.Evoker;
++import net.minecraft.world.entity.monster.illager.Illusioner;
++import net.minecraft.world.entity.monster.illager.Pillager;
++import net.minecraft.world.entity.monster.illager.Vindicator;
++import net.minecraft.world.entity.monster.piglin.AbstractPiglin;
++import net.minecraft.world.entity.monster.piglin.Piglin;
++import net.minecraft.world.entity.monster.skeleton.AbstractSkeleton;
++import net.minecraft.world.entity.monster.warden.Warden;
++import net.minecraft.world.entity.monster.zombie.Zombie;
++import net.minecraft.world.entity.monster.zombie.ZombifiedPiglin;
++import net.minecraft.world.entity.npc.villager.AbstractVillager;
++import net.minecraft.world.entity.npc.villager.Villager;
++import net.minecraft.world.entity.player.Player;
++import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
++import net.minecraft.world.entity.raid.Raider;
++import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.phys.AABB;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Counts the entities of one level per chunk section, and per chunk for the classes that are searched for most, in flat tables. Most searches
++ * around a creature find nothing, and that can be told from one or two memory reads instead of a walk over the entity lists of all chunks in
++ * reach.
++ * <p>
++ * Counted is every entity in a {@link ChunkEntitySlices} that is part of the {@link EntityLookup}, whatever the status of the chunk. The only
++ * writers are adding and removing an entity there, and adding and removing the slices of a chunk. Chunks 128 apart share a counter, so the
++ * tables can only report too many.
++ * <p>
++ * Folia: the tables belong to the level, not to a region, so nothing has to be moved when regions merge or split or a chunk gets another owner.
++ * Every region thread counts with atomic additions. A thread that owns a chunk sees all changes to the entities of that chunk (they were made by
++ * itself, or by an owner before it), and what other threads count into a shared counter is never negative in sum, because each entity is added
++ * before it is removed. So a zero is the truth for all chunks the asking thread owns. For chunks of other regions the answer is as good as the
++ * search itself, which reads their lists without any order.
++ */
++public final class EntityPresence {
++
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.entityPresence.off");
++    static final boolean CHECK = Boolean.getBoolean("opt.entityPresence.check");
++    public static final boolean CHECK_PUSH = CHECK;
++
++    private static final int SIZE_SHIFT = 7;
++    private static final int SIZE = 1 << SIZE_SHIFT;
++    private static final int MASK = SIZE - 1;
++    private static final int LIMIT = 1 << 14; // far from an overflow, whatever the other threads are adding at the moment
++    private static final VarHandle COUNTS = MethodHandles.arrayElementVarHandle(short[].class);
++
++    // A fixed list, so that counting starts with the level. The class of the searching creature itself is not worth a counter: it is always there
++    private static final Class<?>[] SEARCHED = {
++        Player.class,
++        ServerPlayer.class,
++        IronGolem.class,
++        AbstractVillager.class,
++        Villager.class,
++        Turtle.class,
++        Creaking.class,
++        Wolf.class,
++        Llama.class,
++        Rabbit.class,
++        Animal.class,
++        Monster.class,
++        Zombie.class,
++        Fox.class,
++        Endermite.class,
++        Chicken.class,
++        Axolotl.class,
++        AbstractSkeleton.class,
++        AbstractPiglin.class,
++        AbstractIllager.class,
++        Strider.class,
++        Guardian.class,
++        Zoglin.class,
++        Vindicator.class,
++        Vex.class,
++        PolarBear.class,
++        Pillager.class,
++        Ocelot.class,
++        Illusioner.class,
++        Evoker.class,
++        Cat.class,
++        Armadillo.class,
++        Raider.class,
++        ZombifiedPiglin.class,
++        Piglin.class,
++        Warden.class,
++        Bee.class,
++        Panda.class,
++        EndCrystal.class,
++        ItemEntity.class,
++        SulfurCube.class,
++        Cushion.class,
++        LeashFenceKnotEntity.class,
++        AbstractMinecart.class,
++        AbstractChestedHorse.class,
++        AbstractArrow.class,
++        PatrollingMonster.class,
++        LivingEntity.class,
++        Mob.class,
++    };
++    private static final ClassValue<Integer> SEARCHED_INDEX = new ClassValue<>() {
++        @Override
++        protected Integer computeValue(final Class<?> type) {
++            return Arrays.asList(SEARCHED).indexOf(type);
++        }
++    };
++    // Which of the list an entity of a class counts for
++    private static final ClassValue<int[]> SEARCHED_BY = new ClassValue<>() {
++        @Override
++        protected int[] computeValue(final Class<?> type) {
++            return java.util.stream.IntStream.range(0, SEARCHED.length).filter(i -> SEARCHED[i].isAssignableFrom(type)).toArray();
++        }
++    };
++
++    private final int minSection;
++    private final int maxSection;
++    private final short[] all = new short[SIZE * SIZE * 16];
++    private final short[] hardColliding = new short[SIZE * SIZE * 16];
++    private final AtomicInteger hardCollidingTotal = new AtomicInteger();
++    private final short[][] byClass = new short[SEARCHED.length][SIZE * SIZE];
++    private final AtomicInteger[] byClassTotal = new AtomicInteger[SEARCHED.length];
++    private volatile boolean unusable; // a counter would not fit
++
++    EntityPresence(final int minSection, final int maxSection) {
++        this.minSection = minSection;
++        this.maxSection = maxSection;
++        Arrays.setAll(this.byClassTotal, i -> new AtomicInteger());
++    }
++
++    private static int index(final int chunkX, final int sectionY, final int chunkZ) {
++        return (chunkZ & MASK) << SIZE_SHIFT + 4 | (chunkX & MASK) << 4 | sectionY & 15;
++    }
++
++    void add(final Entity entity, final int chunkX, final int sectionY, final int chunkZ) {
++        this.count(entity, chunkX, sectionY, chunkZ, 1);
++    }
++
++    void remove(final Entity entity, final int chunkX, final int sectionY, final int chunkZ) {
++        this.count(entity, chunkX, sectionY, chunkZ, -1);
++    }
++
++    private void count(final Entity entity, final int chunkX, final int sectionY, final int chunkZ, final int change) {
++        final int index = index(chunkX, sectionY, chunkZ);
++        this.change(this.all, index, change);
++        if (entity.moonrise$isHardColliding()) {
++            this.change(this.hardColliding, index, change);
++            this.hardCollidingTotal.getAndAdd(change);
++        }
++        for (final int searched : SEARCHED_BY.get(entity.getClass())) {
++            this.change(this.byClass[searched], index >> 4, change);
++            this.byClassTotal[searched].getAndAdd(change);
++        }
++    }
++
++    private void change(final short[] counts, final int index, final int change) {
++        final int count = (short)COUNTS.getAndAdd(counts, index, (short)change) + change;
++        if (count < 0 || count > LIMIT) {
++            this.unusable = true;
++        }
++    }
++
++    private static int get(final short[] counts, final int index) {
++        return (short)COUNTS.getOpaque(counts, index);
++    }
++
++    /** Whether {@link EntityLookup#getEntities(Entity, AABB, List, java.util.function.Predicate)} certainly finds nothing. */
++    public boolean isNobodyElseIn(final @Nullable Entity except, final AABB box) {
++        if (this.unusable) {
++            return false;
++        }
++
++        final int minX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxZ = (Mth.floor(box.maxZ) + 2) >> 4;
++        final int minY = Mth.clamp(Mth.floor(box.minY - 4.0) >> 4, this.minSection, this.maxSection);
++        final int maxY = Mth.clamp(Mth.floor(box.maxY) >> 4, this.minSection, this.maxSection);
++        if (isTooLarge(minX, minY, minZ, maxX, maxY, maxZ)) {
++            return false;
++        }
++
++        int allowed = 0;
++        if (except != null && except.moonrise$getChunkData() != null) { // null while it is not in the lookup
++            final int x = except.moonrise$getSectionX();
++            final int y = except.moonrise$getSectionY();
++            final int z = except.moonrise$getSectionZ();
++            allowed = x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ ? 1 : 0;
++        }
++        return sum(this.all, minX, minY, minZ, maxX, maxY, maxZ, allowed) <= allowed;
++    }
++
++    boolean isNothingHardIn(final AABB box) {
++        if (this.unusable) {
++            return false;
++        }
++        if (this.hardCollidingTotal.getOpaque() == 0) {
++            return true;
++        }
++
++        final int minX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxZ = (Mth.floor(box.maxZ) + 2) >> 4;
++        final int minY = Mth.clamp(Mth.floor(box.minY - 4.0) >> 4, this.minSection, this.maxSection);
++        final int maxY = Mth.clamp(Mth.floor(box.maxY) >> 4, this.minSection, this.maxSection);
++        return !isTooLarge(minX, minY, minZ, maxX, maxY, maxZ) && sum(this.hardColliding, minX, minY, minZ, maxX, maxY, maxZ, 0) == 0;
++    }
++
++    private static boolean isTooLarge(final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ) {
++        return maxX - minX > 3 || maxZ - minZ > 3 || maxX < minX || maxZ < minZ || maxY - minY > 3;
++    }
++
++    private static int sum(
++        final short[] counts, final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ, final int stopAbove
++    ) {
++        int sum = 0;
++        for (int z = minZ; z <= maxZ; z++) {
++            for (int x = minX; x <= maxX; x++) {
++                for (int y = minY; y <= maxY; y++) {
++                    sum += get(counts, index(x, y, z));
++                }
++                if (sum > stopAbove) {
++                    return sum;
++                }
++            }
++        }
++        return sum;
++    }
++
++    /** Whether no entity of the class is in a chunk that a search in the box looks at. */
++    boolean isNoneIn(final Class<?> type, final AABB box) {
++        if (this.unusable) {
++            return false;
++        }
++
++        final int searched = SEARCHED_INDEX.get(type);
++        if (searched < 0) {
++            if (CHECK) {
++                OptCheck.count("entityPresence.notCounted." + type.getSimpleName());
++            }
++            return false;
++        }
++        if (this.byClassTotal[searched].getOpaque() == 0) {
++            return true;
++        }
++
++        final short[] counts = this.byClass[searched];
++        final int minX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxZ = (Mth.floor(box.maxZ) + 2) >> 4;
++        if (maxX - minX > 15 || maxZ - minZ > 15 || maxX < minX || maxZ < minZ) {
++            return false;
++        }
++        for (int z = minZ; z <= maxZ; z++) {
++            final int row = (z & MASK) << SIZE_SHIFT;
++            for (int x = minX; x <= maxX; x++) {
++                if (get(counts, row | x & MASK) != 0) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++
++    static void check(final Level level, final String search, final boolean none, final int found, final @Nullable Entity except, final AABB box) {
++        OptCheck.count("entityPresence." + search + (none ? ".none" : found == 0 ? ".unknown" : ".found"));
++        if (none && found != 0) {
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, box.inflate(2.0))) {
++                OptCheck.count("entityPresence." + search + ".otherRegion"); // came between the question and the search
++                return;
++            }
++            OptCheck.fail("entityPresence." + search, found + " entities found for " + except + " in " + box);
++        }
++    }
++}
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 4d3d9ccb4fb17c8aa3708fe34264ea5524229660..16b14396eaa9f20b578c355a954c6c3d51dddf86 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -6091,6 +6091,12 @@ public abstract class Entity
+         return this.blockPosition;
+     }
+ 
++    /** Whether the block state at the feet is already known and has no part in climbing, so that asking for it again does nothing. */
++    protected final boolean isInKnownUnclimbableBlock() { // Entity presence
++        final BlockState state = this.inBlockState;
++        return state != null && !state.is(BlockTags.CLIMBABLE) && !(state.getBlock() instanceof net.minecraft.world.level.block.TrapDoorBlock);
++    }
++
+     public BlockState getInBlockState() {
+         if (this.inBlockState == null) {
+             this.inBlockState = this.level().getBlockState(this.blockPosition());
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 4ffb332c0203f47bd59cb5c1cf48c5311572805e..7203795404a216875c708885df963764386fdea3 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -3963,6 +3963,22 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     protected void pushEntities() {
++        // Entity presence start - with nobody around nothing below has an effect. isPushable remembers the last ladder, so not on one
++        if (ca.spottedleaf.moonrise.patches.chunk_system.level.entity.EntityPresence.ENABLED
++            && this.level().moonrise$getEntityLookup().isNobodyElseIn(this, this.getBoundingBox())
++            && this.isInKnownUnclimbableBlock()
++            && this.level().dragonParts().isEmpty()) {
++            if (ca.spottedleaf.moonrise.patches.chunk_system.level.entity.EntityPresence.CHECK_PUSH) {
++                io.papermc.paper.optcheck.OptCheck.count("entityPresence.push");
++                final java.util.Optional<BlockPos> climbable = this.lastClimbablePos;
++                this.isPushable();
++                if (climbable != this.lastClimbablePos || !this.level().getPushableEntities(this, this.getBoundingBox()).isEmpty()) {
++                    io.papermc.paper.optcheck.OptCheck.fail("entityPresence.push", this.toString());
++                }
++            }
++            return;
++        }
++        // Entity presence end
+         // Paper start - don't run getEntities if we're not going to use its result
+         if (!this.isPushable()) {
+             return;

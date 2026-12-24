@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:02:58 -0500
+Subject: [PATCH] Light: ask for a loaded chunk in the map of full chunks first
+
+Every monster reads the brightness at its position each tick, which went
+through the chunk holder map, the holder and its last completion.
+
+-Dopt.loadedChunkFirst.off=true restores the old path,
+-Dopt.loadedChunkFirst.check=true compares both.
+
+Folia: from its own concurrent map of full chunks, so on every thread. Checked on the thread that owns the chunk.
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 150e6424f8015db90bdb4f4c2810cbc0e1faa705..2789e14f3534e115eedcdccec7feca5b97e9d071 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -339,6 +339,37 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public final ChunkAccess moonrise$getAnyChunkIfLoaded(final int chunkX, final int chunkZ) {
++        // Loaded chunk first start - a full chunk is the last completion of its holder, and it takes no holder to find it. On any thread: a
++        // chunk leaves the map of full chunks before its holder forgets it
++        if (LOADED_CHUNK_FIRST) {
++            final LevelChunk fullChunk = this.chunkSource.fullChunks.get(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ));
++            if (fullChunk != null) {
++                if (LOADED_CHUNK_FIRST_CHECK) {
++                    this.checkLoadedChunkFirst(chunkX, chunkZ, fullChunk);
++                }
++                return fullChunk;
++            }
++        }
++        return this.getAnyChunkFromHolder(chunkX, chunkZ);
++    }
++
++    private static final boolean LOADED_CHUNK_FIRST = !Boolean.getBoolean("opt.loadedChunkFirst.off");
++    private static final boolean LOADED_CHUNK_FIRST_CHECK = Boolean.getBoolean("opt.loadedChunkFirst.check");
++
++    private void checkLoadedChunkFirst(final int chunkX, final int chunkZ, final LevelChunk fullChunk) {
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, chunkX, chunkZ)) {
++            io.papermc.paper.optcheck.OptCheck.count("loadedChunkFirst.otherThread"); // may load or unload between the two reads
++            return;
++        }
++        io.papermc.paper.optcheck.OptCheck.count("loadedChunkFirst");
++        final ChunkAccess expected = this.getAnyChunkFromHolder(chunkX, chunkZ);
++        if (expected != fullChunk) {
++            io.papermc.paper.optcheck.OptCheck.fail("loadedChunkFirst", "expected " + expected + " but got " + fullChunk);
++        }
++    }
++
++    private ChunkAccess getAnyChunkFromHolder(final int chunkX, final int chunkZ) {
++        // Loaded chunk first end
+         final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder newChunkHolder = this.moonrise$getChunkTaskScheduler().chunkHolderManager.getChunkHolder(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ));
+         if (newChunkHolder == null) {
+             return null;

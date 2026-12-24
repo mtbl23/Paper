@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:26:28 -0500
+Subject: [PATCH] Collisions: read the palette data once per section
+
+The block loops of the collision code read the container's volatile data field, its palette and its storage again for every block. They now
+read the data once per section, skip sections the box only touches at the edge, and skip a section that is one block state without collision.
+Nothing in the loops writes blocks.
+
+Based on Leaf's "reduce PalettedContainer lookup in collisions".
+License: GPL-3.0-only (https://www.gnu.org/licenses/gpl-3.0.html)
+Original patch by HaHaWTH
+
+Switch: -Dopt.collisionPalette.off=true. Check: -Dopt.collisionPalette.check=true compares every read with PalettedContainer#get.
+
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index ca5065d057d039aaaa2334534edae351749cc7a0..2a9ae1d80c43d0fe0b68df5206cfdb836c989f72 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -47,6 +47,8 @@ import java.util.function.Predicate;
+ 
+ public final class CollisionUtil {
+ 
++    public static final boolean COLLISION_PALETTE = !Boolean.getBoolean("opt.collisionPalette.off"); // opt-tracker
++    public static final boolean COLLISION_PALETTE_CHECK = Boolean.getBoolean("opt.collisionPalette.check"); // opt-tracker
+     public static final double COLLISION_EPSILON = 1.0E-7;
+     public static final DoubleArrayList ZERO_ONE = DoubleArrayList.wrap(new double[] { 0.0, 1.0 });
+ 
+@@ -1991,6 +1993,21 @@ public final class CollisionUtil {
+                     final int minYIterate = currChunkY == minChunkY ? (minBlockY & 15) + sectionAdjust : 0;
+                     final int maxYIterate = currChunkY == maxChunkY ? (maxBlockY & 15) - sectionAdjust : 15;
+ 
++                    // opt-tracker start - read the palette data once per section (idea and early exit: Leaf 0304 by HaHaWTH)
++                    PalettedContainer.Data<BlockState> blocksData = null;
++                    if (COLLISION_PALETTE) {
++                        if (minXIterate > maxXIterate || minYIterate > maxYIterate || minZIterate > maxZIterate) {
++                            continue;
++                        }
++                        blocksData = blocks.data;
++                        if (blocksData.storage() instanceof net.minecraft.util.ZeroBitStorage
++                            && ((CollisionBlockState)PalettedContainer.getFrom(blocksData, 0)).moonrise$emptyContextCollisionShape()) {
++                            // one block state in the whole section, without collision (water for example)
++                            continue;
++                        }
++                    }
++                    // opt-tracker end
++
+                     for (int currY = minYIterate; currY <= maxYIterate; ++currY) {
+                         final int blockY = currY | (currChunkY << 4);
+                         for (int currZ = minZIterate; currZ <= maxZIterate; ++currZ) {
+@@ -2006,7 +2023,10 @@ public final class CollisionUtil {
+                                     continue;
+                                 }
+ 
+-                                final BlockState blockData = blocks.get(localBlockIndex);
++                                final BlockState blockData = COLLISION_PALETTE ? PalettedContainer.getFrom(blocksData, localBlockIndex) : blocks.get(localBlockIndex); // opt-tracker
++                                if (COLLISION_PALETTE_CHECK && blockData != blocks.get(localBlockIndex)) {
++                                    throw new IllegalStateException("opt.collisionPalette: section data changed during the collision loop");
++                                }
+ 
+                                 if (((CollisionBlockState)blockData).moonrise$emptyContextCollisionShape()) {
+                                     continue;
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index cb569d164a29e4d910d47644a4d1691e6b15eeea..a6df1c010bfeca16758251da498395d4cdecc7b1 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -658,6 +658,11 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+                     final int minYIterate = currChunkY == minChunkY ? (minBlockY & 15) + sectionAdjust : 0;
+                     final int maxYIterate = currChunkY == maxChunkY ? (maxBlockY & 15) - sectionAdjust : 15;
+ 
++                    // opt-tracker start - read the palette data once per section, see CollisionUtil#getCollisionsForBlocksOrWorldBorder
++                    final boolean snapshot = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_PALETTE;
++                    final net.minecraft.world.level.chunk.PalettedContainer.Data<net.minecraft.world.level.block.state.BlockState> blocksData = snapshot ? blocks.data : null;
++                    // opt-tracker end
++
+                     for (int currY = minYIterate; currY <= maxYIterate; ++currY) {
+                         final int blockY = currY | (currChunkY << 4);
+                         mutablePos.setY(blockY);
+@@ -681,7 +686,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+                                     continue;
+                                 }
+ 
+-                                final BlockState blockData = blocks.get(localBlockIndex);
++                                final BlockState blockData = snapshot ? net.minecraft.world.level.chunk.PalettedContainer.getFrom(blocksData, localBlockIndex) : blocks.get(localBlockIndex); // opt-tracker
+ 
+                                 if (((ca.spottedleaf.moonrise.patches.collisions.block.CollisionBlockState)blockData).moonrise$emptyContextCollisionShape()) {
+                                     continue;
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 77679df0ece739d9057c241665e3f316f94a18a2..a18e14fdc8edc7c4620de110905f8bd24dd0b178 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -237,6 +237,13 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         // Paper end - optimise palette reads
+     }
+ 
++    // opt-tracker start - read several entries from one snapshot of the data
++    /** Same as {@link #get(int)} as long as the container is not written to since {@code data} was read from it. */
++    public static <T> T getFrom(final PalettedContainer.Data<T> data, final int index) {
++        return readPalette(data, data.storage.get(index));
++    }
++    // opt-tracker end
++
+     @Override
+     public void getAll(final Consumer<T> consumer) {
+         Palette<T> palette = this.data.palette();

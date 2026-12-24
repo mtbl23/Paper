@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:03:56 -0500
+Subject: [PATCH] Player searches: read the positions of all players from one
+ array
+
+Every creature looks for the nearest player at least once per tick. The
+positions are copied again after a player moved. Tempt goals, and target
+searches without a filter of their own, leave out players that are out of
+range before looking at their hands or state.
+
+-Dopt.playerPositions.off=true restores the old path,
+-Dopt.playerPositions.check=true compares with the players.
+
+Folia: one array per region over its own player list. A player knows the array it is part of, so a move, a merge or a split always reaches the right one.
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 96f11e10b7cb37b3d4cb5077c4c5777802c81641..e0c68b7e40871c243f6f99d749da13a6d23f019e 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -84,6 +84,7 @@ public final class RegionizedWorldData {
+             // entities
+             for (final ServerPlayer player : from.localPlayers) {
+                 into.localPlayers.add(player);
++                into.onPlayerAdd(player); // Player positions
+                 player.getBukkitEntity().updateRegion(into);
+                 into.nearbyPlayers.addPlayer(player);
+             }
+@@ -178,6 +179,7 @@ public final class RegionizedWorldData {
+                 // the chunk holder must _exist_, and so the region section exists.
+                 final RegionizedWorldData into = regionToData.get(CoordinateUtils.getChunkKey(pos.x() >> chunkToRegionShift, pos.z() >> chunkToRegionShift));
+                 into.localPlayers.add(player);
++                into.onPlayerAdd(player); // Player positions
+                 player.getBukkitEntity().updateRegion(into);
+                 into.nearbyPlayers.addPlayer(player);
+             }
+@@ -343,6 +345,16 @@ public final class RegionizedWorldData {
+     // entities
+     // this is copy on write to allow packet processing to iterate safely
+     private final CopyOnWriteArrayList<ServerPlayer> localPlayers = new CopyOnWriteArrayList<>();
++    // Player positions start
++    @Nullable
++    public final net.minecraft.server.level.PlayerPositions playerPositions = net.minecraft.server.level.PlayerPositions.ENABLED ? new net.minecraft.server.level.PlayerPositions(this.localPlayers) : null;
++
++    private void onPlayerAdd(final ServerPlayer player) {
++        if (this.playerPositions != null) {
++            this.playerPositions.onAdd(player);
++        }
++    }
++    // Player positions end
+     private final NearbyPlayers nearbyPlayers;
+     public final io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList entitySchedulerTickList = new io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList();
+     private final ReferenceList<Entity> allEntities = new ReferenceList<>(EMPTY_ENTITY_ARRAY);
+@@ -632,6 +644,7 @@ public final class RegionizedWorldData {
+         if (this.allEntities.add(entity)) {
+             if (entity instanceof ServerPlayer player) {
+                 this.localPlayers.add(player);
++                this.onPlayerAdd(player); // Player positions
+                 player.getBukkitEntity().updateRegion(this);
+             }
+             TickRegions.RegionStats.updateCurrentRegion();
+@@ -649,6 +662,7 @@ public final class RegionizedWorldData {
+         if (this.allEntities.remove(entity)) {
+             if (entity instanceof ServerPlayer player) {
+                 this.localPlayers.remove(player);
++                if (this.playerPositions != null) this.playerPositions.onRemove(player); // Player positions
+                 player.getBukkitEntity().updateRegion(null);
+             }
+             TickRegions.RegionStats.updateCurrentRegion();
+diff --git a/net/minecraft/server/level/PlayerPositions.java b/net/minecraft/server/level/PlayerPositions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3586e49ce5f0955a056e30c6013f2dc4dd49b695
+--- /dev/null
++++ b/net/minecraft/server/level/PlayerPositions.java
+@@ -0,0 +1,73 @@
++package net.minecraft.server.level;
++
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.List;
++import net.minecraft.world.phys.Vec3;
++
++/**
++ * The positions of the players of one region in one flat array, in the order of the player list of the region. Every creature looks for the
++ * nearest player at least once per tick, while players move once per tick.
++ * <p>
++ * Read again after a player of the region moved ({@code Entity#setPosRaw} is the only writer of a position) and after the list changed. A
++ * player knows the positions it is part of ({@code ServerPlayer#playerPositions}), so a move is noted in the region that has the player in its
++ * list, whatever thread moves it. Merges and splits go through {@link #onAdd}, like a player that enters the region.
++ */
++public final class PlayerPositions {
++
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.playerPositions.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.playerPositions.check");
++    static final boolean CHECK_TARGETS = CHECK;
++
++    private final List<ServerPlayer> players;
++    private double[] positions = new double[0];
++    private volatile boolean stale = true;
++
++    public PlayerPositions(final List<ServerPlayer> players) {
++        this.players = players;
++    }
++
++    public void onMove() {
++        this.stale = true;
++    }
++
++    /** After the player was put into the list. */
++    public void onAdd(final ServerPlayer player) {
++        player.playerPositions = this;
++        this.stale = true;
++    }
++
++    /** After the player was taken out of the list. */
++    public void onRemove(final ServerPlayer player) {
++        if (player.playerPositions == this) {
++            player.playerPositions = null;
++        }
++        this.stale = true;
++    }
++
++    /** x, y and z of each player. Only for the thread that ticks the region, and only valid until something moves. */
++    public double[] get() {
++        if (this.stale || this.positions.length != this.players.size() * 3) {
++            this.stale = false; // before the read: a move during the read is seen by the next one
++            this.positions = this.read();
++        } else if (CHECK) {
++            OptCheck.count("playerPositions");
++            final double[] expected = this.read();
++            if (!java.util.Arrays.equals(expected, this.positions)) {
++                OptCheck.fail("playerPositions", "expected " + java.util.Arrays.toString(expected) + " but got " + java.util.Arrays.toString(this.positions));
++            }
++        }
++        return this.positions;
++    }
++
++    private double[] read() {
++        final int size = this.players.size();
++        final double[] positions = this.positions.length == size * 3 && !CHECK ? this.positions : new double[size * 3];
++        for (int i = 0; i < size; i++) {
++            final Vec3 position = this.players.get(i).position();
++            positions[i * 3] = position.x;
++            positions[i * 3 + 1] = position.y;
++            positions[i * 3 + 2] = position.z;
++        }
++        return positions;
++    }
++}
+diff --git a/net/minecraft/server/level/ServerEntityGetter.java b/net/minecraft/server/level/ServerEntityGetter.java
+index 7316c756f1c228eef710219a659c79684d155183..cada51e897c3c79fbaf91a195984a10ea10a809e 100644
+--- a/net/minecraft/server/level/ServerEntityGetter.java
++++ b/net/minecraft/server/level/ServerEntityGetter.java
+@@ -16,15 +16,55 @@ public interface ServerEntityGetter extends EntityGetter {
+     ServerLevel getLevel();
+ 
+     default @Nullable Player getNearestPlayer(final TargetingConditions targetConditions, final LivingEntity source) {
+-        return this.getNearestEntity(this.getLocalPlayers(), targetConditions, source, source.getX(), source.getY(), source.getZ()); // Folia - region threading
++        return this.nearestPlayer(targetConditions, source, source.getX(), source.getY(), source.getZ()); // Player positions
+     }
+ 
+     default @Nullable Player getNearestPlayer(
+         final TargetingConditions targetConditions, final LivingEntity source, final double x, final double y, final double z
+     ) {
+-        return this.getNearestEntity(this.getLocalPlayers(), targetConditions, source, x, y, z); // Folia - region threading
++        return this.nearestPlayer(targetConditions, source, x, y, z); // Player positions
+     }
+ 
++    // Player positions start - players out of range are left out by their position alone
++    private @Nullable Player nearestPlayer(
++        final TargetingConditions targetConditions, final LivingEntity source, final double x, final double y, final double z
++    ) {
++        final double maxDistanceSqr = targetConditions.maxDistanceSqr();
++        final double[] positions = source != null && maxDistanceSqr != Double.POSITIVE_INFINITY && PlayerPositions.ENABLED
++            ? this.getLevel().getCurrentWorldData().playerPositions.get() : null;
++        if (positions == null) {
++            return this.getNearestEntity(this.getLocalPlayers(), targetConditions, source, x, y, z);
++        }
++
++        double best = -1.0;
++        Player result = null;
++        final List<? extends Player> players = this.getLocalPlayers();
++        for (int i = 0, offset = 0; offset < positions.length; i++, offset += 3) {
++            // as in TargetingConditions#test
++            if (source.distanceToSqr(positions[offset], positions[offset + 1], positions[offset + 2]) > maxDistanceSqr) {
++                if (PlayerPositions.CHECK_TARGETS) {
++                    io.papermc.paper.optcheck.OptCheck.count("playerPositions.target");
++                    if (targetConditions.test(this.getLevel(), source, players.get(i))) {
++                        io.papermc.paper.optcheck.OptCheck.fail("playerPositions.target", source + " would have skipped " + players.get(i));
++                    }
++                }
++                continue;
++            }
++
++            final Player player = players.get(i);
++            if (targetConditions.test(this.getLevel(), source, player)) {
++                final double dist = player.distanceToSqr(x, y, z);
++                if (best == -1.0 || dist < best) {
++                    best = dist;
++                    result = player;
++                }
++            }
++        }
++
++        return result;
++    }
++    // Player positions end
++
+     default @Nullable Player getNearestPlayer(final TargetingConditions targetConditions, final double x, final double y, final double z) {
+         return this.getNearestEntity(this.getLocalPlayers(), targetConditions, null, x, y, z); // Folia - region threading
+     }
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index feb1a72f3d2765dacb354f34723ababec458a27e..170c3e8962404544b94605b762a25c8f87d3638f 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -212,6 +212,7 @@ import org.slf4j.Logger;
+ 
+ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer { // Paper - rewrite chunk system
+     private static final Logger LOGGER = LogUtils.getLogger();
++    public @Nullable PlayerPositions playerPositions; // Player positions - those of the region that has this player in its list
+     public long lastSave = System.nanoTime(); // Paper // Folia - threaded regions - changed to nanoTime
+     private static final int NEUTRAL_MOB_DEATH_NOTIFICATION_RADII_XZ = 32;
+     private static final int NEUTRAL_MOB_DEATH_NOTIFICATION_RADII_Y = 10;
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 4f98a11ea96438ab3e9532bcad283986dab1f787..4d3d9ccb4fb17c8aa3708fe34264ea5524229660 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -6220,6 +6220,9 @@ public abstract class Entity
+             synchronized (this.posLock) { // Paper - detailed watchdog information
+             this.position = new Vec3(x, y, z);
+             } // Paper - detailed watchdog information
++            if (this instanceof ServerPlayer serverPlayer && serverPlayer.playerPositions != null) {
++                serverPlayer.playerPositions.onMove(); // Player positions
++            }
+             int fx = Mth.floor(x);
+             int fy = Mth.floor(y);
+             int fz = Mth.floor(z);
+diff --git a/net/minecraft/world/entity/ai/goal/TemptGoal.java b/net/minecraft/world/entity/ai/goal/TemptGoal.java
+index af2bd8a5cf760792a63dfb9c2370360f288beab6..59081b0a7479e2b4864f558ef77dad901d3838f4 100644
+--- a/net/minecraft/world/entity/ai/goal/TemptGoal.java
++++ b/net/minecraft/world/entity/ai/goal/TemptGoal.java
+@@ -45,7 +45,7 @@ public class TemptGoal extends Goal {
+         this.canScare = canScare;
+         this.stopDistance = stopDistance;
+         this.setFlags(EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK));
+-        this.targetingConditions = TEMPT_TARGETING.copy().selector((target, level) -> this.shouldFollow(target));
++        this.targetingConditions = TEMPT_TARGETING.copy().selector((target, level) -> this.shouldFollow(target)).selectorOnlyReads(); // Player positions
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/entity/ai/targeting/TargetingConditions.java b/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
+index bd6d9fdeb468428bdf35e888be141293088228a4..6d9992cd514c7aad9a10a01d6d3e3d08c9b2b301 100644
+--- a/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
++++ b/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
+@@ -33,9 +33,29 @@ public class TargetingConditions {
+         clone.checkLineOfSight = this.checkLineOfSight;
+         clone.testInvisible = this.testInvisible;
+         clone.selector = this.selector;
++        clone.selectorOnlyReads = this.selectorOnlyReads;
+         return clone;
+     }
+ 
++    // Player positions start
++    private boolean selectorOnlyReads;
++
++    /** Promises that it does not matter whether the selector is asked about a target that is out of range. */
++    public TargetingConditions selectorOnlyReads() {
++        this.selectorOnlyReads = true;
++        return this;
++    }
++
++    /** The squared distance above which {@link #test} is false for every target and does nothing else, or infinity. */
++    public double maxDistanceSqr() {
++        if (this.range <= 0.0 || this.selector != null && !this.selectorOnlyReads) {
++            return Double.POSITIVE_INFINITY;
++        }
++        final double max = Math.max(this.range * (this.testInvisible ? net.minecraft.world.item.component.MobVisibility.MAX_VISIBILITY : 1.0), 2.0);
++        return max * max;
++    }
++    // Player positions end
++
+     public TargetingConditions range(final double range) {
+         this.range = range;
+         return this;
+@@ -53,6 +73,7 @@ public class TargetingConditions {
+ 
+     public TargetingConditions selector(final TargetingConditions.@Nullable Selector selector) {
+         this.selector = selector;
++        this.selectorOnlyReads = false;
+         return this;
+     }
+ 
+diff --git a/net/minecraft/world/level/EntityGetter.java b/net/minecraft/world/level/EntityGetter.java
+index 3b6163c75ed84abdd6f8796c7449d4fdd7e29d3f..e6621fee2ed0412d9e7f5935ee258dac62026928 100644
+--- a/net/minecraft/world/level/EntityGetter.java
++++ b/net/minecraft/world/level/EntityGetter.java
+@@ -126,7 +126,9 @@ public interface EntityGetter extends ca.spottedleaf.moonrise.patches.chunk_syst
+ 
+     default @Nullable Player getNearestPlayer(final double x, final double y, final double z, final double range, final @Nullable Predicate<Entity> predicate) {
+         if (EntityGetterOptions.DISTANCE_FIRST && EntitySelector.isPurePlayerFilter(predicate)) {
+-            final Player nearest = EntityGetterOptions.nearestPlayer(this.getLocalPlayers(), x, y, z, range, predicate);
++            final double[] positions = this instanceof net.minecraft.server.level.ServerLevel level && net.minecraft.server.level.PlayerPositions.ENABLED ? level.getCurrentWorldData().playerPositions.get() : null; // Player positions
++            final Player nearest = positions != null ? EntityGetterOptions.nearestPlayer(this.getLocalPlayers(), positions, x, y, z, range, predicate)
++                : EntityGetterOptions.nearestPlayer(this.getLocalPlayers(), x, y, z, range, predicate);
+             if (EntityGetterOptions.CHECK) {
+                 EntityGetterOptions.checkNearestPlayer(this.getLocalPlayers(), x, y, z, range, predicate, nearest);
+             }
+diff --git a/net/minecraft/world/level/EntityGetterOptions.java b/net/minecraft/world/level/EntityGetterOptions.java
+index 816d18bbdf0ec8acb255c005422417417a39b674..08ea9dfc98e6cbeaca8651be28d7c81f64c719e1 100644
+--- a/net/minecraft/world/level/EntityGetterOptions.java
++++ b/net/minecraft/world/level/EntityGetterOptions.java
+@@ -38,6 +38,31 @@ final class EntityGetterOptions {
+         return result;
+     }
+ 
++    // Player positions - the same search on the positions alone, a player is only looked at to filter it
++    static @Nullable Player nearestPlayer(
++        final List<? extends Player> players, final double[] positions, final double x, final double y, final double z, final double range,
++        final @Nullable Predicate<Entity> filter
++    ) {
++        double best = -1.0;
++        Player result = null;
++
++        for (int i = 0, offset = 0; offset < positions.length; i++, offset += 3) {
++            final double xd = positions[offset] - x;
++            final double yd = positions[offset + 1] - y;
++            final double zd = positions[offset + 2] - z;
++            final double dist = xd * xd + yd * yd + zd * zd;
++            if ((range < 0.0 || dist < range * range) && (best == -1.0 || dist < best)) {
++                final Player player = players.get(i);
++                if (filter == null || filter.test(player)) {
++                    best = dist;
++                    result = player;
++                }
++            }
++        }
++
++        return result;
++    }
++
+     static boolean hasNearbyPlayer(
+         final List<? extends Player> players, final double x, final double y, final double z, final double range, final Predicate<Entity> filter
+     ) {

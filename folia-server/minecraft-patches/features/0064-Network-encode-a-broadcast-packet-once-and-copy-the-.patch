@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:42:42 -0500
+Subject: [PATCH] Network: encode a broadcast packet once and copy the bytes
+ for every viewer
+
+Packets of the entity tracker go to every player who sees the entity, and
+each connection encoded, framed and compressed its own copy, with three
+buffers per packet. The first connection that needs a packet now makes the
+bytes, one set per locale and compression threshold, the others copy them,
+and a run of packets is written as one buffer and encrypted at once.
+
+Contents, order and flushes stay the same. Bundles, packets that change the
+protocol or have a finish listener, packets that do not encode or are too
+large, and connections with a foreign outgoing handler or channel take the
+usual way.
+
+-Dopt.sharedFrames.off=true restores the old path,
+-Dopt.sharedFrames.check=true compares every packet of every viewer with
+what the handlers of that connection make of it.
+
+Folia: the frames belong to the tracker run of one region, see the tracker batch. Nothing is shared between regions.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 93f904fe242c175fff23dc6f51cc68c71ad274bc..ff569dbd97e7e028866d105ba29116ad180e1a1d 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -555,6 +555,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
+     public static final class BatchWindow {
+         private final java.util.ArrayList<Connection> connections = new java.util.ArrayList<>();
++        private @Nullable SharedPacket lastShared; // shared frames - the same packet for the next viewer uses the same frames
+ 
+         /** Null if packets are not batched. For {@code RegionizedWorldData#batchWindow}. */
+         public static @Nullable BatchWindow open() {
+@@ -574,7 +575,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     private static final class PacketBatch extends WrappedConsumer {
+-        private final java.util.ArrayList<Packet<?>> packets = new java.util.ArrayList<>(8); // under batchLock until it is closed, then never changed
++        private final java.util.ArrayList<SharedPacket> packets = new java.util.ArrayList<>(8); // under batchLock until it is closed, then never changed
+         private final long number;
+         private volatile boolean closed;
+ 
+@@ -606,7 +607,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                 this.pendingActions.add(batch);
+                 window.connections.add(this);
+             }
+-            batch.packets.add(packet);
++            // shared frames start
++            SharedPacket shared = window.lastShared;
++            if (shared == null || shared.packet != packet) {
++                window.lastShared = shared = new SharedPacket(packet);
++            }
++            batch.packets.add(shared);
++            // shared frames end
+         }
+         return true;
+     }
+@@ -640,10 +647,36 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+     }
+ 
+-    private void writeBatch(final java.util.ArrayList<Packet<?>> packets) {
+-        for (int i = 0, len = packets.size(); i < len; ++i) {
+-            this.doSendPacket(packets.get(i), null, false);
++    private void writeBatch(final java.util.ArrayList<SharedPacket> batch) {
++        // shared frames start - write runs of packets as one buffer, made of bytes that are encoded once for all viewers; see SharedPacket
++        final SharedPacket[] packets = batch.toArray(new SharedPacket[0]);
++        final int len = packets.length;
++        for (int i = 0; i < len; ++i) {
++            if (SharedPacket.ENABLED && len > 1 && this.isConnected()) {
++                try {
++                    // looked up again after a packet that went the usual way, which may have changed the pipeline
++                    final SharedPacket.Pipeline pipeline = SharedPacket.Pipeline.of(this.channel, this.outboundTail);
++                    if (pipeline == null) {
++                        while (i < len) {
++                            this.doSendPacket(packets[i++].packet, null, false);
++                        }
++                        return;
++                    }
++                    i = SharedPacket.write(pipeline, packets, i, len);
++                } catch (final Exception e) {
++                    // as in doSendPacket
++                    LOGGER.error("NetworkException: {}", this.getPlayer(), e);
++                    final Component reason = Component.translatable("disconnect.genericReason", "Internal Exception: " + e.getMessage());
++                    this.send(new ClientboundDisconnectPacket(reason), PacketSendListener.thenRun(() -> this.disconnect(reason)));
++                    return;
++                }
++                if (i == len) {
++                    return;
++                }
++            }
++            this.doSendPacket(packets[i].packet, null, false);
+         }
++        // shared frames end
+     }
+     // Tracker batch end
+ 
+@@ -922,13 +955,17 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         return configureInbound ? HandlerNames.DECODER : HandlerNames.INBOUND_CONFIG;
+     }
+ 
++    private volatile @Nullable Class<?> outboundTail; // shared frames - the first handler of outgoing packets
++
+     public void configurePacketHandler(final ChannelPipeline pipeline) {
+-        pipeline.addLast("hackfix", new ChannelOutboundHandlerAdapter() {
++        final ChannelOutboundHandlerAdapter hackfix = new ChannelOutboundHandlerAdapter() { // shared frames - name it
+             @Override
+             public void write(final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise) throws Exception {
+                 super.write(ctx, msg, promise);
+             }
+-        }).addLast(HandlerNames.PACKET_HANDLER, this);
++        }; // shared frames
++        this.outboundTail = hackfix.getClass(); // shared frames
++        pipeline.addLast("hackfix", hackfix).addLast(HandlerNames.PACKET_HANDLER, this); // shared frames
+     }
+ 
+     public static void configureSerialization(
+@@ -1144,8 +1181,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                 }
+                 // Tracker batch start
+                 if (consumer instanceof PacketBatch batch) {
+-                    for (final Packet<?> packet : batch.packets) {
+-                        queuedPackets.add(new PacketSendAction(packet, null, false));
++                    for (final SharedPacket shared : batch.packets) { // shared frames
++                        queuedPackets.add(new PacketSendAction(shared.packet, null, false)); // shared frames
+                     }
+                 }
+                 // Tracker batch end
+diff --git a/net/minecraft/network/PacketEncoder.java b/net/minecraft/network/PacketEncoder.java
+index 27316db9eb78660c6f54e1d1ea4dc7d584c7bb55..c642bc5f26acd0b13f707c47b91e1c09e0e32271 100644
+--- a/net/minecraft/network/PacketEncoder.java
++++ b/net/minecraft/network/PacketEncoder.java
+@@ -56,6 +56,30 @@ public class PacketEncoder<T extends PacketListener> extends MessageToByteEncode
+         }
+     }
+ 
++    // shared frames start - see SharedPacket
++    final boolean isPlay() {
++        return this.protocolInfo.id() == ConnectionProtocol.PLAY;
++    }
++
++    /** Someone wants to hear about every single packet. */
++    static boolean isObserved() {
++        return LOGGER.isDebugEnabled() || JvmProfiler.INSTANCE.isRunning();
++    }
++
++    /** The encoding alone. False if {@link #encode} has more to do than that, which then has to run. */
++    @SuppressWarnings("unchecked")
++    final boolean encodeShared(final io.netty.channel.Channel channel, final Packet<?> packet, final ByteBuf output) {
++        ADVENTURE_LOCALE.set(channel.attr(io.papermc.paper.adventure.PaperAdventure.LOCALE_ATTRIBUTE).get());
++        this.protocolInfo.codec().encode(output, (Packet<T>)packet);
++        return output.readableBytes() <= (packet.hasLargePacketFallback() ? MAX_FINAL_PACKET_SIZE : MAX_PACKET_SIZE);
++    }
++
++    @SuppressWarnings("unchecked")
++    final void encodeUnchecked(final ChannelHandlerContext ctx, final Packet<?> packet, final ByteBuf output) throws Exception {
++        this.encode(ctx, (Packet<T>)packet, output);
++    }
++    // shared frames end
++
+     // Paper start
+     // packet size is encoded into 3-byte varint
+     private static final int MAX_FINAL_PACKET_SIZE = (1 << 21) - 1;
+diff --git a/net/minecraft/network/SharedPacket.java b/net/minecraft/network/SharedPacket.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..026db99aa7889504f0278923cc1a80b139a5ecfc
+--- /dev/null
++++ b/net/minecraft/network/SharedPacket.java
+@@ -0,0 +1,277 @@
++package net.minecraft.network;
++
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.ByteBufUtil;
++import io.netty.channel.Channel;
++import io.netty.channel.ChannelHandler;
++import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.ChannelInboundHandler;
++import io.netty.channel.ChannelOutboundHandler;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
++import net.minecraft.network.protocol.Packet;
++import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
++import net.minecraft.network.protocol.game.ClientboundAnimatePacket;
++import net.minecraft.network.protocol.game.ClientboundBundlePacket;
++import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
++import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
++import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
++import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
++import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
++import net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket;
++import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * A packet in the batches of one or more connections (see Connection.BatchWindow), with its finished bytes: length prefix, compression header and
++ * the encoded, possibly compressed, packet. The first connection that needs the bytes makes them, on its event loop and with its own handlers; every
++ * other connection copies them. What a connection adds to the encoding is its locale (server side translations) and its compression threshold, so
++ * there is one frame for each of these. Encryption differs for every connection and is applied to the copy.
++ * <p>
++ * The frames are plain arrays, so there is nothing to release and no buffer is shared between connections.
++ * <p>
++ * Folia: an object belongs to the tracker run of one region, which gives it to its viewers. Their event loops are several threads; they make and
++ * find the frames under the lock of the object, and a finished frame never changes. Nothing is shared between regions.
++ */
++final class SharedPacket {
++    static final boolean ENABLED = !Boolean.getBoolean("opt.sharedFrames.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.sharedFrames.check");
++    private static final int MAX_FRAME_LENGTH = (1 << 21) - 1; // what fits the length prefix
++    private static final int MAX_BUFFER = 1 << 17;
++    // no text and no items in these: the bytes are the same for every locale
++    private static final Set<Class<?>> WITHOUT_LOCALE = Set.of(
++        ClientboundMoveEntityPacket.Pos.class, ClientboundMoveEntityPacket.PosRot.class, ClientboundMoveEntityPacket.Rot.class,
++        ClientboundEntityPositionSyncPacket.class, ClientboundRotateHeadPacket.class, ClientboundSetEntityMotionPacket.class,
++        ClientboundAnimatePacket.class, ClientboundEntityEventPacket.class, ClientboundAddEntityPacket.class,
++        ClientboundUpdateAttributesPacket.class, ClientboundTrackedWaypointPacket.class
++    );
++
++    final Packet<?> packet;
++    private final boolean hasLocale;
++    private volatile @Nullable Frame frames;
++
++    SharedPacket(final Packet<?> packet) {
++        this.packet = packet;
++        this.hasLocale = !WITHOUT_LOCALE.contains(packet.getClass());
++    }
++
++    /** Without bytes: the packet has to be written the usual way (it does not encode, is too large, or changes the pipeline). */
++    private record Frame(@Nullable Locale locale, int threshold, byte @Nullable [] bytes, @Nullable Frame next) {
++    }
++
++    private static @Nullable Frame find(@Nullable Frame frame, final @Nullable Locale locale, final int threshold) {
++        while (frame != null) {
++            if (frame.threshold == threshold && (frame.locale == locale || locale != null && locale.equals(frame.locale))) {
++                return frame;
++            }
++            frame = frame.next;
++        }
++        return null;
++    }
++
++    private byte @Nullable [] frame(final Pipeline pipeline) {
++        final Locale locale = this.hasLocale ? pipeline.locale : null;
++        Frame frame = find(this.frames, locale, pipeline.threshold);
++        if (frame == null) {
++            synchronized (this) {
++                frame = find(this.frames, locale, pipeline.threshold);
++                if (frame == null) {
++                    frame = new Frame(locale, pipeline.threshold, this.encode(pipeline), this.frames);
++                    this.frames = frame;
++                }
++            }
++        }
++        return frame.bytes;
++    }
++
++    private byte @Nullable [] encode(final Pipeline pipeline) {
++        if (this.packet instanceof ClientboundBundlePacket || this.packet.isTerminal() || this.packet.hasFinishListener()) {
++            return null;
++        }
++        final ChannelHandlerContext ctx = pipeline.prependerContext;
++        ByteBuf body = ctx.alloc().heapBuffer();
++        ByteBuf compressed = null;
++        try {
++            if (!pipeline.encoder.encodeShared(ctx.channel(), this.packet, body)) {
++                return null;
++            }
++            ByteBuf content = body;
++            if (pipeline.compressor != null) {
++                compressed = pipeline.compressor.allocateBuffer(pipeline.compressorContext, body, true);
++                pipeline.compressor.encode(pipeline.compressorContext, body, compressed);
++                content = compressed;
++            }
++            final int length = content.readableBytes();
++            if (length > MAX_FRAME_LENGTH) {
++                return null;
++            }
++            final int header = VarInt.getByteSize(length);
++            final byte[] bytes = new byte[header + length];
++            for (int i = 0, left = length; i < header; ++i, left >>>= 7) {
++                bytes[i] = (byte)(i + 1 < header ? left & 127 | 128 : left);
++            }
++            content.getBytes(content.readerIndex(), bytes, header, length);
++            return bytes;
++        } catch (final Throwable throwable) {
++            return null; // the usual way reports it, for every connection
++        } finally {
++            body.release();
++            if (compressed != null) {
++                compressed.release();
++            }
++        }
++    }
++
++    /**
++     * The handlers of a connection in the play phase, when every packet passes only the ones the server itself installs. Null when a plugin added,
++     * removed or replaced a handler that sees outgoing packets or bytes, or replaced the channel: its packets are then written one by one.
++     */
++    record Pipeline(
++        ChannelHandlerContext prependerContext,
++        @Nullable ChannelHandlerContext compressorContext,
++        @Nullable CompressionEncoder compressor,
++        PacketEncoder<?> encoder,
++        int threshold,
++        @Nullable Locale locale
++    ) {
++        static @Nullable Pipeline of(final Channel channel, final Class<?> tailHandler) {
++            if (!channel.getClass().getName().startsWith("io.netty.channel.") || PacketEncoder.isObserved()) {
++                return null;
++            }
++            CompressionEncoder compressor = null;
++            PacketEncoder<?> encoder = null;
++            Varint21LengthFieldPrepender prepender = null;
++            // outgoing data passes the handlers from the last to the first; each one has its place
++            int stage = 0;
++            for (final Map.Entry<String, ChannelHandler> entry : channel.pipeline()) {
++                final ChannelHandler handler = entry.getValue();
++                if (!(handler instanceof ChannelOutboundHandler)) {
++                    if (handler instanceof ChannelInboundHandler) {
++                        continue; // never sees outgoing data
++                    }
++                    return null;
++                }
++                final Class<?> type = handler.getClass();
++                final int place;
++                if (type == io.netty.handler.flush.FlushConsolidationHandler.class || type == io.netty.handler.timeout.ReadTimeoutHandler.class
++                    || type == io.netty.handler.flow.FlowControlHandler.class) { // these pass outgoing data on as it is
++                    place = 0;
++                } else if (type == CipherEncoder.class) {
++                    place = 1;
++                } else if (type == Varint21LengthFieldPrepender.class) {
++                    place = 2;
++                    prepender = (Varint21LengthFieldPrepender)handler;
++                } else if (type == CompressionEncoder.class) {
++                    place = 3;
++                    compressor = (CompressionEncoder)handler;
++                } else if (type == PacketEncoder.class) {
++                    place = 4;
++                    encoder = (PacketEncoder<?>)handler;
++                } else if (type == PacketBundleUnpacker.class) {
++                    place = 5;
++                } else if (type == tailHandler) {
++                    place = 6;
++                } else {
++                    return null;
++                }
++                if (place == 0 ? stage != 0 : place <= stage) {
++                    return null;
++                }
++                stage = place;
++            }
++            if (prepender == null || encoder == null || stage != 6 || !encoder.isPlay()) {
++                return null;
++            }
++            final ChannelHandlerContext prependerContext = channel.pipeline().context(prepender);
++            final ChannelHandlerContext compressorContext = compressor == null ? null : channel.pipeline().context(compressor);
++            if (prependerContext == null || !prependerContext.executor().inEventLoop() || compressor != null && compressorContext == null) {
++                return null;
++            }
++            return new Pipeline(
++                prependerContext, compressorContext, compressor, encoder, compressor == null ? -1 : compressor.getThreshold(),
++                channel.attr(io.papermc.paper.adventure.PaperAdventure.LOCALE_ATTRIBUTE).get()
++            );
++        }
++    }
++
++    /**
++     * Writes the packets from the given index on, as few buffers, up to the first one that has to be written the usual way.
++     *
++     * @return the index of that packet, or the number of packets
++     */
++    static int write(final Pipeline pipeline, final SharedPacket[] packets, final int from, final int to) {
++        final byte[][] frames = new byte[to - from][];
++        int count = 0;
++        while (count < frames.length) {
++            final byte[] frame = packets[from + count].frame(pipeline);
++            if (frame == null) {
++                break;
++            }
++            frames[count++] = frame;
++        }
++
++        final ChannelHandlerContext ctx = pipeline.prependerContext;
++        for (int i = 0; i < count;) {
++            int size = frames[i].length;
++            int end = i + 1;
++            while (end < count && size + frames[end].length <= MAX_BUFFER) {
++                size += frames[end++].length;
++            }
++            final ByteBuf buffer = ctx.alloc().ioBuffer(size);
++            try {
++                for (int j = i; j < end; ++j) {
++                    buffer.writeBytes(frames[j]);
++                }
++                if (CHECK) {
++                    check(pipeline, packets, from + i, from + end, buffer);
++                }
++            } catch (final Throwable throwable) {
++                buffer.release();
++                throw throwable;
++            }
++            ctx.write(buffer, ctx.voidPromise());
++            i = end;
++        }
++        return from + count;
++    }
++
++    // -Dopt.sharedFrames.check=true: what the handlers of this connection make of the same packets, one by one
++    private static void check(final Pipeline pipeline, final SharedPacket[] packets, final int from, final int to, final ByteBuf actual) {
++        final ChannelHandlerContext ctx = pipeline.prependerContext;
++        int index = actual.readerIndex();
++        for (int i = from; i < to; ++i) {
++            final Packet<?> packet = packets[i].packet;
++            final ByteBuf body = ctx.alloc().ioBuffer();
++            ByteBuf compressed = null;
++            final ByteBuf expected = ctx.alloc().ioBuffer();
++            try {
++                pipeline.encoder.encodeUnchecked(ctx, packet, body);
++                if (pipeline.compressor != null) {
++                    compressed = pipeline.compressor.allocateBuffer(pipeline.compressorContext, body, true); // the native code needs its kind of buffer
++                    pipeline.compressor.encode(pipeline.compressorContext, body, compressed);
++                }
++                ((Varint21LengthFieldPrepender)ctx.handler()).encode(ctx, compressed == null ? body : compressed, expected);
++                io.papermc.paper.optcheck.OptCheck.count("sharedFrames");
++                final int length = expected.readableBytes();
++                if (index + length > actual.writerIndex() || !ByteBufUtil.equals(expected, expected.readerIndex(), actual, index, length)) {
++                    io.papermc.paper.optcheck.OptCheck.fail("sharedFrames", packet + " in locale " + pipeline.locale);
++                }
++                index += length;
++            } catch (final RuntimeException exception) {
++                throw exception;
++            } catch (final Exception exception) {
++                throw new RuntimeException(exception);
++            } finally {
++                body.release();
++                expected.release();
++                if (compressed != null) {
++                    compressed.release();
++                }
++            }
++        }
++        if (index != actual.writerIndex()) {
++            io.papermc.paper.optcheck.OptCheck.fail("sharedFrames", "extra bytes");
++        }
++    }
++}

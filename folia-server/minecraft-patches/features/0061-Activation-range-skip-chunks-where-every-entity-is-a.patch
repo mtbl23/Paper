@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:50:00 -0500
+Subject: [PATCH] Activation range: skip chunks where every entity is active
+ already
+
+Each player searched the entities around for itself, so a crowd searched
+the same chunks once per player. A chunk is left out for the rest of the
+tick when all of its entities are active.
+
+-Dopt.crowdActivation.off=true restores the old path,
+-Dopt.crowdActivation.check=true compares the result for every entity.
+
+Folia: only chunks of the region itself, and one run number per region and tick, unique on the server, so that a chunk that changes its region is never taken for done.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index 5b7ed8e5067683143c99473a126e17baa531903c..f7577652ed8e71fd362f1c6600094a6887339b77 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -327,6 +327,57 @@ public final class ChunkEntitySlices {
+         this.allEntities.getEntities(except, box, into, predicate);
+     }
+ 
++    // Crowd activation start - see ActivationRange#activateEntities
++    private long allActiveRun = -1L;
++
++    /**
++     * Activates the entities in range of a player; does nothing once every entity of this chunk is active in this run. A run has a number of its
++     * own among all regions and worlds, so what another region noted before this chunk came to the present one means nothing here.
++     */
++    public void activateEntities(final AABB box, final AABB[] bbByType, final long run, final long tick, final boolean tickMarkers) {
++        if (this.allActiveRun == run) {
++            return;
++        }
++        // Folia: entities of other regions are left alone, as is the mark above
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, this.chunkX, this.chunkZ)) {
++            return;
++        }
++
++        // as in getEntities
++        final int min = Mth.clamp(Mth.floor(box.minY - 4.0) >> 4, this.minSection, this.maxSection);
++        final int max = Mth.clamp(Mth.floor(box.maxY + 0.0) >> 4, this.minSection, this.maxSection);
++        boolean allActive = min == this.minSection && max == this.maxSection;
++        final BasicEntityList<Entity>[] entitiesBySection = this.allEntities.entitiesBySection;
++
++        for (int section = min; section <= max; ++section) {
++            final BasicEntityList<Entity> list = entitiesBySection[section - this.minSection];
++
++            if (list == null) {
++                continue;
++            }
++
++            final Entity[] storage = list.storage;
++
++            for (int i = 0, len = Math.min(storage.length, list.size()); i < len; ++i) {
++                final Entity entity = storage[i];
++
++                if (entity == null || tick <= entity.activatedTick) {
++                    continue;
++                }
++
++                if (entity.getBoundingBox().intersects(box) && (tickMarkers || !(entity instanceof net.minecraft.world.entity.Marker))) {
++                    io.papermc.paper.entity.activation.ActivationRange.activateEntity(entity, bbByType);
++                }
++                allActive &= tick <= entity.activatedTick;
++            }
++        }
++
++        if (allActive) {
++            this.allActiveRun = run;
++        }
++    }
++    // Crowd activation end
++
+ 
+     public boolean getEntities(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate,
+                                final int maxCount) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index ff6d0b83db376e7cfe0d2a5e61270b76a4c73c49..e03e31cdd423d73701d48ee3ec6109ea85c6bb4f 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -620,6 +620,47 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+         }
+     }
+ 
++    // Crowd activation start - the chunks of getEntities
++    public void activateEntities(final AABB box, final AABB[] bbByType, final long run, final long tick, final boolean tickMarkers) {
++        final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxChunkZ = (Mth.floor(box.maxZ) + 2) >> 4;
++
++        final int minRegionX = minChunkX >> REGION_SHIFT;
++        final int minRegionZ = minChunkZ >> REGION_SHIFT;
++        final int maxRegionX = maxChunkX >> REGION_SHIFT;
++        final int maxRegionZ = maxChunkZ >> REGION_SHIFT;
++
++        for (int currRegionZ = minRegionZ; currRegionZ <= maxRegionZ; ++currRegionZ) {
++            final int minZ = currRegionZ == minRegionZ ? minChunkZ & REGION_MASK : 0;
++            final int maxZ = currRegionZ == maxRegionZ ? maxChunkZ & REGION_MASK : REGION_MASK;
++
++            for (int currRegionX = minRegionX; currRegionX <= maxRegionX; ++currRegionX) {
++                final ChunkSlicesRegion region = this.getRegion(currRegionX, currRegionZ);
++
++                if (region == null) {
++                    continue;
++                }
++
++                final int minX = currRegionX == minRegionX ? minChunkX & REGION_MASK : 0;
++                final int maxX = currRegionX == maxRegionX ? maxChunkX & REGION_MASK : REGION_MASK;
++
++                for (int currZ = minZ; currZ <= maxZ; ++currZ) {
++                    for (int currX = minX; currX <= maxX; ++currX) {
++                        final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                            continue;
++                        }
++
++                        chunk.activateEntities(box, bbByType, run, tick, tickMarkers);
++                    }
++                }
++            }
++        }
++    }
++    // Crowd activation end
++
+     public void getHardCollidingEntities(final Entity except, final AABB box, final List<Entity> into, final Predicate<? super Entity> predicate) {
+         final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
+         final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
+diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
+index b4f9f41a56bbc40e90217c0344c070ebdd08c119..2d1fe3d1c9270d22197efa215e744dc3e40e23c0 100644
+--- a/io/papermc/paper/entity/activation/ActivationRange.java
++++ b/io/papermc/paper/entity/activation/ActivationRange.java
+@@ -144,6 +144,10 @@ public final class ActivationRange {
+         maxRange = Math.max(maxRange, villagerActivationRange);
+         maxRange = Math.min((world.spigotConfig.simulationDistance << 4) - 8, maxRange);
+ 
++        // Crowd activation start
++        final java.util.IdentityHashMap<Entity, Long> expected = CROWD && CROWD_CHECK ? expectedActivation(world, maxRange) : null;
++        final long run = CROWD ? ACTIVATION_RUNS.incrementAndGet() : 0L;
++        // Crowd activation end
+         for (final Player player : world.getLocalPlayers()) { // Folia - region threading
+             player.activatedTick = io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick(); // Folia - region threading
+             if (world.spigotConfig.ignoreSpectatorActivation && player.isSpectator()) {
+@@ -161,6 +165,14 @@ public final class ActivationRange {
+             bbByType[ActivationType.FLYING_MONSTER.ordinal()] = player.getBoundingBox().inflate(flyingActivationRange, worldHeight, flyingActivationRange); // Folia - threaded regions
+             bbByType[ActivationType.VILLAGER.ordinal()] = player.getBoundingBox().inflate(villagerActivationRange, worldHeight, villagerActivationRange); // Folia - threaded regions
+ 
++            // Crowd activation start - every player searches the same chunks when they stand together: stop looking at those that are all active
++            if (CROWD) {
++                ((net.minecraft.server.level.ServerLevel)world).moonrise$getEntityLookup().activateEntities(
++                    maxBB, bbByType, run, io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick(), world.paperConfig().entities.markers.tick
++                );
++                continue;
++            }
++            // Crowd activation end
+             final java.util.List<Entity> entities = new java.util.ArrayList<>();  // Folia - region ticking - bypass getEntities thread check, we perform a check on the entities later
+             ((net.minecraft.server.level.ServerLevel)world).moonrise$getEntityLookup().getEntities((Entity)null, maxBB, entities, null); // Folia - region ticking - bypass getEntities thread check, we perform a check on the entities later
+             final boolean tickMarkers = world.paperConfig().entities.markers.tick;
+@@ -177,14 +189,73 @@ public final class ActivationRange {
+                 ActivationRange.activateEntity(entity, bbByType); // Folia - threaded regions
+             }
+         }
++        // Crowd activation start
++        if (expected != null) {
++            verifyActivation(expected);
++        }
++        // Crowd activation end
++    }
++
++    // Crowd activation start
++    private static final boolean CROWD = !Boolean.getBoolean("opt.crowdActivation.off");
++    private static final boolean CROWD_CHECK = Boolean.getBoolean("opt.crowdActivation.check");
++    private static final java.util.concurrent.atomic.AtomicLong ACTIVATION_RUNS = new java.util.concurrent.atomic.AtomicLong(); // one number per region and tick
++
++    // -Dopt.crowdActivation.check=true: what the search per player activates, computed first and undone again; compared by verifyActivation
++    private static java.util.IdentityHashMap<Entity, Long> expectedActivation(final Level world, final int maxRange) {
++        final java.util.IdentityHashMap<Entity, Long> before = new java.util.IdentityHashMap<>();
++        final java.util.IdentityHashMap<Entity, Long> expected = new java.util.IdentityHashMap<>();
++        final SpigotWorldConfig config = world.spigotConfig;
++        for (final Player player : world.getLocalPlayers()) {
++            if (config.ignoreSpectatorActivation && player.isSpectator()) {
++                continue;
++            }
++            final int worldHeight = world.getHeight();
++            final AABB maxBB = player.getBoundingBox().inflate(maxRange, worldHeight, maxRange);
++            final AABB[] bbByType = new AABB[ActivationType.values().length];
++            bbByType[ActivationType.MISC.ordinal()] = player.getBoundingBox().inflate(config.miscActivationRange, worldHeight, config.miscActivationRange);
++            bbByType[ActivationType.RAIDER.ordinal()] = player.getBoundingBox().inflate(config.raiderActivationRange, worldHeight, config.raiderActivationRange);
++            bbByType[ActivationType.ANIMAL.ordinal()] = player.getBoundingBox().inflate(config.animalActivationRange, worldHeight, config.animalActivationRange);
++            bbByType[ActivationType.MONSTER.ordinal()] = player.getBoundingBox().inflate(config.monsterActivationRange, worldHeight, config.monsterActivationRange);
++            bbByType[ActivationType.WATER.ordinal()] = player.getBoundingBox().inflate(config.waterActivationRange, worldHeight, config.waterActivationRange);
++            bbByType[ActivationType.FLYING_MONSTER.ordinal()] = player.getBoundingBox().inflate(config.flyingMonsterActivationRange, worldHeight, config.flyingMonsterActivationRange);
++            bbByType[ActivationType.VILLAGER.ordinal()] = player.getBoundingBox().inflate(config.villagerActivationRange, worldHeight, config.villagerActivationRange);
++            final java.util.List<Entity> entities = new java.util.ArrayList<>();
++            ((net.minecraft.server.level.ServerLevel)world).moonrise$getEntityLookup().getEntities((Entity)null, maxBB, entities, null);
++            for (final Entity entity : entities) {
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
++                    continue;
++                }
++                before.putIfAbsent(entity, entity.activatedTick);
++                if (world.paperConfig().entities.markers.tick || !(entity instanceof Marker)) {
++                    ActivationRange.activateEntity(entity, bbByType);
++                }
++            }
++        }
++        before.forEach((entity, tick) -> {
++            expected.put(entity, entity.activatedTick);
++            entity.activatedTick = tick;
++        });
++        return expected;
++    }
++
++    private static void verifyActivation(final java.util.IdentityHashMap<Entity, Long> expected) {
++        expected.forEach((entity, tick) -> {
++            io.papermc.paper.optcheck.OptCheck.count("crowdActivation");
++            // players are set by the loop itself
++            if (!(entity instanceof Player) && entity.activatedTick != tick) {
++                io.papermc.paper.optcheck.OptCheck.fail("crowdActivation", entity + " expected " + tick + " but got " + entity.activatedTick);
++            }
++        });
+     }
++    // Crowd activation end
+ 
+     /**
+      * Tries to activate an entity.
+      *
+      * @param entity
+      */
+-    private static void activateEntity(final Entity entity, final AABB[] bbByType) { // Folia - threaded regions
++    public static void activateEntity(final Entity entity, final AABB[] bbByType) { // Folia - threaded regions
+         if (io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick() > entity.activatedTick) { // Folia - threaded regions
+             if (entity.defaultActivationState) {
+                 entity.activatedTick = io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick(); // Folia - threaded regions

@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:25:28 -0500
+Subject: [PATCH] Entities: test the distance before the filter in player
+ searches
+
+Only for the filters that have no side effects, others keep the original order.
+Kill switch: -Dopt.nearestPlayer.off=true
+
+Folia: over the players of the region.
+
+diff --git a/net/minecraft/world/entity/EntitySelector.java b/net/minecraft/world/entity/EntitySelector.java
+index a3c13e421768f5e1a703b5b1167fa1c912b6f126..ee4f3a8ef7671069ef08a0fde622858cf560a585 100644
+--- a/net/minecraft/world/entity/EntitySelector.java
++++ b/net/minecraft/world/entity/EntitySelector.java
+@@ -34,6 +34,11 @@ public final class EntitySelector {
+     };
+     // Paper end - Affects Spawning API
+ 
++    /** True for the player filters that only read state, so it does not matter how often or in which order they are tested. */
++    public static boolean isPurePlayerFilter(final @org.jspecify.annotations.Nullable Predicate<Entity> predicate) {
++        return predicate == null || predicate == NO_SPECTATORS || predicate == PLAYER_AFFECTS_SPAWNING || predicate == NO_CREATIVE_OR_SPECTATOR;
++    }
++
+     private EntitySelector() {
+     }
+ 
+diff --git a/net/minecraft/world/level/EntityGetter.java b/net/minecraft/world/level/EntityGetter.java
+index f3f26db1c7fe6879dedeee470f25a226b32299ef..3b6163c75ed84abdd6f8796c7449d4fdd7e29d3f 100644
+--- a/net/minecraft/world/level/EntityGetter.java
++++ b/net/minecraft/world/level/EntityGetter.java
+@@ -125,6 +125,13 @@ public interface EntityGetter extends ca.spottedleaf.moonrise.patches.chunk_syst
+     // Paper end - Affects Spawning API
+ 
+     default @Nullable Player getNearestPlayer(final double x, final double y, final double z, final double range, final @Nullable Predicate<Entity> predicate) {
++        if (EntityGetterOptions.DISTANCE_FIRST && EntitySelector.isPurePlayerFilter(predicate)) {
++            final Player nearest = EntityGetterOptions.nearestPlayer(this.getLocalPlayers(), x, y, z, range, predicate);
++            if (EntityGetterOptions.CHECK) {
++                EntityGetterOptions.checkNearestPlayer(this.getLocalPlayers(), x, y, z, range, predicate, nearest);
++            }
++            return nearest;
++        }
+         double best = -1.0;
+         Player result = null;
+ 
+@@ -175,6 +182,9 @@ public interface EntityGetter extends ca.spottedleaf.moonrise.patches.chunk_syst
+     }
+ 
+     default boolean hasNearbyAlivePlayerThatAffectsSpawning(double x, double y, double z, double range) {
++        if (EntityGetterOptions.DISTANCE_FIRST) {
++            return EntityGetterOptions.hasNearbyPlayer(this.getLocalPlayers(), x, y, z, range, EntitySelector.PLAYER_AFFECTS_SPAWNING);
++        }
+         for (Player player : this.getLocalPlayers()) { // Folia - region threading
+             if (EntitySelector.PLAYER_AFFECTS_SPAWNING.test(player)) { // combines NO_SPECTATORS and LIVING_ENTITY_STILL_ALIVE with an "affects spawning" check
+                 double playerDist = player.distanceToSqr(x, y, z);
+@@ -188,6 +198,9 @@ public interface EntityGetter extends ca.spottedleaf.moonrise.patches.chunk_syst
+     // Paper end - Affects Spawning API
+ 
+     default boolean hasNearbyAlivePlayer(final double x, final double y, final double z, final double range) {
++        if (EntityGetterOptions.DISTANCE_FIRST) {
++            return EntityGetterOptions.hasNearbyPlayer(this.getLocalPlayers(), x, y, z, range, EntityGetterOptions.ALIVE_NON_SPECTATOR);
++        }
+         for (Player player : this.getLocalPlayers()) { // Folia - region threading
+             if (EntitySelector.NO_SPECTATORS.test(player) && EntitySelector.LIVING_ENTITY_STILL_ALIVE.test(player)) {
+                 double playerDist = player.distanceToSqr(x, y, z);
+diff --git a/net/minecraft/world/level/EntityGetterOptions.java b/net/minecraft/world/level/EntityGetterOptions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..816d18bbdf0ec8acb255c005422417417a39b674
+--- /dev/null
++++ b/net/minecraft/world/level/EntityGetterOptions.java
+@@ -0,0 +1,92 @@
++package net.minecraft.world.level;
++
++import java.util.List;
++import java.util.function.Predicate;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.EntitySelector;
++import net.minecraft.world.entity.player.Player;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Player searches of {@link EntityGetter} that test the distance before the filter. Only for filters without side effects: the
++ * filter then runs for the players that can still change the result, and the result is the same (the first of equal distances wins).
++ */
++final class EntityGetterOptions {
++    static final boolean DISTANCE_FIRST = !Boolean.getBoolean("opt.nearestPlayer.off");
++    static final boolean CHECK = Boolean.getBoolean("opt.nearestPlayer.check");
++    static final Predicate<Entity> ALIVE_NON_SPECTATOR = entity -> EntitySelector.NO_SPECTATORS.test(entity)
++        && EntitySelector.LIVING_ENTITY_STILL_ALIVE.test(entity);
++
++    private EntityGetterOptions() {
++    }
++
++    static @Nullable Player nearestPlayer(
++        final List<? extends Player> players, final double x, final double y, final double z, final double range, final @Nullable Predicate<Entity> filter
++    ) {
++        double best = -1.0;
++        Player result = null;
++
++        for (int i = 0, size = players.size(); i < size; i++) {
++            final Player player = players.get(i);
++            final double dist = player.distanceToSqr(x, y, z);
++            if ((range < 0.0 || dist < range * range) && (best == -1.0 || dist < best) && (filter == null || filter.test(player))) {
++                best = dist;
++                result = player;
++            }
++        }
++
++        return result;
++    }
++
++    static boolean hasNearbyPlayer(
++        final List<? extends Player> players, final double x, final double y, final double z, final double range, final Predicate<Entity> filter
++    ) {
++        boolean result = false;
++        for (int i = 0, size = players.size(); i < size; i++) {
++            final Player player = players.get(i);
++            if ((range < 0.0 || player.distanceToSqr(x, y, z) < range * range) && filter.test(player)) {
++                result = true;
++                break;
++            }
++        }
++
++        if (CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("nearestPlayer.any." + result);
++            boolean expected = false;
++            for (final Player player : players) {
++                expected |= filter.test(player) && (range < 0.0 || player.distanceToSqr(x, y, z) < range * range);
++            }
++            if (expected != result) {
++                io.papermc.paper.optcheck.OptCheck.fail("nearestPlayer.any", "expected " + expected);
++            }
++        }
++        return result;
++    }
++
++    // The original loop: filter first
++    static void checkNearestPlayer(
++        final List<? extends Player> players,
++        final double x,
++        final double y,
++        final double z,
++        final double range,
++        final @Nullable Predicate<Entity> filter,
++        final @Nullable Player actual
++    ) {
++        io.papermc.paper.optcheck.OptCheck.count("nearestPlayer.nearest." + (actual == null ? "none" : "found"));
++        double best = -1.0;
++        Player expected = null;
++        for (final Player player : players) {
++            if (filter == null || filter.test(player)) {
++                final double dist = player.distanceToSqr(x, y, z);
++                if ((range < 0.0 || dist < range * range) && (best == -1.0 || dist < best)) {
++                    best = dist;
++                    expected = player;
++                }
++            }
++        }
++        if (expected != actual) {
++            io.papermc.paper.optcheck.OptCheck.fail("nearestPlayer.nearest", "expected " + expected + " but got " + actual);
++        }
++    }
++}
