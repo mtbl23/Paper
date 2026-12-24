@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:24:03 -0500
+Subject: [PATCH] Random ticks: skip sections without randomly ticking blocks
+ by a per-chunk mask
+
+The sections report changes of their counter themselves, so direct section edits are covered, and the section array is compared with the
+sections seen last, so replaced sections are covered as well. The random number draws and their order do not change.
+
+-Dopt.randomTickSections.off=true restores the walk over every section, -Dopt.randomTickSections.check=true verifies every skipped one.
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index a4d3e9b24dbf0366c88ac24af1dbab59daf09994..f04d0271908c4fbb5a13f94886bf5643ad1491cf 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -973,6 +973,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     // Paper start - optimise random ticking
+     private final ca.spottedleaf.moonrise.common.util.SimpleThreadUnsafeRandom simpleRandom = new ca.spottedleaf.moonrise.common.util.SimpleThreadUnsafeRandom(net.minecraft.world.level.levelgen.RandomSupport.generateUniqueSeed());
+ 
++    private static final boolean RANDOM_TICK_SECTIONS = !Boolean.getBoolean("opt.randomTickSections.off");
++
+     private void optimiseRandomTick(final LevelChunk chunk, final int tickSpeed) {
+         final LevelChunkSection[] sections = chunk.getSections();
+         final int minSection = ca.spottedleaf.moonrise.common.util.WorldUtil.getMinSection((ServerLevel)(Object)this);
+@@ -983,7 +985,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         final int offsetX = cpos.x() << 4;
+         final int offsetZ = cpos.z() << 4;
+ 
+-        for (int sectionIndex = 0, sectionsLen = sections.length; sectionIndex < sectionsLen; sectionIndex++) {
++        // Random tick sections: the next section is looked up after the previous one ticked, which may have changed the sections above it
++        final net.minecraft.world.level.chunk.RandomTickSections tickSections = RANDOM_TICK_SECTIONS ? chunk.getRandomTickSections() : null;
++        for (int sectionIndex = tickSections != null ? tickSections.next(0) : 0, sectionsLen = sections.length;
++             sectionIndex < sectionsLen;
++             sectionIndex = tickSections != null ? tickSections.next(sectionIndex + 1) : sectionIndex + 1) {
+             final int offsetY = (sectionIndex + minSection) << 4;
+             final LevelChunkSection section = sections[sectionIndex];
+             final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> states = section.getStates();
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index c936aa3d5bb3f60df8fe894290bf01b3ff1a1f95..8498105e0ee9024509bc23550660ab66b0c449f1 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -85,6 +85,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+     };
+     private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel = Maps.newHashMap();
++    private @Nullable RandomTickSections randomTickSections; // Random tick sections: created on the first random tick
+     private boolean loaded;
+     private final ServerLevel level; // CraftBukkit - type
+     private @Nullable Supplier<FullChunkStatus> fullStatus;
+@@ -890,6 +891,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         this.fullStatus = fullStatus;
+     }
+ 
++    public RandomTickSections getRandomTickSections() {
++        RandomTickSections randomTickSections = this.randomTickSections;
++        if (randomTickSections == null) {
++            this.randomTickSections = randomTickSections = new RandomTickSections(this.sections);
++        }
++        return randomTickSections;
++    }
++
+     public void clearAllBlockEntities() {
+         this.blockEntities.values().forEach(BlockEntity::setRemoved);
+         this.blockEntities.clear();
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 4e1359f85d66185c57a27302fd4672cd7e265874..598f50727168355d26a54fdeb906c85d528a2bd4 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -14,6 +14,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     private short fluidCount;
+     private short tickingBlockCount;
+     private short tickingFluidCount;
++    // Random tick sections: the chunk to tell when tickingBlockCount changes, set by the chunk itself
++    volatile @org.jspecify.annotations.Nullable RandomTickSections randomTickSections;
++    int randomTickIndex;
+     private final PalettedContainer<BlockState> states;
+     private PalettedContainer<Holder<Biome>> biomes; // CraftBukkit - read/write
+ 
+@@ -165,6 +168,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         }
+ 
+         this.updateBlockCallback(sectionX, sectionY, sectionZ, state, previous); // Paper - block counting
++        this.updateRandomTickSections();
+ 
+         return previous;
+     }
+@@ -253,6 +257,14 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             }
+         }
+         // Paper end - block counting
++        this.updateRandomTickSections();
++    }
++
++    private void updateRandomTickSections() {
++        final RandomTickSections randomTickSections = this.randomTickSections;
++        if (randomTickSections != null) {
++            randomTickSections.update(this.randomTickIndex, this.isRandomlyTickingBlocks());
++        }
+     }
+ 
+     public PalettedContainer<BlockState> getStates() {
+diff --git a/net/minecraft/world/level/chunk/RandomTickSections.java b/net/minecraft/world/level/chunk/RandomTickSections.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7c47b3cb75eca42505468fcd9b57cb7d62ff587
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/RandomTickSections.java
+@@ -0,0 +1,103 @@
++package net.minecraft.world.level.chunk;
++
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.VarHandle;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Remembers which sections of a chunk have randomly ticking blocks, so that random ticking does not load the sections that have none.
++ * <p>
++ * Two things can make a section start or stop ticking, and both are covered:
++ * <ul>
++ * <li>its blocks change: the counter is private to {@link LevelChunkSection}, which reports every change to the chunk it belongs to, also
++ * when the section is edited directly instead of through the chunk</li>
++ * <li>the chunk gets another section: plugins write to the section array directly, so the array is compared with the sections seen last
++ * before every use. That reads only the two arrays, not the sections</li>
++ * </ul>
++ * A section can only report to one chunk. If the same section is found in two places, both chunks go back to looking at every section.
++ */
++public final class RandomTickSections {
++
++    private static final boolean CHECK = Boolean.getBoolean("opt.randomTickSections.check");
++    private static final VarHandle MASK;
++    static {
++        try {
++            MASK = MethodHandles.lookup().findVarHandle(RandomTickSections.class, "mask", long.class);
++        } catch (final ReflectiveOperationException ex) {
++            throw new ExceptionInInitializerError(ex);
++        }
++    }
++
++    private final LevelChunkSection[] sections; // the array of the chunk
++    private final @Nullable LevelChunkSection[] seen;
++    private volatile long mask;
++    private volatile boolean unusable;
++
++    public RandomTickSections(final LevelChunkSection[] sections) {
++        this.sections = sections;
++        this.seen = new LevelChunkSection[sections.length];
++        this.unusable = sections.length > Long.SIZE;
++    }
++
++    /**
++     * Returns the index of the first section at or after {@code from} that may have randomly ticking blocks, or the number of sections.
++     */
++    public int next(final int from) {
++        final LevelChunkSection[] sections = this.sections;
++        final int length = sections.length;
++        if (from >= length || this.unusable) {
++            return from;
++        }
++
++        final LevelChunkSection[] seen = this.seen;
++        for (int i = 0; i < length; i++) {
++            if (sections[i] != seen[i]) {
++                this.replace(i, sections[i]);
++            }
++        }
++        if (this.unusable) {
++            return from;
++        }
++
++        final long remaining = this.mask & (-1L << from);
++        final int next = remaining == 0L ? length : Long.numberOfTrailingZeros(remaining);
++        if (CHECK) {
++            for (int i = from; i < next; i++) {
++                if (sections[i].isRandomlyTickingBlocks()) {
++                    throw new IllegalStateException("Skipped randomly ticking section " + i);
++                }
++            }
++        }
++        return next;
++    }
++
++    private void replace(final int index, final LevelChunkSection section) {
++        final LevelChunkSection previous = this.seen[index];
++        if (previous != null && previous.randomTickSections == this && previous.randomTickIndex == index) {
++            previous.randomTickSections = null;
++        }
++        this.seen[index] = section;
++
++        if (section.randomTickSections != null) {
++            section.randomTickSections.unusable = true;
++            this.unusable = true;
++            return;
++        }
++        section.randomTickIndex = index;
++        section.randomTickSections = this;
++        this.update(index, section.isRandomlyTickingBlocks());
++    }
++
++    // Atomic, because sections that are edited off the main thread by plugins must not lose the bits of other sections
++    void update(final int index, final boolean ticking) {
++        final long bit = 1L << index;
++        if (((this.mask & bit) != 0L) == ticking) {
++            return;
++        }
++        if (ticking) {
++            MASK.getAndBitwiseOr(this, bit);
++        } else {
++            MASK.getAndBitwiseAnd(this, ~bit);
++        }
++    }
++}

@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:23:51 -0500
+Subject: [PATCH] Block entity ticking: walk only the awake tickers
+
+One bit per entry of the ticker list, kept up to date when a ticker is rebound, so the walk no longer loads every sleeping hopper.
+Order, wake-ups ahead of and behind the cursor and the contents of the list stay the same.
+
+-Dopt.awakeTickers.off=true restores the full walk, -Dopt.awakeTickers.check=true verifies every skipped entry.
+
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 3301ebebc5ac4b24eab7f116273483b96de981f1..35f7607339ce4f9f2a8bed74032ad987f0ab7baa 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -117,7 +117,10 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         .add(new ExplosionParticleInfo(ParticleTypes.POOF, 0.5F, 1.0F))
+         .add(new ExplosionParticleInfo(ParticleTypes.SMOKE, 1.0F, 1.0F))
+         .build();
+-    public final List<TickingBlockEntity> blockEntityTickers = Lists.newArrayList();
++    // Awake tickers: walk only the tickers that are not asleep
++    private static final boolean AWAKE_TICKERS = !Boolean.getBoolean("opt.awakeTickers.off");
++    private final net.minecraft.world.level.block.entity.@Nullable BlockEntityTickerList awakeTickers = AWAKE_TICKERS ? new net.minecraft.world.level.block.entity.BlockEntityTickerList() : null;
++    public final List<TickingBlockEntity> blockEntityTickers = this.awakeTickers != null ? this.awakeTickers : Lists.newArrayList();
+     protected final CollectingNeighborUpdater neighborUpdater;
+     private final List<TickingBlockEntity> pendingBlockEntityTickers = Lists.newArrayList();
+     private boolean tickingBlockEntities;
+@@ -1511,7 +1514,11 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         // as removeAll: the list is not modified while it is walked, new tickers wait in the pending list)
+         int[] removedIndices = null;
+         int removedCount = 0;
+-        for (int tickerIndex = 0; tickerIndex < this.blockEntityTickers.size(); tickerIndex++) {
++        // Awake tickers: the next position is looked up after the ticker ran, so a ticker woken ahead of the cursor still ticks in this walk
++        final net.minecraft.world.level.block.entity.BlockEntityTickerList awakeTickers = this.awakeTickers;
++        for (int tickerIndex = awakeTickers != null ? awakeTickers.nextAwake(0) : 0;
++             tickerIndex < this.blockEntityTickers.size();
++             tickerIndex = awakeTickers != null ? awakeTickers.nextAwake(tickerIndex + 1) : tickerIndex + 1) {
+             final TickingBlockEntity ticker = this.blockEntityTickers.get(tickerIndex);
+         // Paper end - Fix MC-117075 use removeAll
+             // Upkeep: a sleeping ticker is never removed, has no position and does nothing, skip it without the four interface calls
+@@ -1536,7 +1543,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+             }
+         }
+ 
+-        if (removedCount != 0) {
++        if (removedCount != 0 && awakeTickers != null) {
++            awakeTickers.removeIndices(removedIndices, removedCount);
++        } else if (removedCount != 0) {
+             final List<TickingBlockEntity> tickers = this.blockEntityTickers;
+             final int size = tickers.size();
+             int write = removedIndices[0];
+diff --git a/net/minecraft/world/level/block/entity/BlockEntityTickerList.java b/net/minecraft/world/level/block/entity/BlockEntityTickerList.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a6f5499b0a504ae70e4d56d046f3afce3984ab4
+--- /dev/null
++++ b/net/minecraft/world/level/block/entity/BlockEntityTickerList.java
+@@ -0,0 +1,191 @@
++package net.minecraft.world.level.block.entity;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collection;
++import net.caffeinemc.mods.lithium.common.block.entity.SleepingBlockEntity;
++import net.minecraft.world.level.chunk.LevelChunk;
++
++/**
++ * The block entity tickers of a level, in ticking order, plus one bit per ticker that is clear only while the ticker is known to be
++ * asleep. The tick loop walks the set bits, so it never touches the (often tens of thousands of) sleeping tickers.
++ * <p>
++ * Contents and order are those of a plain list. Bits are read live: a ticker that is woken ahead of the cursor is visited in the same
++ * walk, one that is woken behind it waits for the next walk, exactly as if every entry was looked at.
++ * <p>
++ * Positions shift when removed tickers are compacted away. A ticker therefore does not store its position but a sequence number: the
++ * numbers in list order are strictly increasing, so the position is found with a binary search, and only when a ticker falls asleep or
++ * wakes up.
++ * <p>
++ * Any other code that changes the list (it is reachable through a public field) is detected with the modification count, and the bits
++ * are then rebuilt from the list. A set bit is always safe, the tick loop checks the ticker itself as well.
++ * <p>
++ * Not thread safe, like the plain list: main thread only.
++ */
++public final class BlockEntityTickerList extends ArrayList<TickingBlockEntity> {
++
++    private static final boolean CHECK = Boolean.getBoolean("opt.awakeTickers.check");
++
++    private long[] sequences = new long[64];
++    private long[] awake = new long[1];
++    private long nextSequence = 1L;
++    private int trackedSize;
++    private int trackedModCount;
++    private boolean replaced; // set() does not change the modification count
++
++    private boolean isTracked() {
++        return this.trackedModCount == this.modCount && !this.replaced;
++    }
++
++    @Override
++    public boolean add(final TickingBlockEntity ticker) {
++        final boolean tracked = this.isTracked();
++        super.add(ticker);
++        if (tracked) {
++            this.track(ticker);
++            this.trackedModCount = this.modCount;
++        }
++        return true;
++    }
++
++    @Override
++    public boolean addAll(final Collection<? extends TickingBlockEntity> tickers) {
++        final Object[] added = tickers.toArray();
++        for (final Object ticker : added) {
++            this.add((TickingBlockEntity)ticker);
++        }
++        return added.length != 0;
++    }
++
++    @Override
++    public TickingBlockEntity set(final int index, final TickingBlockEntity ticker) {
++        this.replaced = true;
++        return super.set(index, ticker);
++    }
++
++    // Starts tracking the ticker at position trackedSize
++    private void track(final TickingBlockEntity ticker) {
++        final int index = this.trackedSize;
++        if (index == this.sequences.length) {
++            this.sequences = Arrays.copyOf(this.sequences, index * 2);
++            this.awake = Arrays.copyOf(this.awake, this.awake.length * 2);
++        }
++
++        final long sequence = this.nextSequence++;
++        boolean awake = true;
++        if (ticker instanceof LevelChunk.RebindableTickingBlockEntityWrapper wrapper
++            // the same ticker twice: only the first entry can follow its state, the bit of the others stays set
++            && (wrapper.tickerList == null || wrapper.tickerList.indexOf(wrapper, wrapper.tickerSequence) < 0)) {
++            wrapper.tickerList = this;
++            wrapper.tickerSequence = sequence;
++            awake = !wrapper.isSleeping();
++        }
++        this.sequences[index] = sequence;
++        this.setAwake(index, awake);
++        this.trackedSize = index + 1;
++    }
++
++    private void setAwake(final int index, final boolean awake) {
++        if (awake) {
++            this.awake[index >> 6] |= 1L << index;
++        } else {
++            this.awake[index >> 6] &= ~(1L << index);
++        }
++    }
++
++    private int indexOf(final LevelChunk.RebindableTickingBlockEntityWrapper wrapper, final long sequence) {
++        final int index = Arrays.binarySearch(this.sequences, 0, this.trackedSize, sequence);
++        return index >= 0 && index < this.size() && this.get(index) == wrapper ? index : -1;
++    }
++
++    /**
++     * Called by a ticker right after it fell asleep or woke up.
++     */
++    public void onSleepingChanged(final LevelChunk.RebindableTickingBlockEntityWrapper wrapper) {
++        if (!this.isTracked()) {
++            return; // the next walk step rebuilds everything from the current state
++        }
++        final int index = this.indexOf(wrapper, wrapper.tickerSequence);
++        if (index >= 0) {
++            this.setAwake(index, !wrapper.isSleeping());
++        }
++    }
++
++    private void rebuild() {
++        // sequence numbers are never reused, so a number from before the rebuild cannot be found any more
++        this.trackedSize = 0;
++        for (int i = 0, size = this.size(); i < size; i++) {
++            this.track(this.get(i));
++        }
++        this.replaced = false;
++        this.trackedModCount = this.modCount;
++    }
++
++    /**
++     * Returns the position of the first ticker at or after {@code from} that may be awake, or the size of the list.
++     */
++    public int nextAwake(final int from) {
++        if (!this.isTracked()) {
++            this.rebuild();
++        }
++
++        final int next = this.nextSetBit(from);
++        if (CHECK) {
++            for (int i = from; i < next; i++) {
++                if (!(this.get(i) instanceof LevelChunk.RebindableTickingBlockEntityWrapper wrapper) || !wrapper.isSleeping()) {
++                    throw new IllegalStateException("Skipped an awake block entity ticker at " + i + " of " + this.size() + ": " + this.get(i));
++                }
++            }
++        }
++        return next;
++    }
++
++    private int nextSetBit(final int from) {
++        final int size = this.trackedSize;
++        if (from >= size) {
++            return size;
++        }
++        int wordIndex = from >> 6;
++        final int lastWordIndex = (size - 1) >> 6;
++        long word = this.awake[wordIndex] & (-1L << from);
++        while (word == 0L) {
++            if (++wordIndex > lastWordIndex) {
++                return size;
++            }
++            word = this.awake[wordIndex];
++        }
++        // bits past the end can be left over from a longer list
++        return Math.min(size, (wordIndex << 6) + Long.numberOfTrailingZeros(word));
++    }
++
++    /**
++     * Removes the tickers at the given positions (ascending, at least one), keeping the order of the others.
++     */
++    public void removeIndices(final int[] indices, final int count) {
++        if (!this.isTracked()) {
++            this.rebuild();
++        }
++
++        for (int i = 0; i < count; i++) {
++            if (this.get(indices[i]) instanceof LevelChunk.RebindableTickingBlockEntityWrapper wrapper
++                && wrapper.tickerList == this && wrapper.tickerSequence == this.sequences[indices[i]]) {
++                wrapper.tickerList = null;
++            }
++        }
++
++        final int size = this.trackedSize;
++        int write = indices[0];
++        for (int i = 0; i < count; i++) {
++            final int from = indices[i] + 1;
++            final int to = i + 1 < count ? indices[i + 1] : size;
++            for (int read = from; read < to; read++, write++) {
++                super.set(write, this.get(read));
++                this.sequences[write] = this.sequences[read];
++                this.setAwake(write, (this.awake[read >> 6] & (1L << read)) != 0L);
++            }
++        }
++        this.removeRange(write, size);
++        this.trackedSize = write;
++        this.trackedModCount = this.modCount;
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 548919ce96ec032de51c7d7bcc5a9a43acf7e36f..c936aa3d5bb3f60df8fe894290bf01b3ff1a1f95 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -1031,13 +1031,25 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+     public static class RebindableTickingBlockEntityWrapper implements TickingBlockEntity { // Leaves - Lithium Sleeping Block Entity - private -> public
+         public TickingBlockEntity ticker; // Leaves - private -> public
++        // Awake tickers: owned by the list, null while not in one
++        public net.minecraft.world.level.block.entity.@Nullable BlockEntityTickerList tickerList;
++        public long tickerSequence;
+ 
+         private RebindableTickingBlockEntityWrapper(final TickingBlockEntity ticker) {
+             this.ticker = ticker;
+         }
+ 
+         public void rebind(final TickingBlockEntity ticker) { // Leaves - private -> public
++            // Awake tickers: the only place that changes the ticker after construction
++            final boolean wasSleeping = this.isSleeping();
+             this.ticker = ticker;
++            if (this.tickerList != null && wasSleeping != this.isSleeping()) {
++                this.tickerList.onSleepingChanged(this);
++            }
++        }
++
++        public boolean isSleeping() {
++            return this.ticker == net.caffeinemc.mods.lithium.common.block.entity.SleepingBlockEntity.SLEEPING_BLOCK_ENTITY_TICKER;
+         }
+ 
+         @Override

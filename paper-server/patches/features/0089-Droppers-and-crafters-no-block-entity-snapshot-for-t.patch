@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:24:13 -0500
+Subject: [PATCH] Droppers and crafters: no block entity snapshot for the move
+ event while nobody listens to it
+
+The snapshot is only reachable through the InventoryMoveItemEvent. With a listener registered the old call is made.
+
+-Dopt.moveSnapshot.off=true restores the snapshot in every case.
+
+diff --git a/net/minecraft/world/level/block/CrafterBlock.java b/net/minecraft/world/level/block/CrafterBlock.java
+index 35aafd51eb16a317c0fda06a7186d59cb263de30..eb2e426f681c55dc576847e880ab27597674db2d 100644
+--- a/net/minecraft/world/level/block/CrafterBlock.java
++++ b/net/minecraft/world/level/block/CrafterBlock.java
+@@ -205,10 +205,10 @@ public class CrafterBlock extends BaseEntityBlock {
+             if (into instanceof net.minecraft.world.CompoundContainer compoundContainer) {
+                 destinationInventory = new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest(compoundContainer);
+             } else {
+-                destinationInventory = into.getOwner().getInventory();
++                destinationInventory = net.minecraft.world.level.block.entity.BlockEntity.getOwnerForMoveEvent(into).getInventory();
+             }
+ 
+-            org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(blockEntity.getOwner().getInventory(), oitemstack, destinationInventory, true);
++            org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(net.minecraft.world.level.block.entity.BlockEntity.getOwnerForMoveEvent(blockEntity).getInventory(), oitemstack, destinationInventory, true);
+             level.getCraftServer().getPluginManager().callEvent(event);
+             remaining = org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(event.getItem());
+             while (!remaining.isEmpty()) {
+@@ -233,10 +233,10 @@ public class CrafterBlock extends BaseEntityBlock {
+             if (into instanceof net.minecraft.world.CompoundContainer compoundContainer) {
+                 destinationInventory = new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest(compoundContainer);
+             } else {
+-                destinationInventory = into.getOwner().getInventory();
++                destinationInventory = net.minecraft.world.level.block.entity.BlockEntity.getOwnerForMoveEvent(into).getInventory();
+             }
+ 
+-            org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(blockEntity.getOwner().getInventory(), oitemstack, destinationInventory, true);
++            org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(net.minecraft.world.level.block.entity.BlockEntity.getOwnerForMoveEvent(blockEntity).getInventory(), oitemstack, destinationInventory, true);
+             level.getCraftServer().getPluginManager().callEvent(event);
+             remaining = org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(event.getItem());
+             while (!remaining.isEmpty()) {
+diff --git a/net/minecraft/world/level/block/DropperBlock.java b/net/minecraft/world/level/block/DropperBlock.java
+index 7804dba356f58583c21d63408c24390057493b49..fc1dae9211e66dc4f5cc9ff363d37df461893522 100644
+--- a/net/minecraft/world/level/block/DropperBlock.java
++++ b/net/minecraft/world/level/block/DropperBlock.java
+@@ -66,10 +66,10 @@ public class DropperBlock extends DispenserBlock {
+                         if (into instanceof net.minecraft.world.CompoundContainer compoundContainer) {
+                             destinationInventory = new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest(compoundContainer);
+                         } else {
+-                            destinationInventory = into.getOwner().getInventory();
++                            destinationInventory = net.minecraft.world.level.block.entity.BlockEntity.getOwnerForMoveEvent(into).getInventory();
+                         }
+ 
+-                        org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(blockEntity.getOwner().getInventory(), oitemstack, destinationInventory, true);
++                        org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(net.minecraft.world.level.block.entity.BlockEntity.getOwnerForMoveEvent(blockEntity).getInventory(), oitemstack, destinationInventory, true);
+                         if (!event.callEvent()) {
+                             return;
+                         }
+diff --git a/net/minecraft/world/level/block/entity/BlockEntity.java b/net/minecraft/world/level/block/entity/BlockEntity.java
+index 31cfa600f4184a29a8590edf138000127b01369d..de1183a23a5fd0fce1710889a6816f6322a8f0d4 100644
+--- a/net/minecraft/world/level/block/entity/BlockEntity.java
++++ b/net/minecraft/world/level/block/entity/BlockEntity.java
+@@ -381,6 +381,18 @@ public abstract class BlockEntity implements DebugValueSource, TypedInstance<Blo
+     }
+     // CraftBukkit end
+ 
++    // Move without snapshot: the owner of a container for an InventoryMoveItemEvent, without the copy of the whole block entity while no
++    // plugin listens to that event and nothing can look at the copy
++    private static final boolean MOVE_WITHOUT_SNAPSHOT = !Boolean.getBoolean("opt.moveSnapshot.off");
++
++    public static org.bukkit.inventory.@Nullable InventoryHolder getOwnerForMoveEvent(final net.minecraft.world.Container container) {
++        if (MOVE_WITHOUT_SNAPSHOT && container instanceof final BlockEntity blockEntity
++            && !org.bukkit.event.inventory.InventoryMoveItemEvent.getHandlerList().hasListeners()) {
++            return blockEntity.getOwner(false);
++        }
++        return container.getOwner();
++    }
++
+     // Paper start - Sanitize sent data
+     public CompoundTag sanitizeSentNbt(CompoundTag tag) {
+         tag.remove("PublicBukkitValues");
