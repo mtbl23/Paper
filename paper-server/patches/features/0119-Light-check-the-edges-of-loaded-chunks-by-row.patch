@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:33:31 -0500
+Subject: [PATCH] Light: check the edges of loaded chunks by row
+
+A loaded chunk compares the light of every block at its edges, and of the
+blocks next to them in the other chunks, with what it should be: up to
+2048 blocks for each section, with up to seven light levels and block
+states each. Rows of 16 levels are now read at once. Skylight of 15, and
+no light with none above 1 next to it and no block in the section which
+could emit any, are right without looking further. Everything else is
+calculated as before and in the same order.
+
+-Dopt.lightEdgeRows.off=true restores the old path.
+-Dopt.lightEdgeRows.check=true calculates the skipped ones too and throws
+on a difference.
+
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/BlockStarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/BlockStarLightEngine.java
+index 29563672f4b0e5e13625193125656549b4eba010..2d12fba35fcbfa2125ed1c60f9279a6c478bf199 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/BlockStarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/BlockStarLightEngine.java
+@@ -122,6 +122,13 @@ public final class BlockStarLightEngine extends StarLightEngine {
+ 
+     protected final BlockPos.MutableBlockPos recalcCenterPos = new BlockPos.MutableBlockPos();
+ 
++    // Paper start - check the edges of loaded chunks by row
++    @Override
++    protected boolean mayEmitLight(final net.minecraft.world.level.chunk.LevelChunkSection section) {
++        return section != null && !section.hasOnlyAir() && section.maybeHas(PlatformHooks.get().maybeHasLightEmission());
++    }
++    // Paper end - check the edges of loaded chunks by row
++
+     @Override
+     protected int calculateLightValue(final LightChunkGetter lightAccess, final int worldX, final int worldY, final int worldZ,
+                                       final int expect) {
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index 240416aba0ad4649e1db401aff2565f972f5ca11..2051286a95b17bfd549f41b529c6e6865808913c 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -384,6 +384,27 @@ public final class SWMRNibbleArray {
+     }
+ 
+     // operation type: updating
++    // Paper start - check the edges of loaded chunks by row
++    private static final java.lang.invoke.VarHandle LONG_LE = java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class, java.nio.ByteOrder.LITTLE_ENDIAN);
++
++    /** The 16 values from index on along z or x, the first one in the lowest 4 bits. */
++    long getUpdatingRow(final int index, final boolean alongZ) {
++        final byte[] bytes = this.storageUpdating;
++        if (bytes == null) {
++            return 0L;
++        }
++        if (!alongZ) {
++            return (long)LONG_LE.get(bytes, index >>> 1);
++        }
++        final int shift = (index & 1) << 2;
++        long ret = 0L;
++        for (int z = 0; z < 16; ++z) {
++            ret |= (long)((bytes[(index >>> 1) + (z << 3)] >>> shift) & 0xF) << (z << 2);
++        }
++        return ret;
++    }
++    // Paper end - check the edges of loaded chunks by row
++
+     public int getUpdating(final int index) {
+         // indices range from 0 -> 4096
+         final byte[] bytes = this.storageUpdating;
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SkyStarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/SkyStarLightEngine.java
+index d3d1831ff4fabd87d4b18da0b28a0d75d82dfbc7..40d80f0d92daac89b7367e0b95d42d63254aeab2 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SkyStarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SkyStarLightEngine.java
+@@ -300,6 +300,13 @@ public final class SkyStarLightEngine extends StarLightEngine {
+         );
+     }
+ 
++    // Paper start - check the edges of loaded chunks by row
++    @Override
++    protected boolean mayEmitLight(final net.minecraft.world.level.chunk.LevelChunkSection section) {
++        return false;
++    }
++    // Paper end - check the edges of loaded chunks by row
++
+     @Override
+     protected int calculateLightValue(final LightChunkGetter lightAccess, final int worldX, final int worldY, final int worldZ,
+                                       final int expect) {
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+index 1b74af157a70867cf3a62ac8faf7e015dd2b7bac..1a098d2d04b4806a0de36d86f8616827ad0d0cb8 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+@@ -456,6 +456,67 @@ public abstract class StarLightEngine {
+     protected abstract int calculateLightValue(final LightChunkGetter lightAccess, final int worldX, final int worldY, final int worldZ,
+                                                final int expect);
+ 
++    // Paper start - check the edges of loaded chunks by row
++    private static final boolean EDGE_ROWS = !Boolean.getBoolean("opt.lightEdgeRows.off");
++    private static final boolean EDGE_ROWS_CHECK = Boolean.getBoolean("opt.lightEdgeRows.check");
++    private static final long LOWEST_BITS = 0x1111111111111111L;
++
++    /** Whether a block in the section may have a light of its own for this engine. */
++    protected abstract boolean mayEmitLight(final LevelChunkSection section);
++
++    private long getLightRow(final int sectionIndex, final int localIndex, final boolean alongZ) {
++        final SWMRNibbleArray nibble = this.nibbleCache[sectionIndex];
++        return nibble == null ? 0L : nibble.getUpdatingRow(localIndex, alongZ);
++    }
++
++    /**
++     * Finds the positions of a row on the edge of a chunk for which {@link #calculateLightValue} has to be asked. It returns the
++     * level which is there already for skylight of 15, and for 0 without a level above 1 next to it or a light of its own.
++     *
++     * @param worldX the first block of the row, which goes to 15 along x or z
++     * @param offX the direction of the other chunk
++     * @param mayEmitLight whether a block of the section may have a light of its own
++     * @return the lowest bit of 4 for each of the positions
++     */
++    private long getEdgeRowToCheck(final int worldX, final int worldY, final int worldZ, final int offX, final int offZ, final boolean mayEmitLight) {
++        final boolean alongZ = offX != 0;
++        final int stepX = alongZ ? 0 : 1;
++        final int stepZ = alongZ ? 1 : 0;
++        final int sectionIndex = (worldX >> 4) + 5 * (worldZ >> 4) + (5 * 5) * (worldY >> 4) + this.chunkSectionIndexOffset;
++        final int localIndex = (worldX & 15) | ((worldZ & 15) << 4) | ((worldY & 15) << 8);
++
++        final long levels = this.getLightRow(sectionIndex, localIndex, alongZ);
++        final long full = this.skylightPropagator ? levels & (levels >>> 1) & (levels >>> 2) & (levels >>> 3) & LOWEST_BITS : 0L;
++        if (full == LOWEST_BITS) {
++            return 0L;
++        }
++        if (mayEmitLight) {
++            return LOWEST_BITS & ~full;
++        }
++
++        // all levels next to the positions; only whether one of them is above 1 matters
++        final int inwards = -offX - (offZ << 4);
++        final int across = ((worldX + offX) & 15) | (((worldZ + offZ) & 15) << 4) | (localIndex & 0xF00);
++        long next = this.getLightRow(sectionIndex + offX + 5 * offZ, across, alongZ);
++        next |= this.getLightRow(sectionIndex, localIndex + inwards, alongZ);
++        next |= (worldY & 15) != 15 ? this.getLightRow(sectionIndex, localIndex + 256, alongZ) : this.getLightRow(sectionIndex + 5 * 5, localIndex & 0xFF, alongZ);
++        next |= (worldY & 15) != 0 ? this.getLightRow(sectionIndex, localIndex - 256, alongZ) : this.getLightRow(sectionIndex - 5 * 5, localIndex & 0xFF | 0xF00, alongZ);
++        next |= levels << 4 | (long)this.getLightLevel(worldX - stepX, worldY, worldZ - stepZ);
++        next |= levels >>> 4 | (long)this.getLightLevel(worldX + 16 * stepX, worldY, worldZ + 16 * stepZ) << 60;
++
++        final long lit = levels | (levels >>> 1) | (levels >>> 2) | (levels >>> 3);
++        final long nextLit = (next >>> 1) | (next >>> 2) | (next >>> 3);
++        return (lit | nextLit) & LOWEST_BITS & ~full;
++    }
++
++    private void checkSkippedEdge(final LightChunkGetter lightAccess, final int worldX, final int worldY, final int worldZ, final int level) {
++        final int expected = this.calculateLightValue(lightAccess, worldX, worldY, worldZ, level);
++        if (expected != level) {
++            throw new IllegalStateException("Light edge mismatch at " + worldX + ", " + worldY + ", " + worldZ + ": expected " + expected + ", got " + level);
++        }
++    }
++    // Paper end - check the edges of loaded chunks by row
++
+     protected final int[] chunkCheckDelayedUpdatesCenter = new int[16 * 16];
+     protected final int[] chunkCheckDelayedUpdatesNeighbour = new int[16 * 16];
+ 
+@@ -516,7 +577,22 @@ public abstract class StarLightEngine {
+ 
+             int centerDelayedChecks = 0;
+             int neighbourDelayedChecks = 0;
++            // Paper start - check the edges of loaded chunks by row
++            final boolean mayEmitLight = EDGE_ROWS && this.mayEmitLight(this.getChunkSection(chunkX, chunkY, chunkZ));
++            final boolean neighbourMayEmitLight = EDGE_ROWS && this.mayEmitLight(this.getChunkSection(chunkX + neighbourOffX, chunkY, chunkZ + neighbourOffZ));
++            // Paper end - check the edges of loaded chunks by row
+             for (int currY = chunkY << 4, maxY = currY | 15; currY <= maxY; ++currY) {
++                // Paper start - check the edges of loaded chunks by row
++                long toCheck = LOWEST_BITS;
++                long neighbourToCheck = LOWEST_BITS;
++                if (EDGE_ROWS) {
++                    toCheck = this.getEdgeRowToCheck(startX, currY, startZ, neighbourOffX, neighbourOffZ, mayEmitLight);
++                    neighbourToCheck = this.getEdgeRowToCheck(startX + neighbourOffX, currY, startZ + neighbourOffZ, -neighbourOffX, -neighbourOffZ, neighbourMayEmitLight);
++                    if ((toCheck | neighbourToCheck) == 0L && !EDGE_ROWS_CHECK) {
++                        continue;
++                    }
++                }
++                // Paper end - check the edges of loaded chunks by row
+                 for (int i = 0, currX = startX, currZ = startZ; i < 16; ++i, currX += incX, currZ += incZ) {
+                     final int neighbourX = currX + neighbourOffX;
+                     final int neighbourZ = currZ + neighbourOffZ;
+@@ -536,11 +612,24 @@ public abstract class StarLightEngine {
+                     // affect later calculate light value operations. While they don't affect it in a behaviourly significant
+                     // way, they do have a negative performance impact due to simply queueing more values
+ 
+-                    if (this.calculateLightValue(lightAccess, currX, currY, currZ, currentLevel) != currentLevel) {
++                    // Paper start - check the edges of loaded chunks by row
++                    final boolean check = (toCheck >>> (i << 2) & 1L) != 0L;
++                    final boolean neighbourCheck = (neighbourToCheck >>> (i << 2) & 1L) != 0L;
++                    if (EDGE_ROWS_CHECK) {
++                        if (!check) {
++                            this.checkSkippedEdge(lightAccess, currX, currY, currZ, currentLevel);
++                        }
++                        if (!neighbourCheck) {
++                            this.checkSkippedEdge(lightAccess, neighbourX, currY, neighbourZ, neighbourLevel);
++                        }
++                    }
++                    // Paper end - check the edges of loaded chunks by row
++
++                    if (check && this.calculateLightValue(lightAccess, currX, currY, currZ, currentLevel) != currentLevel) { // Paper - check the edges of loaded chunks by row
+                         this.chunkCheckDelayedUpdatesCenter[centerDelayedChecks++] = currentIndex;
+                     }
+ 
+-                    if (this.calculateLightValue(lightAccess, neighbourX, currY, neighbourZ, neighbourLevel) != neighbourLevel) {
++                    if (neighbourCheck && this.calculateLightValue(lightAccess, neighbourX, currY, neighbourZ, neighbourLevel) != neighbourLevel) { // Paper - check the edges of loaded chunks by row
+                         this.chunkCheckDelayedUpdatesNeighbour[neighbourDelayedChecks++] = neighbourIndex;
+                     }
+                 }

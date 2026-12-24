@@ -1,0 +1,754 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:18:42 -0500
+Subject: [PATCH] Worldgen: skip the surface rules below the surface where they
+ are known
+
+Most blocks which the surface rules look at are far below the surface.
+There the rules do nothing at all, or always place the same block. The
+rules are now reduced once per chunk for each section and each range of y
+in which the conditions on y alone do not change. Ranges with no rule left
+are not read. Sections which become one block, deepslate in the overworld,
+are changed through the palette and the packed longs. The rest asks only
+the rules which are left. Columns are followed from the top only as far
+down as a rule can depend on the surface, a biome or a noise.
+
+The blocks, the order of the palettes, the counters and the heightmaps are
+the same as before.
+
+-Dopt.surfaceBands.off=true restores the old path.
+-Dopt.surfaceBands.check=true runs both and throws on a difference.
+
+diff --git a/net/minecraft/world/level/chunk/SectionStateReplacer.java b/net/minecraft/world/level/chunk/SectionStateReplacer.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..04d44d5ed2209616998b7dc59be89b5c98aaadf3
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/SectionStateReplacer.java
+@@ -0,0 +1,102 @@
++package net.minecraft.world.level.chunk;
++
++import java.util.function.Predicate;
++import net.minecraft.util.BitStorage;
++import net.minecraft.world.level.block.state.BlockState;
++
++/** Replaces the blocks of a whole section by their entry in the palette instead of one at a time. */
++public final class SectionStateReplacer {
++    private SectionStateReplacer() {}
++
++    /**
++     * Replaces every block which matches by {@code state}. The palette, the storage and all counters end up as after one
++     * {@link LevelChunkSection#setBlockState} for each of them.
++     *
++     * @return false, with nothing changed, if the section cannot be handled this way
++     */
++    public static boolean replace(final LevelChunkSection section, final Predicate<BlockState> matches, final BlockState state) {
++        if (state.isAir() || state.isRandomlyTicking()) {
++            return false; // changes more than the counters
++        }
++        final PalettedContainer<BlockState> container = section.getStates();
++        if (!isSmall(container.data)) {
++            return false;
++        }
++        boolean found = false;
++        for (int id = 0, size = container.data.palette().getSize(); id < size; id++) {
++            final BlockState old = container.data.palette().valueFor(id);
++            if (matches.test(old) && old != state && count(container.data.storage(), id) != 0) {
++                if (old.isAir() || old.isRandomlyTicking()) {
++                    return false;
++                }
++                found = true;
++            }
++        }
++        if (!found) {
++            return true;
++        }
++
++        final int newId = container.data.palette().idFor(state, container); // can replace the data
++        final PalettedContainer.Data<BlockState> data = container.data;
++        for (int id = 0, size = data.palette().getSize(); id < size; id++) {
++            final BlockState old = data.palette().valueFor(id);
++            if (id != newId && matches.test(old)) {
++                final int count = isSmall(data) ? replace(data.storage(), id, newId) : replaceSlow(data.storage(), id, newId);
++                section.countPlacedBlocks(old, -count);
++                section.countPlacedBlocks(state, count);
++            }
++        }
++        return true;
++    }
++
++    private static boolean isSmall(final PalettedContainer.Data<BlockState> data) {
++        return data.storage().getBits() != 0 && data.palette().getSize() <= 256 && data.palette().getClass() != GlobalPalette.class;
++    }
++
++    private static int count(final BitStorage storage, final int id) {
++        return replace(storage, id, id);
++    }
++
++    private static int replaceSlow(final BitStorage storage, final int id, final int newId) {
++        int count = 0;
++        for (int index = 0; index < storage.getSize(); index++) {
++            if (storage.get(index) == id) {
++                storage.set(index, newId);
++                count++;
++            }
++        }
++        return count;
++    }
++
++    /** Compares and replaces all values of a long at once. */
++    private static int replace(final BitStorage storage, final int id, final int newId) {
++        final long[] raw = storage.getRaw();
++        final int bits = storage.getBits();
++        final int perLong = 64 / bits;
++        final int size = storage.getSize();
++        int count = 0;
++        for (int i = 0; i < raw.length; i++) {
++            final int values = Math.min(perLong, size - i * perLong);
++            long ones = 0L; // the lowest bit of every value
++            for (int value = 0; value < values; value++) {
++                ones |= 1L << value * bits;
++            }
++            // from here on the same for all longs but the last one
++            for (final int end = values == perLong ? size / perLong : i + 1; i < end; i++) {
++                final long word = raw[i];
++                final long difference = word ^ ones * id;
++                long different = difference;
++                for (int bit = 1; bit < bits; bit++) {
++                    different |= difference >>> bit;
++                }
++                final long equal = ~different & ones;
++                if (equal != 0L) {
++                    count += Long.bitCount(equal);
++                    raw[i] = word ^ equal * (id ^ newId);
++                }
++            }
++            i--;
++        }
++        return count;
++    }
++}
+diff --git a/net/minecraft/world/level/levelgen/material/DirectSurfaceColumn.java b/net/minecraft/world/level/levelgen/material/DirectSurfaceColumn.java
+index ae8e901a36b76d7957f9f629be260334af4b3013..f0eed60319a56ff8810d0b0c7e7837f18aa8e7eb 100644
+--- a/net/minecraft/world/level/levelgen/material/DirectSurfaceColumn.java
++++ b/net/minecraft/world/level/levelgen/material/DirectSurfaceColumn.java
+@@ -16,8 +16,8 @@ import org.jspecify.annotations.Nullable;
+ /**
+  * The per-column loop of {@link MaterialSystem#buildSurface}, reading and writing the chunk sections directly.
+  *
+- * <p>The column is read once before the loop. That is safe because the loop goes down, writes only the block it stands on
+- * and looks only at blocks below it. Writes do what {@link ProtoChunk#setBlockState} does for a chunk which is still
++ * <p>Every block is read once, in sections and ahead of the loop. That is safe because the loop goes down, writes only the block
++ * it stands on and looks only at blocks below it. Writes do what {@link ProtoChunk#setBlockState} does for a chunk which is still
+  * generating its terrain: the section write (which keeps all block counters) and the two world generation heightmaps.</p>
+  */
+ final class DirectSurfaceColumn {
+@@ -35,6 +35,7 @@ final class DirectSurfaceColumn {
+     private final int minY;
+     private final int maxY;
+     private final BlockState[] states; // index 0 is the block below the chunk
++    private int readFrom; // the blocks above this index of states have been read
+     private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+ 
+     private DirectSurfaceColumn(final ProtoChunk chunk, final Heightmap worldSurface, final Heightmap oceanFloor, final int minY, final int maxY) {
+@@ -68,30 +69,154 @@ final class DirectSurfaceColumn {
+         );
+     }
+ 
+-    /**
+-     * Reads the blocks from the bottom of the chunk up to and including {@code height}.
+-     */
+-    private void read(final int x, final int z, final int height) {
++    /** Starts a column which is read as far down as needed, one section at a time, before anything there is written. */
++    private void startReading(final int height) {
++        this.readFrom = height - this.chunkMinY + 1;
++        this.states[0] = VOID_AIR;
++        if (this.readFrom > this.sections.length << 4) {
++            this.states[this.readFrom] = VOID_AIR; // can be one above the chunk
++            this.readFrom--;
++        }
++    }
++
++    private BlockState getState(final int column, final int y) {
++        final int index = y - this.chunkMinY + 1;
++        if (index != 0 && index <= this.readFrom) {
++            this.readSection(column);
++        }
++        return this.states[index];
++    }
++
++    /** Reads the section which holds the highest block not read yet, from there down. */
++    private void readSection(final int column) {
++        final int top = this.readFrom - 1;
++        final int base = top & ~15;
+         final BlockState[] states = this.states;
+-        states[0] = VOID_AIR;
++        final LevelChunkSection section = this.sections[top >> 4];
++        if (section.hasOnlyAir()) {
++            for (int y = base; y <= top; ++y) {
++                states[1 + y] = AIR;
++            }
++        } else {
++            final net.minecraft.world.level.chunk.PalettedContainer<BlockState> container = section.getStates();
++            for (int y = base; y <= top; ++y) {
++                states[1 + y] = container.get(column | (y & 15) << 8);
++            }
++        }
++        this.readFrom = base;
++    }
++
++    // the bands of the blocks far below the surface, see SurfaceBands
++    private @Nullable SurfaceBands bands;
++    private boolean usesSurfaceLevel;
++    private boolean[] wholeSections; // the bands which are done for the whole section at the end
++    private BlockState @Nullable [][] expected; // -Dopt.surfaceBands.check=true
++
++    void useBands(final FlatMaterialRule rule, final MaterialRuleContext context, final int maxY) {
++        this.usesSurfaceLevel = rule.usesSurfaceLevel();
++        this.bands = SurfaceBands.create(rule, this.chunkMinY, Math.min(maxY, this.maxY));
++        if (this.bands.bands.length == 0 || this.minY != this.chunkMinY) {
++            this.bands = null;
++            return;
++        }
++        final int maxYBelowSurface = this.usesSurfaceLevel ? context.maxYBelowSurface() : Integer.MAX_VALUE;
++        this.wholeSections = new boolean[this.bands.bands.length];
++        for (int i = 0; i < this.wholeSections.length; i++) {
++            final SurfaceBands.Band band = this.bands.bands[i];
++            this.wholeSections[i] = band.onlyState() != null
++                && band.maxY() <= maxYBelowSurface
++                && band.maxY() - band.minY() == 15
++                && band.onlyState().getFluidState().isEmpty()
++                && countsInHeightmaps(band.onlyState())
++                && this.hasOnlyPlainBlocks(this.sections[band.minY() - this.chunkMinY >> 4]);
++        }
++        if (SurfaceBands.CHECK) {
++            this.expected = new BlockState[256][];
++        }
++    }
++
++    private static boolean countsInHeightmaps(final BlockState state) {
++        return Heightmap.Types.WORLD_SURFACE_WG.isOpaque().test(state) && Heightmap.Types.OCEAN_FLOOR_WG.isOpaque().test(state);
++    }
++
++    private static boolean isReplaced(final BlockState state) {
++        return !state.isAir() && state.getFluidState().isEmpty();
++    }
++
++    /** Whether replacing any of the blocks in the section leaves the heightmaps alone. */
++    private boolean hasOnlyPlainBlocks(final LevelChunkSection section) {
++        return !section.maybeHas(state -> isReplaced(state) && !countsInHeightmaps(state));
++    }
++
++    /** Below the surface: from the highest band which starts at or below maxY down to the bottom of the chunk. */
++    private void applyBands(final MaterialRuleContext context, final int blockX, final int blockZ, final int maxY) {
++        final int x = blockX & 15;
++        final int z = blockZ & 15;
+         final int column = x | z << 4;
+-        final int top = height - this.chunkMinY; // can be one above the chunk
+-        for (int sectionIndex = 0, base = 0; sectionIndex < this.sections.length && base <= top; ++sectionIndex, base += 16) {
+-            final LevelChunkSection section = this.sections[sectionIndex];
+-            final int count = Math.min(top - base, 15);
++        final SurfaceBands.Band[] bands = this.bands.bands;
++        for (int i = bands.length - 1; i >= 0; i--) {
++            final SurfaceBands.Band band = bands[i];
++            if (band.rule() == null || band.minY() > maxY || this.wholeSections[i]) {
++                continue;
++            }
++            final LevelChunkSection section = this.sections[band.minY() - this.chunkMinY >> 4];
+             if (section.hasOnlyAir()) {
+-                for (int y = 0; y <= count; ++y) {
+-                    states[1 + base + y] = AIR;
++                continue;
++            }
++            for (int y = Math.min(maxY, band.maxY()); y >= band.minY(); y--) {
++                if (isReplaced(section.getStates().get(column | (y & 15) << 8))) {
++                    BlockState state = band.onlyState();
++                    if (state == null) {
++                        context.updateY(0, 0, Integer.MIN_VALUE, y);
++                        state = band.rule().tryApply(blockX, y, blockZ);
++                    }
++                    if (state != null) {
++                        this.write(x, y, z, blockX, blockZ, state);
++                    }
+                 }
+-            } else {
+-                final net.minecraft.world.level.chunk.PalettedContainer<BlockState> container = section.getStates();
+-                for (int y = 0; y <= count; ++y) {
+-                    states[1 + base + y] = container.get(column | y << 8);
++            }
++        }
++    }
++
++    /** After the last column. */
++    void finish() {
++        if (this.bands == null) {
++            return;
++        }
++        for (int i = 0; i < this.wholeSections.length; i++) {
++            if (this.wholeSections[i]) {
++                final SurfaceBands.Band band = this.bands.bands[i];
++                final LevelChunkSection section = this.sections[band.minY() - this.chunkMinY >> 4];
++                if (!net.minecraft.world.level.chunk.SectionStateReplacer.replace(section, DirectSurfaceColumn::isReplaced, band.onlyState())) {
++                    for (int index = 0; index < 256; index++) {
++                        for (int y = 15; y >= 0; y--) {
++                            // in the order of the columns
++                            final int x = index >> 4;
++                            final int z = index & 15;
++                            if (isReplaced(section.getBlockState(x, y, z))) {
++                                section.setBlockState(x, y, z, band.onlyState(), false);
++                            }
++                        }
++                    }
++                }
++                if (this.expected != null) {
++                    for (int column = 0; column < 256; column++) {
++                        this.compare(column, band.minY(), band.maxY());
++                    }
+                 }
+             }
+         }
+-        if (top >= this.sections.length << 4) {
+-            states[1 + top] = VOID_AIR;
++    }
++
++    private void compare(final int column, final int minY, final int maxY) {
++        for (int y = minY; y <= maxY; y++) {
++            final BlockState expected = this.expected[column][y - this.chunkMinY + 1];
++            final BlockState actual = this.sections[y - this.chunkMinY >> 4].getBlockState(column & 15, y & 15, column >> 4);
++            if (expected != null && expected != actual) {
++                throw new IllegalStateException(
++                    "Surface mismatch in chunk " + this.chunk.getPos() + " at " + (column & 15) + ", " + y + ", " + (column >> 4) + ": expected " + expected + ", got " + actual
++                );
++            }
+         }
+     }
+ 
+@@ -105,12 +230,50 @@ final class DirectSurfaceColumn {
+     }
+ 
+     void apply(final MaterialRuleContext context, final RuleEvaluator rule, final int blockX, final int blockZ, final int height) {
++        if (this.bands == null) {
++            this.applySurface(context, rule, blockX, blockZ, height, this.chunkMinY, null);
++            return;
++        }
++        final int column = blockX & 15 | (blockZ & 15) << 4;
++        if (this.expected != null) {
++            this.expected[column] = new BlockState[this.states.length];
++            this.applySurface(context, rule, blockX, blockZ, height, this.chunkMinY, this.expected[column]);
++        }
++        final int maxYBelowSurface = Math.min(this.bands.maxY, this.usesSurfaceLevel ? context.getMinSurfaceLevel() - 1 : Integer.MAX_VALUE);
++        this.applySurface(context, rule, blockX, blockZ, height, Math.max(this.chunkMinY, maxYBelowSurface + 1), null);
++        this.applyBands(context, blockX, blockZ, Math.min(height, maxYBelowSurface));
++        if (this.expected != null) {
++            for (int section = 0, i = 0; section < this.sections.length; section++) {
++                final int minY = this.chunkMinY + (section << 4);
++                while (i < this.wholeSections.length - 1 && this.bands.bands[i].maxY() < minY + 15) {
++                    i++;
++                }
++                if (!this.wholeSections[i] || this.bands.bands[i].minY() != minY) {
++                    this.compare(column, minY, minY + 15);
++                }
++            }
++        }
++    }
++
++    /**
++     * The loop of {@link MaterialSystem#buildSurface} down to endY.
++     *
++     * @param output where to put the blocks instead of the chunk, or null
++     */
++    private void applySurface(
++        final MaterialRuleContext context,
++        final RuleEvaluator rule,
++        final int blockX,
++        final int blockZ,
++        final int height,
++        final int endY,
++        final BlockState @Nullable [] output
++    ) {
+         final int x = blockX & 15;
+         final int z = blockZ & 15;
+-        this.read(x, z, height);
+-        final BlockState[] states = this.states;
+-        final int endY = this.chunkMinY;
+-        final int offset = 1 - endY;
++        final int column = x | z << 4;
++        this.startReading(height);
++        final int bottomY = this.chunkMinY;
+         final int minY = this.minY;
+         final int maxY = this.maxY;
+         int stoneAboveDepth = 0;
+@@ -118,7 +281,10 @@ final class DirectSurfaceColumn {
+         int nextCeilingStoneY = Integer.MAX_VALUE;
+ 
+         for (int y = height; y >= endY; y--) {
+-            final BlockState old = states[y + offset];
++            final BlockState old = this.getState(column, y);
++            if (output != null) {
++                output[y - bottomY + 1] = old;
++            }
+             if (old.isAir()) {
+                 stoneAboveDepth = 0;
+                 waterHeight = Integer.MIN_VALUE;
+@@ -130,8 +296,8 @@ final class DirectSurfaceColumn {
+                 if (nextCeilingStoneY >= y) {
+                     nextCeilingStoneY = DimensionType.WAY_BELOW_MIN_Y;
+ 
+-                    for (int lookaheadY = y - 1; lookaheadY >= endY - 1; lookaheadY--) {
+-                        final BlockState next = states[lookaheadY + offset];
++                    for (int lookaheadY = y - 1; lookaheadY >= bottomY - 1; lookaheadY--) {
++                        final BlockState next = this.getState(column, lookaheadY);
+                         if (next.isAir() || !next.getFluidState().isEmpty()) {
+                             nextCeilingStoneY = lookaheadY + 1;
+                             break;
+@@ -144,7 +310,11 @@ final class DirectSurfaceColumn {
+                 if (y >= minY && y <= maxY) {
+                     final BlockState state = rule.tryApply(blockX, y, blockZ);
+                     if (state != null) {
+-                        this.write(x, y, z, blockX, blockZ, state);
++                        if (output != null) {
++                            output[y - bottomY + 1] = state;
++                        } else {
++                            this.write(x, y, z, blockX, blockZ, state);
++                        }
+                     }
+                 }
+             }
+diff --git a/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java b/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java
+index 519772dd79c62a57cfe5d2b0d2381f176a4219a9..0c5c6d1701c6f23862fd58ea6cc204bc7cebb818 100644
+--- a/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java
++++ b/net/minecraft/world/level/levelgen/material/FlatMaterialRule.java
+@@ -31,6 +31,7 @@ import net.minecraft.world.level.levelgen.material.rule.OreVeinRule;
+ import net.minecraft.world.level.levelgen.material.rule.RuleEvaluator;
+ import net.minecraft.world.level.levelgen.material.rule.SequenceRule;
+ import net.minecraft.world.level.levelgen.placement.CaveSurface;
++import net.minecraft.world.level.levelgen.densityfunction.ColumnRanges;
+ import net.minecraft.world.level.levelgen.densityfunction.op.DensityCells;
+ import org.jspecify.annotations.Nullable;
+ 
+@@ -200,6 +201,149 @@ final class FlatMaterialRule implements RuleEvaluator {
+         return UNKNOWN;
+     }
+ 
++    /** Whether the minimum surface level is asked for at all. */
++    boolean usesSurfaceLevel() {
++        for (int pc = 0; pc < this.length; pc++) {
++            if (this.code[pc * STRIDE] == ABOVE_PRELIMINARY_SURFACE) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** Every y at which the result of a condition on y alone can start to differ from the one below. */
++    int[] limitsOfY() {
++        final int[] ret = new int[this.length * 2];
++        int count = 0;
++        for (int pc = 0; pc < this.length; pc++) {
++            final int base = pc * STRIDE;
++            if (this.code[base] == GRADIENT) {
++                ret[count++] = this.code[base + 3] + 1;
++                ret[count++] = this.code[base + 4];
++            } else if (this.code[base] == ABOVE_Y && this.code[base + 4] == 0 && this.code[base + 5] == 0) {
++                ret[count++] = this.code[base + 3];
++            }
++        }
++        return Arrays.copyOf(ret, count);
++    }
++
++    /** The result of the instruction for all blocks from minY to maxY which are below the minimum surface level, if there is one. */
++    private int resultBelowSurface(final int pc, final int minY, final int maxY) {
++        final int base = pc * STRIDE;
++        final int a = this.code[base + 3];
++        final int b = this.code[base + 4];
++        switch (this.code[base]) {
++            case ABOVE_PRELIMINARY_SURFACE -> {
++                return ALWAYS_FALSE;
++            }
++            case GRADIENT -> {
++                return maxY <= a ? ALWAYS_TRUE : minY > a && minY >= b ? ALWAYS_FALSE : UNKNOWN;
++            }
++            case ABOVE_Y -> {
++                if (b == 0 && this.code[base + 5] == 0) {
++                    return minY >= a ? ALWAYS_TRUE : maxY < a ? ALWAYS_FALSE : UNKNOWN;
++                }
++                return UNKNOWN;
++            }
++            default -> {
++                return UNKNOWN;
++            }
++        }
++    }
++
++    /**
++     * The same rules for the blocks from minY to maxY which are below the minimum surface level, without the conditions which
++     * have the same result for all of them and without the rules which are never reached.
++     */
++    FlatMaterialRule belowSurface(final int minY, final int maxY) {
++        final boolean[] reached = new boolean[this.length];
++        final int[] skipTo = new int[this.length]; // where a dropped instruction goes on, 0 for one which stays
++        reached[0] = true;
++        for (int pc = 0; pc < this.length; pc++) {
++            if (!reached[pc]) {
++                continue;
++            }
++            final int base = pc * STRIDE;
++            final int opcode = this.code[base];
++            if (opcode == END || opcode == BLOCK) {
++                continue;
++            }
++            if (opcode == RULE || opcode == ORE_VEIN) {
++                if (opcode == ORE_VEIN && ((OreVein)this.refs[pc]).hasNoneBetween(minY, maxY)) {
++                    skipTo[pc] = pc + 1;
++                }
++                reached[pc + 1] = true;
++                continue;
++            }
++            final int result = this.resultBelowSurface(pc, minY, maxY);
++            if (result == UNKNOWN) {
++                reached[pc + 1] = true;
++                reached[this.code[base + 1]] = true;
++            } else {
++                skipTo[pc] = (result == ALWAYS_TRUE) == (this.code[base + 2] == 0) ? pc + 1 : this.code[base + 1];
++                reached[skipTo[pc]] = true;
++            }
++        }
++
++        final FlatMaterialRule ret = new FlatMaterialRule(this.context);
++        final int[] newIndex = new int[this.length];
++        for (int pc = 0; pc < this.length; pc++) {
++            if (reached[pc] && skipTo[pc] == 0) {
++                final int base = pc * STRIDE;
++                newIndex[pc] = ret.add(this.code[base], this.refs[pc], this.code[base + 3], this.code[base + 4], this.code[base + 5]);
++                ret.code[newIndex[pc] * STRIDE + 2] = this.code[base + 2];
++            }
++        }
++        // jumps only go forward
++        for (int pc = this.length - 1; pc >= 0; pc--) {
++            if (!reached[pc]) {
++                continue;
++            }
++            if (skipTo[pc] != 0) {
++                newIndex[pc] = newIndex[skipTo[pc]];
++                continue;
++            }
++            final int opcode = this.code[pc * STRIDE];
++            if (opcode == END || opcode == BLOCK) {
++                continue;
++            }
++            if (newIndex[pc + 1] != newIndex[pc] + 1) {
++                return this; // cannot happen with nested rules
++            }
++            if (opcode != RULE && opcode != ORE_VEIN) {
++                ret.code[newIndex[pc] * STRIDE + 1] = newIndex[this.code[pc * STRIDE + 1]];
++            }
++        }
++        return ret;
++    }
++
++    /** Whether no rule looks at anything but the position of the block, and what is the same for its column. */
++    boolean needsOnlyPosition() {
++        for (int pc = 0; pc < this.length; pc++) {
++            switch (this.code[pc * STRIDE]) {
++                case END, BLOCK, ORE_VEIN, GRADIENT, HOLE, STEEP -> {}
++                case ABOVE_Y -> {
++                    if (this.code[pc * STRIDE + 5] != 0) {
++                        return false;
++                    }
++                }
++                default -> {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++
++    boolean isEmpty() {
++        return this.code[0] == END;
++    }
++
++    /** The block of all positions if it is always the same, or null. */
++    @Nullable BlockState onlyState() {
++        return this.code[0] == BLOCK ? (BlockState)this.refs[0] : null;
++    }
++
+     @Override
+     public @Nullable BlockState tryApply(final int blockX, final int blockY, final int blockZ) {
+         final MaterialRuleContext context = this.context;
+@@ -321,6 +465,22 @@ final class FlatMaterialRule implements RuleEvaluator {
+             this.randomFactory = context.getOrCreateRandomFactory(Identifier.withDefaultNamespace("ore"));
+         }
+ 
++        private boolean hasNoneBetween(final int minY, final int maxY) {
++            final int bottom = this.context.densityVolume().minBlockY();
++            if (this.densityCells == null || minY < bottom || maxY > this.context.densityVolume().maxBlockY()) {
++                return false;
++            }
++            final ColumnRanges notOpen = this.densityCells.notOpen();
++            final int from = (minY - bottom) / this.densityCells.cellSizeY();
++            final int to = (maxY - bottom) / this.densityCells.cellSizeY();
++            for (int column = 0; column < notOpen.columns(); column++) {
++                if (!notOpen.isEmpty(column) && notOpen.from[column] <= to && notOpen.to[column] > from) {
++                    return false;
++                }
++            }
++            return true;
++        }
++
+         private float density(final int blockX, final int blockZ, final int densityIndex) {
+             final DensityCells cells = this.densityCells;
+             if (cells == null) {
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+index e51fe8024841c6f3e14cace6434d7c2c1a48e0c1..c405b762728a216a02ab0a3278f95a326176e381 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+@@ -141,12 +141,7 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+             int index = this.preliminarySurfaceVolume.indexOfBlock(this.blockX, 0, this.blockZ);
+             float preliminarySurfaceLevel;
+             if (index != -1) {
+-                if (this.preliminarySurfaceBuffer == null) {
+-                    this.preliminarySurfaceBuffer = DensityBuffer.createUnpooled(this.preliminarySurfaceVolume.size());
+-                    this.densitySamplers
+-                        .get(this.system.preliminarySurfaceFunction())
+-                        .sampleVolume(this.preliminarySurfaceBuffer, this.preliminarySurfaceVolume);
+-                }
++                this.fillPreliminarySurface(); // Paper - prepare the surface rules for the blocks below the surface
+ 
+                 preliminarySurfaceLevel = this.preliminarySurfaceBuffer.get(index);
+             } else {
+@@ -276,6 +271,29 @@ public final class MaterialRuleContext implements ca.spottedleaf.moonrise.patche
+         return this.densitySamplers.sampleValue(function, this.blockX, this.blockY, this.blockZ);
+     }
+ 
++    DensityVolume densityVolume() {
++        return this.expectedVolume;
++    }
++
++    /** No block at or below this y is above the minimum surface level of its column, whatever its surface depth is. */
++    int maxYBelowSurface() {
++        this.fillPreliminarySurface();
++        int min = Integer.MAX_VALUE;
++        for (int i = 0; i < this.preliminarySurfaceVolume.size(); i++) {
++            min = Math.min(min, Mth.floor(this.preliminarySurfaceBuffer.get(i)));
++        }
++        return min + this.system.getMinSurfaceDepth() - 8 - 1;
++    }
++
++    private void fillPreliminarySurface() {
++        if (this.preliminarySurfaceBuffer == null) {
++            this.preliminarySurfaceBuffer = DensityBuffer.createUnpooled(this.preliminarySurfaceVolume.size());
++            this.densitySamplers
++                .get(this.system.preliminarySurfaceFunction())
++                .sampleVolume(this.preliminarySurfaceBuffer, this.preliminarySurfaceVolume);
++        }
++    }
++
+     int relativeDensityY() {
+         return this.blockY - this.expectedVolume.minBlockY();
+     }
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+index 1a7792acae4f36f9598e992d38bef0543c284d94..ac75e47d717f96e2e89c123ef3cffa40cf2980f7 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialSystem.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+@@ -150,6 +150,9 @@ public class MaterialSystem {
+             rule = checkedRule(rule, FlatMaterialRule.compile(ruleSource, context));
+         }
+         final DirectSurfaceColumn directColumn = DirectSurfaceColumn.create(protoChunk, minY, maxY);
++        if (directColumn != null && SurfaceBands.ENABLED && rule instanceof FlatMaterialRule flatRule) {
++            directColumn.useBands(flatRule, context, maxBlockY); // Paper - prepare the surface rules for the blocks below the surface
++        }
+         BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
+ 
+         for (int x = 0; x < 16; x++) {
+@@ -214,6 +217,11 @@ public class MaterialSystem {
+                 }
+             }
+         }
++        // Paper start - prepare the surface rules for the blocks below the surface
++        if (directColumn != null) {
++            directColumn.finish();
++        }
++        // Paper end - prepare the surface rules for the blocks below the surface
+         context.closeDensityCells();
+         BUFFERS_FOR_BUILD_SURFACE.get().release(); // Paper - optimise chunk generation
+     }
+@@ -247,6 +255,14 @@ public class MaterialSystem {
+         return (int)(noiseValue * 2.75 + 3.0 + this.noiseRandom.at(blockX, 0, blockZ).nextDouble() * 0.25);
+     }
+ 
++    // Paper start - prepare the surface rules for the blocks below the surface
++    /** No column has a lower {@link #getSurfaceDepth}. */
++    int getMinSurfaceDepth() {
++        final double magnitude = this.surfaceNoise.maxMagnitude();
++        return magnitude < 1000.0 ? Mth.floor(3.0 - magnitude * 2.75) - 1 : -DimensionType.Y_SIZE;
++    }
++    // Paper end - prepare the surface rules for the blocks below the surface
++
+     protected double getSurfaceSecondary(final int blockX, final int blockZ) {
+         return this.surfaceSecondaryNoise.get(blockX, 0.0, blockZ);
+     }
+diff --git a/net/minecraft/world/level/levelgen/material/SurfaceBands.java b/net/minecraft/world/level/levelgen/material/SurfaceBands.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..35728af37281dbe59c15a8a692da42ea23839ede
+--- /dev/null
++++ b/net/minecraft/world/level/levelgen/material/SurfaceBands.java
+@@ -0,0 +1,59 @@
++package net.minecraft.world.level.levelgen.material;
++
++import java.util.ArrayList;
++import java.util.List;
++import net.minecraft.world.level.block.state.BlockState;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * What is left of the surface rules below the surface, for each section and each range of y in which the conditions on y alone
++ * do not change.
++ *
++ * <p>Nearly all blocks of a chunk are far below the surface, where the rules say nothing at all, or deepslate. There every
++ * condition is known before looking at a block, except for a few which are kept.</p>
++ */
++final class SurfaceBands {
++    static final boolean ENABLED = !Boolean.getBoolean("opt.surfaceBands.off");
++    static final boolean CHECK = Boolean.getBoolean("opt.surfaceBands.check");
++
++    /**
++     * @param rule what is left of the rules, or null if they never return a block
++     * @param onlyState the block which the rules return for all blocks, or null if they have to be asked
++     */
++    record Band(int minY, int maxY, @Nullable FlatMaterialRule rule, @Nullable BlockState onlyState) {}
++
++    /** From the bottom to the top, without gaps. */
++    final Band[] bands;
++    /** Above this y the bands must not be used, whatever the surface is. */
++    final int maxY;
++
++    private SurfaceBands(final Band[] bands, final int maxY) {
++        this.bands = bands;
++        this.maxY = maxY;
++    }
++
++    /**
++     * @param minY the lowest y, at the bottom of a section
++     * @param maxY the highest y at which blocks can be below the surface
++     */
++    static SurfaceBands create(final FlatMaterialRule rule, final int minY, final int maxY) {
++        final int[] limits = rule.limitsOfY();
++        final List<Band> bands = new ArrayList<>();
++        int y = minY;
++        while (y <= maxY) {
++            int end = y | 15;
++            for (final int limit : limits) {
++                if (limit > y) {
++                    end = Math.min(end, limit - 1);
++                }
++            }
++            final FlatMaterialRule rest = rule.belowSurface(y, end);
++            if (!rest.needsOnlyPosition()) {
++                break; // the columns have to be followed down to here
++            }
++            bands.add(new Band(y, end, rest.isEmpty() ? null : rest, rest.onlyState()));
++            y = end + 1;
++        }
++        return new SurfaceBands(bands.toArray(new Band[0]), y - 1);
++    }
++}
