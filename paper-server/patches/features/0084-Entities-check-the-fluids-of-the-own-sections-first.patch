@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:25:28 -0500
+Subject: [PATCH] Entities: check the fluids of the own sections first
+
+Skips the neighbour chunks when the sections of the entity's box have no fluid,
+and reads the fluid states from the sections that have any.
+Kill switch: -Dopt.fluidCheck.off=true
+
+diff --git a/net/minecraft/world/entity/EntityFluidInteraction.java b/net/minecraft/world/entity/EntityFluidInteraction.java
+index ed6aa849a7ba718f673026c74a454f993f791ee5..03bea8adc4ec3367565c89a9ac157a78fed354df 100644
+--- a/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -25,18 +25,60 @@ import net.minecraft.world.phys.Vec3;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class EntityFluidInteraction {
++    // Look at the sections of the entity's own box first, and read the fluids directly from the sections that have any
++    private static final boolean FAST_CHECK = !Boolean.getBoolean("opt.fluidCheck.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.fluidCheck.check");
+     private final List<EntityFluidInteraction.Tracker> fluidTrackers = new ArrayList<>();
+     private final Reference2ObjectMap<TagKey<Fluid>, EntityFluidInteraction.CurrentAccumulator> currentAccumulators = new Reference2ObjectArrayMap<>();
++    private final EntityFluidInteraction.CurrentAccumulator[] accumulatorArray; // the values of currentAccumulators, which never changes after the constructor
+ 
+     public EntityFluidInteraction(final Set<TagKey<Fluid>> fluidsWithCurrent) {
+         for (TagKey<Fluid> fluid : fluidsWithCurrent) {
+             this.currentAccumulators.put(fluid, new EntityFluidInteraction.CurrentAccumulator());
+         }
++        this.accumulatorArray = this.currentAccumulators.values().toArray(new EntityFluidInteraction.CurrentAccumulator[0]);
+     }
+ 
+     public boolean update(final Entity entity, final boolean ignoreCurrent) {
++        if (CHECK) {
++            final boolean actual = this.update(entity, ignoreCurrent, true);
++            final String actualState = this.describeState(entity);
++            final boolean expected = this.update(entity, ignoreCurrent, false);
++            final String expectedState = this.describeState(entity);
++            io.papermc.paper.optcheck.OptCheck.count("fluidCheck." + expected);
++            if (actual != expected || !actualState.equals(expectedState)) {
++                io.papermc.paper.optcheck.OptCheck.fail("fluidCheck", entity + " expected " + expected + expectedState + " but got " + actual + actualState);
++            }
++            return expected;
++        }
++        return this.update(entity, ignoreCurrent, FAST_CHECK);
++    }
++
++    private String describeState(final Entity entity) {
++        final StringBuilder state = new StringBuilder();
++        for (final EntityFluidInteraction.Tracker tracker : this.fluidTrackers) {
++            if (tracker.height != 0.0 || tracker.eyesInside) { // others are the same as no tracker
++                state.append(' ').append(tracker.fluidType).append(' ').append(tracker.height).append(' ').append(tracker.eyesInside);
++            }
++        }
++        for (final EntityFluidInteraction.CurrentAccumulator current : this.accumulatorArray) {
++            state.append(' ').append(current.height).append(' ').append(current.accumulatedCurrent).append(' ').append(current.currentCount);
++        }
++        return state.append(' ').append(entity.lastLavaContact).toString();
++    }
++
++    private boolean update(final Entity entity, final boolean ignoreCurrent, final boolean fast) {
++        if (fast) {
++            if (!this.fluidTrackers.isEmpty()) {
++                this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
++            }
++            for (final EntityFluidInteraction.CurrentAccumulator accumulator : this.accumulatorArray) {
++                accumulator.reset();
++            }
++        } else {
+         this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
+         this.currentAccumulators.values().forEach(EntityFluidInteraction.CurrentAccumulator::reset);
++        }
+         AABB box = entity.getFluidInteractionBox();
+         if (box == null) {
+             return false;
+@@ -48,6 +90,12 @@ public class EntityFluidInteraction {
+         int x1 = Mth.ceil(box.maxX) - 1;
+         int y1 = Mth.ceil(box.maxY) - 1;
+         int z1 = Mth.ceil(box.maxZ) - 1;
++        // Without fluid in the sections of the box itself the loop below finds nothing, whatever the neighbour chunks hold and whether they are
++        // loaded or not: the result is false either way. Most boxes are inside one chunk, the box grown by one block often is not.
++        if (fast && !hasFluidAndLoaded(entity.level(), x0, y0, z0, x1, y1, z1)) {
++            return false;
++        }
++
+         if (!hasFluidAndLoaded(entity.level(), x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1)) {
+             return false;
+         }
+@@ -61,12 +109,33 @@ public class EntityFluidInteraction {
+         EntityFluidInteraction.CurrentAccumulator current = null;
+         BlockGetter level = entity.level();
+         BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
++        // The last section looked up, null if it has no fluid. Nothing in the loop changes blocks or loads chunks
++        LevelChunkSection section = null;
++        boolean sectionKnown = false;
++        int sectionX = 0;
++        int sectionY = 0;
++        int sectionZ = 0;
+ 
+         for (int x = x0; x <= x1; x++) {
+             for (int y = y0; y <= y1; y++) {
+                 for (int z = z0; z <= z1; z++) {
+                     mutablePos.set(x, y, z);
+-                    FluidState fluidState = level.getFluidState(mutablePos);
++                    FluidState fluidState;
++                    if (fast) {
++                        if (!sectionKnown || sectionX != x >> 4 || sectionY != y >> 4 || sectionZ != z >> 4) {
++                            sectionKnown = true;
++                            sectionX = x >> 4;
++                            sectionY = y >> 4;
++                            sectionZ = z >> 4;
++                            section = getSectionWithFluid(entity.level(), mutablePos, sectionX, sectionY, sectionZ);
++                        }
++                        if (section == null) {
++                            continue;
++                        }
++                        fluidState = section.getFluidState(x & 15, y & 15, z & 15);
++                    } else {
++                    fluidState = level.getFluidState(mutablePos);
++                    }
+                     if (!fluidState.isEmpty()) {
+                         double fluidBottom = mutablePos.getY();
+                         double fluidTop = fluidBottom + fluidState.getHeight(level, mutablePos);
+@@ -111,6 +180,25 @@ public class EntityFluidInteraction {
+         return lastFluidType != null;
+     }
+ 
++    // Same bounds as Level#getFluidState and LevelChunk#getFluidState
++    private static @Nullable LevelChunkSection getSectionWithFluid(
++        final Level level, final BlockPos pos, final int sectionX, final int sectionY, final int sectionZ
++    ) {
++        if (!level.isInValidBounds(pos)) { // the bounds are whole sections
++            return null;
++        }
++
++        final ChunkAccess chunk = level.getChunk(sectionX, sectionZ, ChunkStatus.FULL, true);
++        final LevelChunkSection[] sections = chunk.getSections();
++        final int sectionIndex = chunk.getSectionIndexFromSectionY(sectionY);
++        if (sectionIndex < 0 || sectionIndex >= sections.length) {
++            return null;
++        }
++
++        final LevelChunkSection section = sections[sectionIndex];
++        return section.hasFluid() && !section.hasOnlyAir() ? section : null;
++    }
++
+     private static boolean hasFluidAndLoaded(final Level level, final int x0, final int y0, final int z0, final int x1, final int y1, final int z1) {
+         int sectionX0 = SectionPos.blockToSectionCoord(x0);
+         int sectionY0 = SectionPos.blockToSectionCoord(y0);

@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:24:10 -0500
+Subject: [PATCH] Tracker loop: per-entity values once per entity, no work for
+ unchanged pairs
+
+Position, tracking range and chunk are read once per entity instead of once per nearby player, the entity range is tested first, and a pair
+whose state does not change no longer goes through removePlayer or Set#add. Every change of state still runs updatePlayer, and the values are
+read again after it because plugin events may move the entity. Same packets, events and order.
+
+Switch: -Dopt.trackerLoop.off=true. Check: -Dopt.trackerLoop.check=true compares every verdict with a copy of the original test.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index e1d76f4d71f86bd7712ae1dc69baa5fbee02e65e..9bbeb12da0de5bafbd918bb9379380ac090dcc81 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1079,6 +1079,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         };
+     }
+     // Paper end - rewrite chunk system
++    private static final boolean TRACKER_LOOP = !Boolean.getBoolean("opt.trackerLoop.off"); // opt-tracker
++    private static final boolean TRACKER_LOOP_CHECK = Boolean.getBoolean("opt.trackerLoop.check"); // opt-tracker
+     // Paper start - optimise entity tracker
+     private static final Entity[] EMPTY_ENTITY_ARRAY = new Entity[0];
+     private ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.entity.Entity> trackerEntities = new ca.spottedleaf.moonrise.common.list.ReferenceList<>(EMPTY_ENTITY_ARRAY);
+@@ -1309,12 +1311,20 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+             final ServerPlayer[] playersRaw = players.getRawDataUnchecked();
+ 
++            // opt-tracker start - per-entity values once per entity
++            // plugins (NPC plugins for example) may install a subclass that overrides updatePlayer: those keep the call per player
++            final boolean fastLoop = TRACKER_LOOP && this.getClass() == TrackedEntity.class;
++            if (fastLoop) {
++                this.updateNearbyPlayers(playersRaw, players.size());
++            } else {
++            // opt-tracker end
+             for (int i = 0, len = players.size(); i < len; ++i) {
+                 final ServerPlayer player = playersRaw[i];
+                 this.updatePlayer(player);
+             }
++            } // opt-tracker
+ 
+-            if (lastChunkUpdate != currChunkUpdate || lastTrackedChunk != chunk) {
++            if ((lastChunkUpdate != currChunkUpdate || lastTrackedChunk != chunk) && !(fastLoop && this.seenBy.isEmpty())) { // opt-tracker - nothing to purge
+                 // need to purge any players possible not in the chunk list
+                 for (final ServerPlayerConnection conn : new java.util.ArrayList<>(this.seenBy)) {
+                     final ServerPlayer player = conn.getPlayer();
+@@ -1325,6 +1335,100 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             }
+         }
+ 
++        // opt-tracker start - per-entity values once per entity
++        /**
++         * Same result as calling {@link #updatePlayer} for every player in order. Position, tracking range and chunk of the entity are read once
++         * instead of once per player, and a player whose tracked state does not change costs no more than the visibility test. Every change of
++         * state still goes through updatePlayer; it runs plugin events and pairing code that may move or change the entity, so the values are
++         * read again after it.
++         */
++        private void updateNearbyPlayers(final ServerPlayer[] players, final int len) {
++            final Entity entity = this.entity;
++            final Set<ServerPlayerConnection> seenBy = this.seenBy;
++            boolean refresh = true;
++            double entityX = 0.0;
++            double entityZ = 0.0;
++            int range = 0;
++            double maxDistanceSquared = 0.0;
++            double rangeY = -1.0;
++
++            for (int i = 0; i < len; ++i) {
++                final ServerPlayer player = players[i];
++                if (player == entity) {
++                    continue;
++                }
++
++                if (refresh) {
++                    refresh = false;
++                    entityX = entity.getX();
++                    entityZ = entity.getZ();
++                    range = this.getEffectiveRange();
++                    maxDistanceSquared = (double)range * (double)range;
++                    final io.papermc.paper.configuration.WorldConfiguration.Entities.TrackingRangeY trackingRangeY = ChunkMap.this.level.paperConfig().entities.trackingRangeY;
++                    rangeY = trackingRangeY.enabled ? trackingRangeY.get(entity, -1) : -1.0;
++                }
++
++                final double dx = player.getX() - entityX;
++                final double dz = player.getZ() - entityZ;
++                final double distanceSquared = dx * dx + dz * dz;
++                // the view distance can only make the range smaller (a player whose view distance is not set yet has no sent chunks)
++                final boolean visible = distanceSquared <= maxDistanceSquared && this.isVisibleInRange(player, distanceSquared, range, rangeY);
++
++                if (TRACKER_LOOP_CHECK && visible != this.isVisibleReference(player)) {
++                    throw new IllegalStateException("opt.trackerLoop: " + entity + " and " + player + ": got " + visible);
++                }
++
++                if (visible != (!seenBy.isEmpty() && seenBy.contains(player.connection))) {
++                    this.updatePlayer(player);
++                    refresh = true;
++                } else if (visible && distanceSquared < this.minViewerDistSq) {
++                    this.minViewerDistSq = distanceSquared;
++                }
++            }
++        }
++
++        // the part of the test in updatePlayer that is left once the player is within the entity's own range
++        private boolean isVisibleInRange(final ServerPlayer player, final double distanceSquared, final int range, final double rangeY) {
++            final Entity entity = this.entity;
++            final double visibleRange = Math.min(range, ChunkMap.this.getPlayerViewDistance(player) * 16);
++            if (!(distanceSquared <= visibleRange * visibleRange)) {
++                return false;
++            }
++            if (rangeY != -1.0) {
++                final double dy = player.getY() - entity.getY();
++                if (!(dy * dy <= rangeY * rangeY)) {
++                    return false;
++                }
++            }
++            final ChunkPos chunkPos = entity.chunkPosition();
++            return entity.broadcastToPlayer(player)
++                && ChunkMap.this.isChunkTracked(player, chunkPos.x(), chunkPos.z())
++                && player.getBukkitEntity().canSee(entity.getBukkitEntity());
++        }
++
++        // -Dopt.trackerLoop.check=true: a copy of the test in updatePlayer
++        private boolean isVisibleReference(final ServerPlayer player) {
++            final double deltaToPlayerX = player.getX() - this.entity.getX();
++            final double deltaToPlayerZ = player.getZ() - this.entity.getZ();
++            final int playerViewDistance = ChunkMap.this.getPlayerViewDistance(player);
++            final double visibleRange = Math.min(this.getEffectiveRange(), playerViewDistance * 16);
++            final double distanceSquared = deltaToPlayerX * deltaToPlayerX + deltaToPlayerZ * deltaToPlayerZ;
++            final double rangeSquared = visibleRange * visibleRange;
++            boolean visibleToPlayer = distanceSquared <= rangeSquared;
++            if (visibleToPlayer && level.paperConfig().entities.trackingRangeY.enabled) {
++                final double rangeY = level.paperConfig().entities.trackingRangeY.get(this.entity, -1);
++                if (rangeY != -1) {
++                    final double deltaToPlayerY = player.getY() - this.entity.getY();
++                    visibleToPlayer = deltaToPlayerY * deltaToPlayerY <= rangeY * rangeY;
++                }
++            }
++            return visibleToPlayer
++                && this.entity.broadcastToPlayer(player)
++                && ChunkMap.this.isChunkTracked(player, this.entity.chunkPosition().x(), this.entity.chunkPosition().z())
++                && player.getBukkitEntity().canSee(this.entity.getBukkitEntity());
++        }
++        // opt-tracker end
++
+         @Override
+         public final void moonrise$removeNonTickThreadPlayers() {
+             boolean foundToRemove = false;

@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:23:27 -0500
+Subject: [PATCH] Full chunks: plain map with a one-entry cache for the main
+ thread
+
+Every full chunk lookup went through the concurrent map. Full chunks only
+change on the tick thread, so that thread now reads a plain copy; all other
+threads keep reading the concurrent map. If another thread ever writes (the
+watchdog during a crash), the plain copy is abandoned for good.
+
+Idea from Leaf's 'thread unsafe chunk map' patch by hayanesuru; the chunk
+holder half of that patch is left out because holders can be created off the
+tick thread here.
+
+-Dopt.mainChunkMap.off=true restores the old lookups,
+-Dopt.mainChunkMap.check=true compares every lookup with the concurrent map.
+
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index e7c3b2bece2fad68599d69afdf9485eaec85abfb..76455ef07f3914179c3d23db1c41d149b519f3ac 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -86,6 +86,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     @Override
+     public final void moonrise$setFullChunk(final int chunkX, final int chunkZ, final LevelChunk chunk) {
+         final long key = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ);
++        this.updateMainThreadFullChunks(key, chunk); // Main thread map of full chunks
+         if (chunk == null) {
+             this.fullChunks.remove(key);
+         } else {
+@@ -93,9 +94,60 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         }
+     }
+ 
++    // Main thread map of full chunks start
++    // A plain copy of fullChunks for the thread that owns this chunk source; every other thread keeps using the
++    // concurrent map. The only writer of both maps is moonrise$setFullChunk (full status changes, tick thread only).
++    // Idea from Leaf's "thread unsafe chunk map" patch.
++    private static final boolean MAIN_CHUNK_MAP = !Boolean.getBoolean("opt.mainChunkMap.off");
++    private static final boolean MAIN_CHUNK_MAP_CHECK = Boolean.getBoolean("opt.mainChunkMap.check");
++    private final it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap<LevelChunk> mainThreadFullChunks = new it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap<>(1024, 0.5f);
++    private long lastFullChunkKey;
++    private @Nullable LevelChunk lastFullChunk; // null when there is no cached lookup
++    private volatile boolean mainThreadFullChunksStale; // set for good once another thread (e.g. the watchdog on a crash) writes
++
++    private void updateMainThreadFullChunks(final long key, final @Nullable LevelChunk chunk) {
++        if (!MAIN_CHUNK_MAP) {
++            return;
++        }
++        if (Thread.currentThread() != this.mainThread) {
++            this.mainThreadFullChunksStale = true;
++            return;
++        }
++        this.lastFullChunk = null;
++        if (this.mainThreadFullChunksStale) {
++            this.mainThreadFullChunks.clear(); // no longer read
++        } else if (chunk == null) {
++            this.mainThreadFullChunks.remove(key);
++        } else {
++            this.mainThreadFullChunks.put(key, chunk);
++        }
++    }
++
++    private @Nullable LevelChunk lookupFullChunk(final long key) {
++        if (!MAIN_CHUNK_MAP || Thread.currentThread() != this.mainThread || this.mainThreadFullChunksStale) {
++            return this.fullChunks.get(key);
++        }
++        final LevelChunk last = this.lastFullChunk;
++        final LevelChunk ret;
++        if (last != null && this.lastFullChunkKey == key) {
++            ret = last;
++        } else {
++            ret = this.mainThreadFullChunks.get(key);
++            if (ret != null) {
++                this.lastFullChunkKey = key;
++                this.lastFullChunk = ret;
++            }
++        }
++        if (MAIN_CHUNK_MAP_CHECK && ret != this.fullChunks.get(key)) {
++            throw new IllegalStateException("Main thread chunk map differs at " + ChunkPos.unpack(key) + ": " + ret + ", expected " + this.fullChunks.get(key));
++        }
++        return ret;
++    }
++    // Main thread map of full chunks end
++
+     @Override
+     public final LevelChunk moonrise$getFullChunkIfLoaded(final int chunkX, final int chunkZ) {
+-        return this.fullChunks.get(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ));
++        return this.lookupFullChunk(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ));
+     }
+ 
+     @Override
+@@ -319,7 +371,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+     @Nullable
+     public LevelChunk getChunkAtIfLoadedImmediately(int x, int z) {
+-        return this.fullChunks.get(ChunkPos.pack(x, z));
++        return this.lookupFullChunk(ChunkPos.pack(x, z));
+     }
+     // Paper end
+ 
+@@ -348,7 +400,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public @Nullable ChunkAccess getChunk(final int x, final int z, final ChunkStatus targetStatus, final boolean loadOrGenerate) {
+         // Paper start - rewrite chunk system
+         if (targetStatus == ChunkStatus.FULL) {
+-            final LevelChunk ret = this.fullChunks.get(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(x, z));
++            final LevelChunk ret = this.lookupFullChunk(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(x, z));
+ 
+             if (ret != null) {
+                 return ret;
+@@ -364,7 +416,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     @Override
+     public @Nullable LevelChunk getChunkNow(final int x, final int z) {
+         // Paper start - rewrite chunk system
+-        final LevelChunk ret = this.fullChunks.get(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(x, z));
++        final LevelChunk ret = this.lookupFullChunk(ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(x, z));
+         if (!ca.spottedleaf.moonrise.common.PlatformHooks.get().hasCurrentlyLoadingChunk()) {
+             return ret;
+         }
+@@ -684,14 +736,14 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         @Override
+         public LevelChunk get(final long chunkKey) {
+-            return ServerChunkCache.this.fullChunks.get(chunkKey);
++            return ServerChunkCache.this.lookupFullChunk(chunkKey);
+         }
+     };
+ 
+     private void getFullChunk(final long chunkKey, final Consumer<LevelChunk> output) {
+         // Paper start - rewrite chunk system
+         // note: bypass currentlyLoaded from getChunkNow
+-        final LevelChunk fullChunk = this.fullChunks.get(chunkKey);
++        final LevelChunk fullChunk = this.lookupFullChunk(chunkKey);
+         if (fullChunk != null) {
+             output.accept(fullChunk);
+         }

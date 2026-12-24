@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: mtbl23 <mbhangal23@gmail.com>
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 14:29:48 -0500
 Subject: [PATCH] Upkeep tier B: far chunks random tick every N-th tick with N
  times the speed (off by default)

@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:24:31 -0500
+Subject: [PATCH] Packet send: test the usual server thread case before the
+ packet type list
+
+Connection#send compared every packet with about 20 packet types before it looked at whether the server thread can send it anyway. Both tests
+are free of side effects and joined by OR, so testing the usual case first gives the same answer.
+
+Switch: -Dopt.sendOrder.off=true.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index a534b9d76653d85560db720ce3d83ab32a84c620..e476926c41b1ce7161da515dae866a02ab43f3bd 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -399,6 +399,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         });
+     }
+ 
++    private static final boolean SEND_ORDER = !Boolean.getBoolean("opt.sendOrder.off"); // opt-tracker
++
+     public void send(final Packet<?> packet) {
+         this.send(packet, null);
+     }
+@@ -415,7 +417,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+ 
+         packet.onPacketDispatch(this.getPlayer());
+-        if (connected && (InnerUtil.canSendImmediate(this, packet)
++        if (connected && (SEND_ORDER && InnerUtil.canSendOnMain(this, packet) || InnerUtil.canSendImmediate(this, packet) // opt-tracker - usual case first
+             || (io.papermc.paper.util.MCUtil.isMainThread() && packet.isReady() && this.pendingActions.isEmpty()
+             && (packet.getExtraPackets() == null || packet.getExtraPackets().isEmpty())))) {
+             this.sendPacket(packet, listener, flush);
+@@ -1028,6 +1030,15 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             }
+         }
+ 
++        // opt-tracker - the second half of the test in Connection#send; neither half has side effects, so their order does not matter
++        private static boolean canSendOnMain(final Connection connection, final net.minecraft.network.protocol.Packet<?> packet) {
++            if (!io.papermc.paper.util.MCUtil.isMainThread() || !packet.isReady() || !connection.pendingActions.isEmpty()) {
++                return false;
++            }
++            final java.util.List<Packet<?>> extraPackets = packet.getExtraPackets();
++            return extraPackets == null || extraPackets.isEmpty();
++        }
++
+         private static boolean canSendImmediate(final Connection connection, final net.minecraft.network.protocol.Packet<?> packet) {
+             return connection.isPending || connection.packetListener.protocol() != ConnectionProtocol.PLAY ||
+                 packet instanceof net.minecraft.network.protocol.common.ClientboundKeepAlivePacket ||

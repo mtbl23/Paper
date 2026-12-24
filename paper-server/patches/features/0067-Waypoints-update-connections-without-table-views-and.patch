@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: mtbl23 <mbhangal23@gmail.com>
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 15:01:32 -0500
 Subject: [PATCH] Waypoints: update connections without table views and skip
  the azimuth angle when it cannot reach the send threshold

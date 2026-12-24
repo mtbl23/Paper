@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:26:03 -0500
+Subject: [PATCH] Entities: on a block change only visit mobs with an
+ unfinished path
+
+More than one affected path, riders and classes of plugins use the original scan
+of all mobs, so the order of the path updates stays the same. The idea is from
+Lithium (entity.inactive_navigations, by 2No2Name, LGPL-3.0), the code is new.
+Kill switch: -Dopt.activeNavigations.off=true
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index a4d3e9b24dbf0366c88ac24af1dbab59daf09994..b98bd4d467a7d5032524623ea286cb08c9da2548 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -211,6 +211,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private final LevelTicks<Fluid> fluidTicks = new LevelTicks<>(this::isPositionTickingWithEntitiesLoaded);
+     private final PathTypeCache pathTypesByPosCache = new PathTypeCache();
+     private final Set<Mob> navigatingMobs = new ObjectOpenHashSet<>();
++    public final net.minecraft.world.entity.ai.navigation.ActiveNavigations activeNavigations = new net.minecraft.world.entity.ai.navigation.ActiveNavigations();
+     private volatile boolean isUpdatingNavigations;
+     protected final Raids raids;
+     private final ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new ObjectLinkedOpenHashSet<>();
+@@ -1879,7 +1880,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         VoxelShape oldShape = old.getCollisionShape(this, pos);
+         VoxelShape newShape = current.getCollisionShape(this, pos);
+         if (Shapes.joinIsNotEmpty(oldShape, newShape, BooleanOp.NOT_SAME)) {
+-            List<PathNavigation> navigationsToUpdate = new ObjectArrayList<>();
++            List<PathNavigation> navigationsToUpdate = this.activeNavigations.findAffected(pos, this.navigatingMobs);
++            if (net.minecraft.world.entity.ai.navigation.ActiveNavigations.CHECK) {
++                net.minecraft.world.entity.ai.navigation.ActiveNavigations.check(navigationsToUpdate, pos, this.navigatingMobs);
++            }
++            if (navigationsToUpdate == null) { // scan all mobs
++            navigationsToUpdate = new ObjectArrayList<>();
+ 
+             try { // Paper - catch CME see below why
+             for (Mob navigatingMob : this.navigatingMobs) {
+@@ -1897,6 +1903,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 return;
+             }
+             // Paper end - catch CME see below why
++            } // scan all mobs
+ 
+             try {
+                 this.isUpdatingNavigations = true;
+@@ -3152,6 +3159,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 }
+ 
+                 ServerLevel.this.navigatingMobs.add(mob);
++                ServerLevel.this.activeNavigations.startTracking(mob, mob.ownNavigation(), ServerLevel.this.navigatingMobs);
+             }
+ 
+             if (entity instanceof EnderDragon dragon) {
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 2c4f685aa0a68631c3b5324870f9c33ca40b0d13..c1c74dca9633060c18740f17ec23ca973cf035c8 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -276,6 +276,11 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         return this.jumpControl;
+     }
+ 
++    /** The navigation of this mob itself, also while it steers a vehicle. */
++    public final PathNavigation ownNavigation() {
++        return this.navigation;
++    }
++
+     public PathNavigation getNavigation() {
+         return this.getControlledVehicle() instanceof Mob riding ? riding.getNavigation() : this.navigation;
+     }
+diff --git a/net/minecraft/world/entity/ai/navigation/ActiveNavigations.java b/net/minecraft/world/entity/ai/navigation/ActiveNavigations.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e68e2452779309900209c49f4786e6023dbda995
+--- /dev/null
++++ b/net/minecraft/world/entity/ai/navigation/ActiveNavigations.java
+@@ -0,0 +1,123 @@
++package net.minecraft.world.entity.ai.navigation;
++
++import it.unimi.dsi.fastutil.objects.ObjectArrayList;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Set;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.entity.Mob;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The navigations of a level that have an unfinished path, so that a block change does not have to visit every mob. Finished,
++ * dropped and removed ones are taken out lazily. The list may hold more navigations than needed, never fewer: a navigation
++ * enters it when it gets a path, and again when its mob starts to be tracked.
++ *
++ * <p>The list has no useful order. The order of the path updates is visible to plugins, so when more than one navigation is
++ * affected, and in every case where a mob uses the navigation of another mob, the caller scans all mobs as before.
++ *
++ * <p>The idea is from Lithium (entity.inactive_navigations, by 2No2Name, LGPL-3.0). The code is our own.
++ */
++public final class ActiveNavigations {
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.activeNavigations.off");
++    public static final boolean CHECK = Boolean.getBoolean("opt.activeNavigations.check");
++    private static final int MIN_CLEANUP_SIZE = 256;
++
++    private final ArrayList<PathNavigation> navigations = new ArrayList<>();
++    private int cleanupSize = MIN_CLEANUP_SIZE;
++    private volatile boolean disabled;
++
++    /** Always scan all mobs from now on, for mobs or navigations whose behaviour is not known. */
++    public void disable() {
++        this.disabled = true;
++    }
++
++    void add(final PathNavigation navigation) {
++        // Off the tick thread the entity is not in the level yet, startTracking adds it
++        if (!ENABLED || navigation.inActiveNavigations || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++            return;
++        }
++
++        navigation.inActiveNavigations = true;
++        this.navigations.add(navigation);
++    }
++
++    /** Called when the mob enters navigatingMobs, which holds every mob a block change has to look at. */
++    public void startTracking(final Mob mob, final PathNavigation navigation, final Set<Mob> navigatingMobs) {
++        if (mob.getClass().getClassLoader() != Mob.class.getClassLoader()
++            || !(navigation.getLevel() instanceof net.minecraft.server.level.ServerLevel level) || level.activeNavigations != this) {
++            this.disable();
++        }
++        navigation.trackActivePath();
++
++        // Without block changes nothing else removes old entries
++        if (this.navigations.size() >= this.cleanupSize) {
++            for (int i = this.navigations.size() - 1; i >= 0; i--) {
++                if (isStale(this.navigations.get(i), navigatingMobs)) {
++                    this.removeAt(i);
++                }
++            }
++            this.cleanupSize = Math.max(MIN_CLEANUP_SIZE, this.navigations.size() * 2);
++        }
++    }
++
++    private static boolean isStale(final PathNavigation navigation, final Set<Mob> navigatingMobs) {
++        if (!navigation.hasUnfinishedPath()) {
++            return true;
++        }
++        final Mob mob = navigation.getMob();
++        return mob.isRemoved() && !mob.isVehicle() && !navigatingMobs.contains(mob);
++    }
++
++    private void removeAt(final int index) {
++        this.navigations.get(index).inActiveNavigations = false;
++        final PathNavigation last = this.navigations.remove(this.navigations.size() - 1);
++        if (index < this.navigations.size()) {
++            this.navigations.set(index, last);
++        }
++    }
++
++    /** The navigations that must update their path after a change at pos, or null if all mobs have to be scanned to know. */
++    public @Nullable List<PathNavigation> findAffected(final BlockPos pos, final Set<Mob> navigatingMobs) {
++        if (!ENABLED || this.disabled) {
++            return null;
++        }
++
++        PathNavigation affected = null;
++        for (int i = this.navigations.size() - 1; i >= 0; i--) { // backwards: removeAt moves an entry that was already visited
++            final PathNavigation navigation = this.navigations.get(i);
++            if (isStale(navigation, navigatingMobs)) {
++                this.removeAt(i);
++            } else if (navigation.shouldRecomputePath(pos)) {
++                if (affected != null) {
++                    return null; // the order matters
++                }
++                affected = navigation;
++            }
++        }
++
++        if (affected == null) {
++            return List.of();
++        }
++
++        final Mob mob = affected.getMob();
++        if (mob.isVehicle() || mob.getNavigation() != affected) {
++            return null; // a rider can steer with the navigation of its vehicle
++        }
++        return navigatingMobs.contains(mob) ? List.of(affected) : List.of();
++    }
++
++    public static void check(final @Nullable List<PathNavigation> actual, final BlockPos pos, final Set<Mob> navigatingMobs) {
++        final List<PathNavigation> expected = new ObjectArrayList<>();
++        for (final Mob mob : navigatingMobs) {
++            final PathNavigation navigation = mob.getNavigation();
++            if (navigation.shouldRecomputePath(pos)) {
++                expected.add(navigation);
++            }
++        }
++        io.papermc.paper.optcheck.OptCheck.count("activeNavigations." + (actual == null ? "fullScan" : "affected" + actual.size()));
++        if (actual != null && !actual.equals(expected)) {
++            io.papermc.paper.optcheck.OptCheck.fail("activeNavigations", "expected " + expected + " but got " + actual + " at " + pos);
++        }
++    }
++}
+diff --git a/net/minecraft/world/entity/ai/navigation/FlyingPathNavigation.java b/net/minecraft/world/entity/ai/navigation/FlyingPathNavigation.java
+index e44814cfb6afb594456b8215bd13a92e93de2c85..9673df233061c3f6d462f4a5f4ccca8750340d63 100644
+--- a/net/minecraft/world/entity/ai/navigation/FlyingPathNavigation.java
++++ b/net/minecraft/world/entity/ai/navigation/FlyingPathNavigation.java
+@@ -43,6 +43,7 @@ public class FlyingPathNavigation extends PathNavigation {
+ 
+     @Override
+     public void tick() {
++        this.trackActivePath(); // as in PathNavigation
+         this.tick++;
+         if (this.hasDelayedRecomputation) {
+             this.recomputePath();
+diff --git a/net/minecraft/world/entity/ai/navigation/PathNavigation.java b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+index 3f7fb128aa161008b18e0f8d342af4dc4f069603..0d61180a8db571e205ecbfd52c1392f957631664 100644
+--- a/net/minecraft/world/entity/ai/navigation/PathNavigation.java
++++ b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+@@ -55,10 +55,14 @@ public abstract class PathNavigation {
+     public final PathFinder pathFinder;
+     private boolean isStuck;
+     private float requiredPathLength = 16.0F;
++    public boolean inActiveNavigations; // only written by ActiveNavigations
+ 
+     public PathNavigation(final Mob mob, final Level level) {
+         this.mob = mob;
+         this.level = level;
++        if (level instanceof ServerLevel serverLevel && this.getClass().getClassLoader() != PathNavigation.class.getClassLoader()) {
++            serverLevel.activeNavigations.disable(); // a navigation of a plugin may write the path or override shouldRecomputePath
++        }
+         this.pathFinder = this.createPathFinder(Mth.floor(mob.getAttributeBaseValue(Attributes.FOLLOW_RANGE) * 16.0));
+         if (level instanceof ServerLevel serverLevel) {
+             ServerDebugSubscribers subscribers = serverLevel.getServer().debugSubscribers();
+@@ -104,6 +108,7 @@ public abstract class PathNavigation {
+         } else if (this.targetPos != null) {
+             this.path = null;
+             this.path = this.createPath(this.targetPos, this.reachRange);
++            this.trackActivePath();
+             this.timeLastRecompute = this.level.getGameTime();
+             this.hasDelayedRecomputation = false;
+         }
+@@ -252,6 +257,7 @@ public abstract class PathNavigation {
+ 
+         if (!newPath.sameAs(this.path)) {
+             this.path = newPath;
++            this.trackActivePath();
+         }
+ 
+         if (this.isDone()) {
+@@ -274,7 +280,28 @@ public abstract class PathNavigation {
+         return this.path;
+     }
+ 
++    /** Whether there is a path that is not finished. shouldRecomputePath is false without one. */
++    public final boolean hasUnfinishedPath() {
++        return this.path != null && !this.path.isDone();
++    }
++
++    public final Mob getMob() {
++        return this.mob;
++    }
++
++    public final Level getLevel() {
++        return this.level;
++    }
++
++    // Must follow every write of a path that is not null
++    public final void trackActivePath() {
++        if (!this.inActiveNavigations && this.hasUnfinishedPath() && this.level instanceof ServerLevel serverLevel) {
++            serverLevel.activeNavigations.add(this);
++        }
++    }
++
+     public void tick() {
++        this.trackActivePath(); // only finds something new if a plugin rewound a finished path
+         this.tick++;
+         if (this.hasDelayedRecomputation) {
+             this.recomputePath();

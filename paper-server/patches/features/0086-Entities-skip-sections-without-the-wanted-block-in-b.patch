@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:30:29 -0500
+Subject: [PATCH] Entities: skip sections without the wanted block in block
+ search goals
+
+Zombies looking for turtle eggs, cats, foxes, rabbits and turtles ask the block
+palette of each section in range first. Same positions, same order, same result.
+Kill switch: -Dopt.blockSearch.off=true
+
+diff --git a/net/minecraft/world/entity/ai/goal/CatLieOnBlockGoal.java b/net/minecraft/world/entity/ai/goal/CatLieOnBlockGoal.java
+index 9557a83b255b61b72a34239cb7560daa8248edee..f11fd40c0d0fa466fcda756b883c8098297d2820 100644
+--- a/net/minecraft/world/entity/ai/goal/CatLieOnBlockGoal.java
++++ b/net/minecraft/world/entity/ai/goal/CatLieOnBlockGoal.java
+@@ -50,6 +50,11 @@ public class CatLieOnBlockGoal extends MoveToBlockGoal {
+         }
+     }
+ 
++    @Override
++    protected java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> targetStateFilter() {
++        return state -> state.is(BlockTags.CATS_CAN_LIE_ON);
++    }
++
+     @Override
+     protected boolean isValidTarget(final LevelReader level, final BlockPos pos) {
+         return level.isEmptyBlock(pos.above()) && level.getBlockState(pos).is(BlockTags.CATS_CAN_LIE_ON);
+diff --git a/net/minecraft/world/entity/ai/goal/CatSitOnBlockGoal.java b/net/minecraft/world/entity/ai/goal/CatSitOnBlockGoal.java
+index 10f09005a413e846c8f22271c69cecc816d8562e..e72fcdef6ccaeb8412b4f0958abfd747dbde7027 100644
+--- a/net/minecraft/world/entity/ai/goal/CatSitOnBlockGoal.java
++++ b/net/minecraft/world/entity/ai/goal/CatSitOnBlockGoal.java
+@@ -54,6 +54,11 @@ public class CatSitOnBlockGoal extends MoveToBlockGoal {
+         this.cat.setInSittingPose(this.isReachedTarget());
+     }
+ 
++    @Override
++    protected java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> targetStateFilter() {
++        return state -> state.is(BlockTags.CATS_CAN_SIT_ON);
++    }
++
+     @Override
+     protected boolean isValidTarget(final LevelReader level, final BlockPos pos) {
+         if (!level.isEmptyBlock(pos.above())) {
+diff --git a/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java b/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
+index c6e9b155c2341c13d569f28f54f0c1d2d7313676..1da1fd761f40356b5418d82b93265b293d9caed7 100644
+--- a/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
++++ b/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
+@@ -9,6 +9,9 @@ public abstract class MoveToBlockGoal extends Goal {
+     private static final int GIVE_UP_TICKS = 1200;
+     private static final int STAY_TICKS = 1200;
+     private static final int INTERVAL_TICKS = 200;
++    // Ask the block palettes which sections can hold a wanted block before testing thousands of positions
++    private static final boolean SECTION_FILTER = !Boolean.getBoolean("opt.blockSearch.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.blockSearch.check");
+     protected final PathfinderMob mob;
+     public final double speedModifier;
+     protected int nextStartTick;
+@@ -108,7 +111,123 @@ public abstract class MoveToBlockGoal extends Goal {
+         return this.reachedTarget;
+     }
+ 
++    /**
++     * A condition that the block at every position accepted by isValidTarget meets, or null if there is none. isValidTarget must
++     * have no side effects when it returns false. Not used for goals of plugins, which may override isValidTarget only.
++     */
++    protected java.util.function.@org.jspecify.annotations.Nullable Predicate<net.minecraft.world.level.block.state.BlockState> targetStateFilter() {
++        return null;
++    }
++
++    /** Whether isValidTarget returns false in chunks that are not loaded, instead of loading them. */
++    protected boolean ignoresUnloadedChunks() {
++        return false;
++    }
++
++    /**
++     * The sections in search range that may hold a target, or null if every position has to be tested. Indexed by
++     * ((x * sizeZ) + z) * sizeY + y, relative to the section of the lowest corner.
++     */
++    private boolean @org.jspecify.annotations.Nullable [] findCandidateSections(
++        final int minX, final int minY, final int minZ, final int maxX, final int maxY, final int maxZ
++    ) {
++        final java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> filter = this.targetStateFilter();
++        if (filter == null
++            || this.getClass().getClassLoader() != MoveToBlockGoal.class.getClassLoader()
++            // read for positions outside of the world and in empty sections, whatever the palette says
++            || filter.test(net.minecraft.world.level.block.Blocks.AIR.defaultBlockState())
++            || filter.test(net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState())) {
++            return null;
++        }
++
++        final LevelReader level = this.mob.level();
++        final int sizeY = maxY - minY + 1;
++        final boolean[] candidates = new boolean[(maxX - minX + 1) * (maxZ - minZ + 1) * sizeY];
++        int index = 0;
++        for (int x = minX; x <= maxX; x++) {
++            for (int z = minZ; z <= maxZ; z++, index += sizeY) {
++                final net.minecraft.world.level.chunk.ChunkAccess chunk = level.getChunkIfLoadedImmediately(x, z);
++                if (chunk == null) {
++                    if (this.ignoresUnloadedChunks()) {
++                        continue;
++                    }
++                    return null;
++                }
++
++                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                for (int y = minY; y <= maxY; y++) {
++                    final int sectionIndex = chunk.getSectionIndexFromSectionY(y);
++                    if (sectionIndex >= 0 && sectionIndex < sections.length) {
++                        final net.minecraft.world.level.chunk.LevelChunkSection section = sections[sectionIndex];
++                        candidates[index + y - minY] = !section.hasOnlyAir() && section.maybeHas(filter);
++                    }
++                }
++            }
++        }
++        return candidates;
++    }
++
++    // Same positions in the same order as findNearestBlock, without those in sections that cannot hold a target
++    private boolean findNearestBlockInSections(
++        final boolean[] candidates, final int minX, final int minY, final int minZ, final int sizeY, final int sizeZ
++    ) {
++        boolean any = CHECK;
++        for (final boolean candidate : candidates) {
++            any |= candidate;
++        }
++        if (CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("blockSearch." + this.getClass().getSimpleName());
++        }
++        if (!any) {
++            return false;
++        }
++
++        final BlockPos mobPos = this.mob.blockPosition();
++        final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++        for (int y = this.verticalSearchStart; y <= this.verticalSearchRange; y = y > 0 ? -y : 1 - y) {
++            for (int r = 0; r < this.searchRange; r++) {
++                for (int x = 0; x <= r; x = x > 0 ? -x : 1 - x) {
++                    for (int z = x < r && x > -r ? r : 0; z <= r; z = z > 0 ? -z : 1 - z) {
++                        pos.setWithOffset(mobPos, x, y - 1, z);
++                        final int index = (((pos.getX() >> 4) - minX) * sizeZ + (pos.getZ() >> 4) - minZ) * sizeY + (pos.getY() >> 4) - minY;
++                        if (!candidates[index]) {
++                            if (CHECK && this.mob.isWithinHome(pos) && this.isValidTarget(this.mob.level(), pos)) {
++                                io.papermc.paper.optcheck.OptCheck.fail("blockSearch", this.getClass() + " skipped a target at " + pos);
++                            }
++                            continue;
++                        }
++                        if (this.mob.isWithinHome(pos) && this.isValidTarget(this.mob.level(), pos)) {
++                            if (CHECK) {
++                                io.papermc.paper.optcheck.OptCheck.count("blockSearch.found." + this.getClass().getSimpleName());
++                            }
++                            this.blockPos = pos;
++                            this.mob.movingTarget = pos.immutable();
++                            return true;
++                        }
++                    }
++                }
++            }
++        }
++
++        return false;
++    }
++
+     protected boolean findNearestBlock() {
++        if (SECTION_FILTER) {
++            final BlockPos center = this.mob.blockPosition();
++            final int horizontal = this.searchRange - 1;
++            final int vertical = Math.max(Math.abs(this.verticalSearchStart), this.verticalSearchRange);
++            final int minX = (center.getX() - horizontal) >> 4;
++            final int minY = (center.getY() - 1 - vertical) >> 4;
++            final int minZ = (center.getZ() - horizontal) >> 4;
++            final int maxX = (center.getX() + horizontal) >> 4;
++            final int maxY = (center.getY() - 1 + vertical) >> 4;
++            final int maxZ = (center.getZ() + horizontal) >> 4;
++            final boolean[] candidates = this.findCandidateSections(minX, minY, minZ, maxX, maxY, maxZ);
++            if (candidates != null) {
++                return this.findNearestBlockInSections(candidates, minX, minY, minZ, maxY - minY + 1, maxZ - minZ + 1);
++            }
++        }
+         int horizontalSearch = this.searchRange;
+         int verticalSearch = this.verticalSearchRange;
+         BlockPos mobPos = this.mob.blockPosition();
+diff --git a/net/minecraft/world/entity/ai/goal/RemoveBlockGoal.java b/net/minecraft/world/entity/ai/goal/RemoveBlockGoal.java
+index 7f93335c30da56c913e1fbae4b8b82f3c7e051e9..b4c0cd55c6bfe0d647535a7e7a93e81c2333855a 100644
+--- a/net/minecraft/world/entity/ai/goal/RemoveBlockGoal.java
++++ b/net/minecraft/world/entity/ai/goal/RemoveBlockGoal.java
+@@ -143,6 +143,16 @@ public class RemoveBlockGoal extends MoveToBlockGoal {
+         return null;
+     }
+ 
++    @Override
++    protected java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> targetStateFilter() {
++        return state -> state.is(this.blockToRemove);
++    }
++
++    @Override
++    protected boolean ignoresUnloadedChunks() {
++        return true;
++    }
++
+     @Override
+     protected boolean isValidTarget(final LevelReader level, final BlockPos pos) {
+         ChunkAccess chunk = level.getChunkIfLoadedImmediately(pos.getX() >> 4, pos.getZ() >> 4); // Paper - Prevent AI rules from loading chunks
+diff --git a/net/minecraft/world/entity/animal/fox/Fox.java b/net/minecraft/world/entity/animal/fox/Fox.java
+index 8f2cd8975625beacdad077b8d31a33dab4145624..6462c85037be38ef0661cb08b0b9513f751cfa0c 100644
+--- a/net/minecraft/world/entity/animal/fox/Fox.java
++++ b/net/minecraft/world/entity/animal/fox/Fox.java
+@@ -954,6 +954,11 @@ public class Fox extends Animal {
+             return this.tryTicks % 100 == 0;
+         }
+ 
++        @Override
++        protected java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> targetStateFilter() {
++            return state -> state.is(Blocks.SWEET_BERRY_BUSH) || CaveVines.hasGlowBerries(state);
++        }
++
+         @Override
+         protected boolean isValidTarget(final LevelReader level, final BlockPos pos) {
+             BlockState blockState = level.getBlockState(pos);
+diff --git a/net/minecraft/world/entity/animal/rabbit/Rabbit.java b/net/minecraft/world/entity/animal/rabbit/Rabbit.java
+index de39f94ed46c095f3b14eb0dc4589b7b9ebb4f79..5241ffd18b9e1b250535d935df29dedc9e8c5522 100644
+--- a/net/minecraft/world/entity/animal/rabbit/Rabbit.java
++++ b/net/minecraft/world/entity/animal/rabbit/Rabbit.java
+@@ -654,6 +654,11 @@ public class Rabbit extends Animal {
+             }
+         }
+ 
++        @Override
++        protected java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> targetStateFilter() {
++            return state -> state.is(BlockTags.SUPPORTS_CROPS);
++        }
++
+         @Override
+         protected boolean isValidTarget(final LevelReader level, final BlockPos pos) {
+             BlockState state = level.getBlockState(pos);
+diff --git a/net/minecraft/world/entity/animal/turtle/Turtle.java b/net/minecraft/world/entity/animal/turtle/Turtle.java
+index b8573f3739f06d26c0f83b9e756f1d6cf582108d..d0125193c80675f9d7b46ac1988e0c896b00ad74 100644
+--- a/net/minecraft/world/entity/animal/turtle/Turtle.java
++++ b/net/minecraft/world/entity/animal/turtle/Turtle.java
+@@ -482,6 +482,11 @@ public class Turtle extends Animal {
+             }
+         }
+ 
++        @Override
++        protected java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> targetStateFilter() {
++            return state -> state.is(net.minecraft.tags.BlockTags.SAND);
++        }
++
+         @Override
+         protected boolean isValidTarget(final LevelReader level, final BlockPos pos) {
+             return level.isEmptyBlock(pos.above()) && TurtleEggBlock.isSand(level, pos);

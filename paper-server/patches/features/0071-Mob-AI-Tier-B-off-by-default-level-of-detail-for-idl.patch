@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: mtbl23 <mbhangal23@gmail.com>
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 14:14:49 -0500
 Subject: [PATCH] Mob AI (Tier B, off by default): level of detail for idle
  mobs far from every player
@@ -13,7 +13,6 @@ brain every brain-rate ticks. Staggered by entity id. Running goals that need
 an update every tick, navigation and controls still run every tick. Mobs near a
 player are on the vanilla schedule on the very next tick.
 
-Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 
 diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
 index 829f7685904fd741e00403647ae76d32275c34a3..64fd4cae0bec6f2d910c2cb2925c7231a663fc9a 100644

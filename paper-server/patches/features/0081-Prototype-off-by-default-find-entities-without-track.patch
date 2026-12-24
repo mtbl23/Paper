@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:47:19 -0500
+Subject: [PATCH] Prototype, off by default: find entities without tracking
+ changes on worker threads
+
+Before the serial tracker loop, worker threads and the server thread run the read-only player tests and note the entities for which no player
+starts or stops tracking. The serial loop keeps its order and does everything that sends, writes or calls plugins; it only skips the player
+tests of those entities, and stops trusting the notes as soon as an event listener, a map renderer or a plugin's own tracker class ran.
+
+Switch: -Dopt.trackerParallel=<worker threads> (0 = off, the default), -Dopt.trackerParallel.minEntities=256.
+Check: -Dopt.trackerLoop.check=true recomputes every result before it is used.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index a2370bc25668ab2869e4ad29654901946d4003cd..3afe5e723eb05d6927700456c1353661ec6b81eb 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1084,6 +1084,20 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     // Paper start - optimise entity tracker
+     private static final boolean TRACKER_ARRAY = !Boolean.getBoolean("opt.trackerArray.off"); // opt-tracker
+     private TrackedEntityList trackerEntities = new TrackedEntityList(); // opt-tracker - trackers beside the entities
++    // opt-tracker start - parallel prototype: the results of this run hold until plugin code runs
++    private long precomputeRun;
++    private int precomputePluginCalls;
++
++    private boolean isPrecomputeValid(final long run) {
++        return run != 0L && run == this.precomputeRun
++            && this.precomputePluginCalls == TrackerPrecompute.pluginCalls;
++    }
++
++    /** Plugin code that is not an event listener (a map renderer) is about to run inside the tracker loop. */
++    void invalidatePrecompute() {
++        this.precomputeRun = 0L;
++    }
++    // opt-tracker end
+     private boolean iteratingTrackerEntities = false;
+ 
+     private void checkIteratingTrackerEntities() {
+@@ -1109,6 +1123,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             final TrackedEntityList trackerEntities = this.trackerEntities;
+             final Entity[] trackerEntitiesRaw = trackerEntities.entities();
+             final ChunkMap.TrackedEntity[] trackersRaw = trackerEntities.trackers();
++            this.precomputeRun = TRACKER_LOOP && TRACKER_ARRAY ? TrackerPrecompute.run(trackerEntities) : 0L; // off by default
++            this.precomputePluginCalls = TrackerPrecompute.pluginCalls;
+             // opt-tracker end
+             for (int i = 0, len = trackerEntities.size(); i < len; ++i) {
+                 final Entity entity = trackerEntitiesRaw[i];
+@@ -1323,8 +1339,16 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             // plugins (NPC plugins for example) may install a subclass that overrides updatePlayer: those keep the call per player
+             final boolean fastLoop = TRACKER_LOOP && this.getClass() == TrackedEntity.class;
+             if (fastLoop) {
+-                this.updateNearbyPlayers(playersRaw, players.size());
++                if (ChunkMap.this.isPrecomputeValid(this.precomputedRun)) {
++                    this.minViewerDistSq = this.precomputedMinDistSq;
++                    if (TRACKER_LOOP_CHECK) {
++                        this.checkPrecomputed(playersRaw, players.size());
++                    }
++                } else {
++                    this.updateNearbyPlayers(playersRaw, players.size(), false);
++                }
+             } else {
++            ChunkMap.this.invalidatePrecompute();
+             // opt-tracker end
+             for (int i = 0, len = players.size(); i < len; ++i) {
+                 final ServerPlayer player = playersRaw[i];
+@@ -1348,9 +1372,10 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+          * Same result as calling {@link #updatePlayer} for every player in order. Position, tracking range and chunk of the entity are read once
+          * instead of once per player, and a player whose tracked state does not change costs no more than the visibility test. Every change of
+          * state still goes through updatePlayer; it runs plugin events and pairing code that may move or change the entity, so the values are
+-         * read again after it.
++         * read again after it. With readOnly (parallel prototype) nothing is written but precomputedMinDistSq, and the result is false as soon
++         * as a pair would change state.
+          */
+-        private void updateNearbyPlayers(final ServerPlayer[] players, final int len) {
++        private boolean updateNearbyPlayers(final ServerPlayer[] players, final int len, final boolean readOnly) {
+             final Entity entity = this.entity;
+             final Set<ServerPlayerConnection> seenBy = this.seenBy;
+             boolean refresh = true;
+@@ -1359,6 +1384,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             int range = 0;
+             double maxDistanceSquared = 0.0;
+             double rangeY = -1.0;
++            double minDistanceSquared = Double.MAX_VALUE;
+ 
+             for (int i = 0; i < len; ++i) {
+                 final ServerPlayer player = players[i];
+@@ -1387,11 +1413,61 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 }
+ 
+                 if (visible != (!seenBy.isEmpty() && seenBy.contains(player.connection))) {
++                    if (readOnly) {
++                        return false;
++                    }
+                     this.updatePlayer(player);
+                     refresh = true;
+-                } else if (visible && distanceSquared < this.minViewerDistSq) {
+-                    this.minViewerDistSq = distanceSquared;
++                } else if (visible && distanceSquared < minDistanceSquared) {
++                    minDistanceSquared = distanceSquared;
++                }
++            }
++
++            if (readOnly) {
++                this.precomputedMinDistSq = minDistanceSquared;
++            } else if (minDistanceSquared < this.minViewerDistSq) { // updatePlayer may have set it as well
++                this.minViewerDistSq = minDistanceSquared;
++            }
++            return true;
++        }
++
++        // parallel prototype, see TrackerPrecompute
++        private long precomputedRun;
++        private double precomputedMinDistSq;
++
++        void precompute(final Entity entity, final long run) {
++            if (this.getClass() != TrackedEntity.class || ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity() != this) {
++                return;
++            }
++            final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk chunk = ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)entity).moonrise$getChunkData().nearbyPlayers;
++            if (chunk == null) {
++                return;
++            }
++            final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> players = chunk.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.VIEW_DISTANCE);
++            if (players != null && this.updateNearbyPlayers(players.getRawDataUnchecked(), players.size(), true)) {
++                this.precomputedRun = run;
++            }
++        }
++
++        private void checkPrecomputed(final ServerPlayer[] players, final int len) {
++            double min = Double.MAX_VALUE;
++            for (int i = 0; i < len; ++i) {
++                final ServerPlayer player = players[i];
++                if (player == this.entity) {
++                    continue;
+                 }
++                final boolean visible = this.isVisibleReference(player);
++                if (visible != this.seenBy.contains(player.connection)) {
++                    throw new IllegalStateException("opt.trackerParallel: stale result for " + this.entity + " and " + player);
++                }
++                if (visible) {
++                    final double dx = player.getX() - this.entity.getX();
++                    final double dz = player.getZ() - this.entity.getZ();
++                    min = Math.min(min, dx * dx + dz * dz);
++                }
++            }
++            if (min != this.minViewerDistSq) {
++                throw new IllegalStateException("opt.trackerParallel: distance " + this.minViewerDistSq + " instead of " + min + " for " + this.entity);
+             }
+         }
+ 
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index a08968dc0f1bf501de8f80b0d6a3c6f270461e91..c829d610f8eae089275efa64640e4338172319bf 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -133,6 +133,7 @@ public class ServerEntity {
+                 MapId id = frame.cachedMapId; // Paper - Perf: Cache map ids on item frames
+                 MapItemSavedData data = MapItem.getSavedData(id, this.level);
+                 if (data != null) {
++                    this.level.getChunkSource().chunkMap.invalidatePrecompute(); // opt-tracker - map renderers are plugin code
+                     for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) { // Paper
+                         final ServerPlayer player = connection.getPlayer(); // Paper
+                         data.tickCarriedBy(player, itemStack, frame);
+diff --git a/net/minecraft/server/level/TrackerPrecompute.java b/net/minecraft/server/level/TrackerPrecompute.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfe305a261ebb83030c3b9f0939f8dbc8fa85c0e
+--- /dev/null
++++ b/net/minecraft/server/level/TrackerPrecompute.java
+@@ -0,0 +1,87 @@
++package net.minecraft.server.level;
++
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.locks.LockSupport;
++import net.minecraft.world.entity.Entity;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Prototype, off by default (-Dopt.trackerParallel=&lt;worker threads&gt;). Before the serial tracker loop, worker threads and the server thread
++ * find the entities for which no player's tracked state changes this tick. This pass only reads game state (and each tracker's two result
++ * fields are written by the one thread that claimed it) and the server thread takes part in it and leaves only when every claimed entity is
++ * done, so nothing writes while it runs. The serial loop then runs as always and in the same order, and only skips the player tests of those
++ * entities. It stops using the results as soon as any plugin code ran, because that may change what was tested.
++ */
++public final class TrackerPrecompute {
++    public static final int WORKERS = Math.min(16, Integer.getInteger("opt.trackerParallel", 0));
++    private static final int MIN_ENTITIES = Integer.getInteger("opt.trackerParallel.minEntities", 256);
++    private static final int BATCH = 32;
++    private static final @Nullable TrackerPrecompute INSTANCE = WORKERS > 0 ? new TrackerPrecompute() : null;
++
++    /** Synchronous event calls that had a listener: plugin code ran. Server thread only. */
++    public static int pluginCalls;
++    private static long lastRun; // server thread only, never reused, so a stale result can not match
++
++    private record Job(TrackedEntityList list, int size, long run, AtomicInteger next, AtomicInteger done) {
++        void work() {
++            for (int from; (from = this.next.getAndAdd(BATCH)) < this.size;) {
++                final int to = Math.min(this.size, from + BATCH);
++                try {
++                    final Entity[] entities = this.list.entities();
++                    final ChunkMap.TrackedEntity[] trackers = this.list.trackers();
++                    for (int i = from; i < to; ++i) {
++                        trackers[i].precompute(entities[i], this.run);
++                    }
++                } catch (final Throwable ignored) {
++                    // no result for the rest of this batch: the serial loop does the work itself and meets the same error there
++                } finally {
++                    this.done.addAndGet(to - from);
++                }
++            }
++        }
++    }
++
++    private final Thread[] threads = new Thread[WORKERS];
++    private volatile @Nullable Job job;
++
++    private TrackerPrecompute() {
++        for (int i = 0; i < WORKERS; ++i) {
++            final Thread thread = this.threads[i] = new Thread(this::runWorker, "Entity Tracker Worker #" + i);
++            thread.setDaemon(true);
++            thread.start();
++        }
++    }
++
++    private void runWorker() {
++        Job last = null;
++        while (true) {
++            final Job job = this.job;
++            if (job == null || job == last) {
++                LockSupport.park(this);
++                continue;
++            }
++            last = job;
++            job.work();
++        }
++    }
++
++    /** Returns the id the results of this pass carry, or 0 if there was no pass. */
++    static long run(final TrackedEntityList list) {
++        final TrackerPrecompute instance = INSTANCE;
++        final int size = list.size();
++        if (instance == null || size < MIN_ENTITIES) {
++            return 0L;
++        }
++        final Job job = new Job(list, size, ++lastRun, new AtomicInteger(), new AtomicInteger());
++        instance.job = job;
++        for (final Thread thread : instance.threads) {
++            LockSupport.unpark(thread);
++        }
++        job.work();
++        while (job.done.get() < size) {
++            Thread.onSpinWait();
++        }
++        instance.job = null; // do not keep the entities alive
++        return job.run;
++    }
++}

@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:25:28 -0500
+Subject: [PATCH] Entities: skip per slot equipment and enchantment work
+ without equipment
+
+Kill switch: -Dopt.equipmentSkip.off=true
+
+diff --git a/net/minecraft/world/entity/EntityEquipment.java b/net/minecraft/world/entity/EntityEquipment.java
+index 1aa888376784dfc9ddd9c4e2493031ff2a564b59..dd3089652a6b21cd9c4964dbafb99bced15cb3fd 100644
+--- a/net/minecraft/world/entity/EntityEquipment.java
++++ b/net/minecraft/world/entity/EntityEquipment.java
+@@ -46,7 +46,13 @@ public class EntityEquipment {
+         return true;
+     }
+ 
++    // Same result as isEmpty(), but free for an entity that never had an item set
++    public boolean hasNoItems() {
++        return this.items.isEmpty() || this.isEmpty();
++    }
++
+     public void tick(final Entity owner) {
++        if (LivingEntity.SKIP_EMPTY_EQUIPMENT && this.items.isEmpty()) return; // nothing to iterate
+         for (Entry<EquipmentSlot, ItemStack> entry : this.items.entrySet()) {
+             ItemStack item = entry.getValue();
+             if (!item.isEmpty()) {
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 59cac2f3b12d1d6ab5a715ceff01774bf54b3506..d7d63190dd985329a6c79b94ce50ec3681b493a9 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -237,6 +237,12 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     public CombatTracker combatTracker = new CombatTracker(this);
+     private final Map<Holder<MobEffect>, MobEffectInstance> activeEffects = Maps.newHashMap();
+     private final Map<EquipmentSlot, ItemStack> lastEquipmentItems = Util.makeEnumMap(EquipmentSlot.class, slot -> ItemStack.EMPTY);
++    // Skip the per slot equipment and enchantment work of entities without any equipment
++    public static final boolean SKIP_EMPTY_EQUIPMENT = !Boolean.getBoolean("opt.equipmentSkip.off");
++    public static final boolean CHECK_EMPTY_EQUIPMENT = Boolean.getBoolean("opt.equipmentSkip.check");
++    // Entity classes of plugins may override getItemBySlot or equipmentHasChanged, no class of the server overrides getItemBySlot
++    private final boolean serverEntityClass = this.getClass().getClassLoader() == LivingEntity.class.getClassLoader();
++    private boolean lastEquipmentHasItems = false; // false only if every stack in lastEquipmentItems is empty
+     private final LivingEntity.SwingState swingState = new LivingEntity.SwingState();
+     private boolean discardFriction = false;
+     public int removeArrowTime;
+@@ -2901,6 +2907,22 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         return this.equipment.get(slot);
+     }
+ 
++    // True only if getItemBySlot returns an empty stack for every slot
++    public final boolean hasNoEquipment() {
++        if (!this.serverEntityClass || !this.equipment.hasNoItems()) {
++            return false;
++        }
++        if (CHECK_EMPTY_EQUIPMENT) {
++            io.papermc.paper.optcheck.OptCheck.count("equipmentSkip.empty");
++            for (final EquipmentSlot slot : EquipmentSlot.VALUES) {
++                if (!this.getItemBySlot(slot).isEmpty()) {
++                    io.papermc.paper.optcheck.OptCheck.fail("equipmentSkip.empty", this + " has an item in " + slot);
++                }
++            }
++        }
++        return true;
++    }
++
+     public void setItemSlot(final EquipmentSlot slot, final ItemStack itemStack) {
+         // Paper start
+         this.setItemSlot(slot, itemStack, false);
+@@ -3576,6 +3598,18 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     protected @Nullable Map<EquipmentSlot, ItemStack> collectEquipmentChanges(final Map<EquipmentSlot, ItemStack> lastEquipmentItems) {
++        // No item now and none at the last update: no slot can have changed. SulfurCube also passes a map of its own, which is not covered by the flag
++        if (SKIP_EMPTY_EQUIPMENT && !this.lastEquipmentHasItems && lastEquipmentItems == this.lastEquipmentItems && this.hasNoEquipment()) {
++            if (CHECK_EMPTY_EQUIPMENT) {
++                io.papermc.paper.optcheck.OptCheck.count("equipmentSkip.changes");
++                for (final EquipmentSlot slot : EquipmentSlot.VALUES) {
++                    if (this.equipmentHasChanged(lastEquipmentItems.get(slot), this.getItemBySlot(slot))) {
++                        io.papermc.paper.optcheck.OptCheck.fail("equipmentSkip.changes", this + " changed in " + slot);
++                    }
++                }
++            }
++            return null;
++        }
+         Map<EquipmentSlot, ItemStack> changedItems = null;
+         // Paper start - EntityEquipmentChangedEvent
+         record EquipmentChangeImpl(org.bukkit.inventory.ItemStack oldItem, org.bukkit.inventory.ItemStack newItem) implements io.papermc.paper.event.entity.EntityEquipmentChangedEvent.EquipmentChange {
+@@ -3657,6 +3691,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             changedItems.remove(EquipmentSlot.OFFHAND);
+             this.lastEquipmentItems.put(EquipmentSlot.MAINHAND, currentMainHand.copy());
+             this.lastEquipmentItems.put(EquipmentSlot.OFFHAND, currentOffHand.copy());
++            this.updateLastEquipmentHasItems();
+         }
+     }
+ 
+@@ -3667,9 +3702,19 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             itemsToSend.add(Pair.of(slot, newItemToStore));
+             this.lastEquipmentItems.put(slot, newItemToStore);
+         });
++        this.updateLastEquipmentHasItems();
+         this.updatePlayersWithNewEquipment((ServerLevel)this.level(), itemsToSend);
+     }
+ 
++    // Must follow every write to lastEquipmentItems
++    private void updateLastEquipmentHasItems() {
++        boolean hasItems = false;
++        for (final ItemStack item : this.lastEquipmentItems.values()) {
++            hasItems |= !item.isEmpty();
++        }
++        this.lastEquipmentHasItems = hasItems;
++    }
++
+     private void updatePlayersWithNewEquipment(final ServerLevel level, final List<Pair<EquipmentSlot, ItemStack>> itemsToSend) {
+         level.getChunkSource().sendToTrackingPlayers(this, new ClientboundSetEquipmentPacket(this.getId(), itemsToSend, true)); // Paper - data sanitization
+     }
+diff --git a/net/minecraft/world/entity/player/PlayerEquipment.java b/net/minecraft/world/entity/player/PlayerEquipment.java
+index e59787c1698e96df98ef4cf98d62b4a67c4e95dc..c92844f836bc7764df74b7ad9fb0e8657e7dad4f 100644
+--- a/net/minecraft/world/entity/player/PlayerEquipment.java
++++ b/net/minecraft/world/entity/player/PlayerEquipment.java
+@@ -21,6 +21,11 @@ public class PlayerEquipment extends EntityEquipment {
+         return slot == EquipmentSlot.MAINHAND ? this.player.getInventory().getSelectedItem() : super.get(slot);
+     }
+ 
++    @Override
++    public boolean hasNoItems() {
++        return this.isEmpty(); // the main hand item is not in the equipment map
++    }
++
+     @Override
+     public boolean isEmpty() {
+         return this.player.getInventory().getSelectedItem().isEmpty() && super.isEmpty();
+diff --git a/net/minecraft/world/item/enchantment/EnchantmentHelper.java b/net/minecraft/world/item/enchantment/EnchantmentHelper.java
+index 9c667a09fcea23b4072c0616837b685e256e0462..9c5b452a4206050568befa97af108980c817e5ad 100644
+--- a/net/minecraft/world/item/enchantment/EnchantmentHelper.java
++++ b/net/minecraft/world/item/enchantment/EnchantmentHelper.java
+@@ -156,6 +156,7 @@ public class EnchantmentHelper {
+     }
+ 
+     private static void runIterationOnEquipment(final LivingEntity owner, final EnchantmentHelper.EnchantmentInSlotVisitor method) {
++        if (LivingEntity.SKIP_EMPTY_EQUIPMENT && owner.hasNoEquipment()) return; // the visitor is only called for enchanted items
+         for (EquipmentSlot slot : EquipmentSlot.VALUES) {
+             runIterationOnItem(owner.getItemBySlot(slot), slot, owner, method);
+         }

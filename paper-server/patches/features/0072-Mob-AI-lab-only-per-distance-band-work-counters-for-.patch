@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: mtbl23 <mbhangal23@gmail.com>
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
 Date: Mon, 16 Nov 2026 14:59:54 -0500
 Subject: [PATCH] Mob AI (lab only): per distance band work counters for the AI
  level of detail (-Dlab.aiLodStats=<file>)
@@ -8,7 +8,6 @@ Counts full and light selector updates, brain ticks run and skipped, sensor
 scans and path searches per band (near, in range but far, outside); off unless
 the property is set, never to be released.
 
-Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 
 diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
 index 64fd4cae0bec6f2d910c2cb2925c7231a663fc9a..e2d7e8ad6c8ae5ceef21e56b837c266194b54aec 100644

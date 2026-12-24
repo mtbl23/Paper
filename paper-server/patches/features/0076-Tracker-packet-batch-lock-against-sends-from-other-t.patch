@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:24:10 -0500
+Subject: [PATCH] Tracker packet batch: lock against sends from other threads
+
+Chat, player info, sound and similar packets are sent straight from other threads, which drained the batch the server thread was filling:
+a packet could be added to a list that was already handed off and get lost. Taking the list and queueing its task is now one step under a
+lock, and a batch drained by the netty thread is queued like the packets before it instead of being written at once.
+
+Switch: -Dopt.trackerBatch.off=true (one event loop task per packet, as in Paper).
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 6dae3164a0caa793e6cd2bf1611b5a65ad370706..a534b9d76653d85560db720ce3d83ab32a84c620 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -499,12 +499,17 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     // as ONE task at the end of the window, in the same order and before anything else is sent. The flush itself still happens when the server
+     // thread resumes flushing, so the bytes, their order and the moment they reach the client are unchanged; only the per-packet task, the
+     // lambda allocation and the event loop wake-up are saved.
+-    private static boolean batchOpen;
+-    private static final java.util.ArrayList<Connection> BATCHED = new java.util.ArrayList<>();
+-    private java.util.ArrayList<Packet<?>> batch;
++    // Only the server thread adds to a batch and touches BATCHED, but any thread may drain one: chat, player info, sound and similar packets are
++    // sent straight from other threads (InnerUtil#canSendImmediate). The lock makes "take the list and queue its task" one step, so no packet is
++    // added to a list that was already handed off and a later batch can not overtake an earlier one.
++    private static final boolean TRACKER_BATCH = !Boolean.getBoolean("opt.trackerBatch.off");
++    private static boolean batchOpen; // server thread only
++    private static final java.util.ArrayList<Connection> BATCHED = new java.util.ArrayList<>(); // server thread only
++    private final Object batchLock = new Object();
++    private volatile java.util.@Nullable ArrayList<Packet<?>> batch; // written under batchLock
+ 
+     public static void beginBatch() {
+-        batchOpen = true;
++        batchOpen = TRACKER_BATCH;
+     }
+ 
+     public static void endBatch() {
+@@ -516,21 +521,27 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     private void drainBatch() {
+-        final java.util.ArrayList<Packet<?>> packets = this.batch;
+-        if (packets == null || packets.isEmpty()) {
++        if (this.batch == null) {
+             return;
+         }
+-        this.batch = null;
+-        if (this.channel.eventLoop().inEventLoop()) {
+-            for (int i = 0, len = packets.size(); i < len; ++i) {
+-                this.doSendPacket(packets.get(i), null, false);
++        synchronized (this.batchLock) {
++            final java.util.ArrayList<Packet<?>> packets = this.batch;
++            if (packets == null) {
++                return; // another thread was faster
++            }
++            this.batch = null;
++            if (this.channel.eventLoop().inEventLoop() && io.papermc.paper.util.MCUtil.isMainThread()) {
++                this.sendBatch(packets); // embedded channels only
++            } else {
++                // also when the netty thread itself drains: packets the server thread sent before the window may still wait in the event loop's queue
++                this.channel.eventLoop().execute(() -> this.sendBatch(packets));
+             }
+-        } else {
+-            this.channel.eventLoop().execute(() -> {
+-                for (int i = 0, len = packets.size(); i < len; ++i) {
+-                    this.doSendPacket(packets.get(i), null, false);
+-                }
+-            });
++        }
++    }
++
++    private void sendBatch(final java.util.ArrayList<Packet<?>> packets) {
++        for (int i = 0, len = packets.size(); i < len; ++i) {
++            this.doSendPacket(packets.get(i), null, false);
+         }
+     }
+     // sub-track end
+@@ -538,12 +549,15 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     private void sendPacket(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
+         this.sentPackets++;
+         // sub-track start
+-        if (batchOpen && listener == null && !flush && io.papermc.paper.util.MCUtil.isMainThread()) {
+-            if (this.batch == null) {
+-                this.batch = new java.util.ArrayList<>(8);
+-                BATCHED.add(this);
++        if (listener == null && !flush && io.papermc.paper.util.MCUtil.isMainThread() && batchOpen) {
++            synchronized (this.batchLock) {
++                java.util.ArrayList<Packet<?>> packets = this.batch;
++                if (packets == null) {
++                    this.batch = packets = new java.util.ArrayList<>(8);
++                    BATCHED.add(this);
++                }
++                packets.add(packet);
+             }
+-            this.batch.add(packet);
+             return;
+         }
+         this.drainBatch();

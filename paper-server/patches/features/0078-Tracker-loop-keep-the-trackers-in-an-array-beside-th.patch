@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:24:10 -0500
+Subject: [PATCH] Tracker loop: keep the trackers in an array beside the
+ entities
+
+The loop followed entity -> tracker for every entity; both are now loaded side by side. The list orders entities exactly like Moonrise's
+ReferenceList, and the entity's own tracker field still decides, so an entry replaced or removed during the loop behaves as before.
+
+Switch: -Dopt.trackerArray.off=true (read the tracker from the entity).
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 9bbeb12da0de5bafbd918bb9379380ac090dcc81..a2370bc25668ab2869e4ad29654901946d4003cd 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1008,7 +1008,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 }
+                 ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$setTrackedEntity(trackedEntity);
+                 // note: the tick loop is OK when adding entities
+-                this.trackerEntities.add(entity);
++                this.trackerEntities.add(entity, trackedEntity); // opt-tracker - trackers beside the entities
+                 // Paper end - optimise entity tracker
+                 trackedEntity.updatePlayers(this.level.players());
+                 if (entity instanceof ServerPlayer player) {
+@@ -1082,8 +1082,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     private static final boolean TRACKER_LOOP = !Boolean.getBoolean("opt.trackerLoop.off"); // opt-tracker
+     private static final boolean TRACKER_LOOP_CHECK = Boolean.getBoolean("opt.trackerLoop.check"); // opt-tracker
+     // Paper start - optimise entity tracker
+-    private static final Entity[] EMPTY_ENTITY_ARRAY = new Entity[0];
+-    private ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.entity.Entity> trackerEntities = new ca.spottedleaf.moonrise.common.list.ReferenceList<>(EMPTY_ENTITY_ARRAY);
++    private static final boolean TRACKER_ARRAY = !Boolean.getBoolean("opt.trackerArray.off"); // opt-tracker
++    private TrackedEntityList trackerEntities = new TrackedEntityList(); // opt-tracker - trackers beside the entities
+     private boolean iteratingTrackerEntities = false;
+ 
+     private void checkIteratingTrackerEntities() {
+@@ -1105,11 +1105,19 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             final double throttleMinSq = (double)throttle.minDistance * (double)throttle.minDistance;
+             final long throttleTime = this.level.getGameTime();
+             // sub-track end
+-            final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.entity.Entity> trackerEntities = this.trackerEntities;
+-            final Entity[] trackerEntitiesRaw = trackerEntities.getRawDataUnchecked();
++            // opt-tracker start - trackers beside the entities
++            final TrackedEntityList trackerEntities = this.trackerEntities;
++            final Entity[] trackerEntitiesRaw = trackerEntities.entities();
++            final ChunkMap.TrackedEntity[] trackersRaw = trackerEntities.trackers();
++            // opt-tracker end
+             for (int i = 0, len = trackerEntities.size(); i < len; ++i) {
+                 final Entity entity = trackerEntitiesRaw[i];
+-                final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
++                // opt-tracker start - trackers beside the entities; the entity's own field decides (removed or replaced during this loop, or by a plugin)
++                ChunkMap.TrackedEntity tracker = TRACKER_ARRAY ? trackersRaw[i] : null;
++                if (!TRACKER_ARRAY || tracker != ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity()) {
++                    tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
++                }
++                // opt-tracker end
+                 if (tracker == null) {
+                     continue;
+                 }
+diff --git a/net/minecraft/server/level/TrackedEntityList.java b/net/minecraft/server/level/TrackedEntityList.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..982509aac165967a9438efce0f0d48d0da004107
+--- /dev/null
++++ b/net/minecraft/server/level/TrackedEntityList.java
+@@ -0,0 +1,77 @@
++package net.minecraft.server.level;
++
++import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
++import java.util.Arrays;
++import net.minecraft.world.entity.Entity;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The entities the tracker visits every tick, with each entity's tracker beside it in a second array, so that the loop can load both without
++ * following the entity first. Adding, removing (the last entry takes the free place) and copying order the entities exactly as Moonrise's
++ * ReferenceList does, because that order decides the order of the packets.
++ */
++final class TrackedEntityList {
++    private final Reference2IntOpenHashMap<Entity> indices;
++    private Entity[] entities;
++    private ChunkMap.TrackedEntity[] trackers;
++    private int size;
++
++    TrackedEntityList() {
++        this(new Reference2IntOpenHashMap<>(2, 0.8F), new Entity[4], new ChunkMap.TrackedEntity[4], 0);
++        this.indices.defaultReturnValue(Integer.MIN_VALUE);
++    }
++
++    private TrackedEntityList(
++        final Reference2IntOpenHashMap<Entity> indices, final Entity[] entities, final ChunkMap.TrackedEntity[] trackers, final int size
++    ) {
++        this.indices = indices;
++        this.entities = entities;
++        this.trackers = trackers;
++        this.size = size;
++    }
++
++    TrackedEntityList copy() {
++        return new TrackedEntityList(this.indices.clone(), this.entities.clone(), this.trackers.clone(), this.size);
++    }
++
++    int size() {
++        return this.size;
++    }
++
++    @Nullable Entity[] entities() {
++        return this.entities;
++    }
++
++    ChunkMap.@Nullable TrackedEntity[] trackers() {
++        return this.trackers;
++    }
++
++    void add(final Entity entity, final ChunkMap.TrackedEntity tracker) {
++        final int index = this.size;
++        if (this.indices.putIfAbsent(entity, index) != Integer.MIN_VALUE) {
++            return;
++        }
++        if (index == this.entities.length) {
++            this.entities = Arrays.copyOf(this.entities, index * 2);
++            this.trackers = Arrays.copyOf(this.trackers, index * 2);
++        }
++        this.entities[index] = entity;
++        this.trackers[index] = tracker;
++        this.size = index + 1;
++    }
++
++    void remove(final Entity entity) {
++        final int index = this.indices.removeInt(entity);
++        if (index == Integer.MIN_VALUE) {
++            return;
++        }
++        final int last = --this.size;
++        if (index != last) {
++            this.entities[index] = this.entities[last];
++            this.trackers[index] = this.trackers[last];
++            this.indices.put(this.entities[index], index);
++        }
++        this.entities[last] = null;
++        this.trackers[last] = null;
++    }
++}
