@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: loops instead of streams in MultifaceSpreader
+
+Same faces and directions in the same order; used by sculk veins, glow lichen
+and resin.
+
+-Dopt.multifaceLoops.off=true restores the streams.
+
+diff --git a/net/minecraft/world/level/block/MultifaceSpreader.java b/net/minecraft/world/level/block/MultifaceSpreader.java
+index 2cbd6be3ba3495f9040af1fc2eba6eeb232103c9..3b69b1fdaf3544026c27b7ffedaead62de386132 100644
+--- a/net/minecraft/world/level/block/MultifaceSpreader.java
++++ b/net/minecraft/world/level/block/MultifaceSpreader.java
+@@ -14,6 +14,8 @@ public class MultifaceSpreader {
+     public static final MultifaceSpreader.SpreadType[] DEFAULT_SPREAD_ORDER = new MultifaceSpreader.SpreadType[]{
+         MultifaceSpreader.SpreadType.SAME_POSITION, MultifaceSpreader.SpreadType.SAME_PLANE, MultifaceSpreader.SpreadType.WRAP_AROUND
+     };
++    private static final boolean LOOPS = !Boolean.getBoolean("opt.multifaceLoops.off"); // Paper - loops instead of streams
++    private static final Direction[] DIRECTIONS = Direction.values(); // Paper - loops instead of streams; same order as Direction.stream()
+     private final MultifaceSpreader.SpreadConfig config;
+ 
+     public MultifaceSpreader(final MultifaceBlock multifaceBlock) {
+@@ -25,6 +27,16 @@ public class MultifaceSpreader {
+     }
+ 
+     public boolean canSpreadInAnyDirection(final BlockState state, final BlockGetter level, final BlockPos pos, final Direction startingFace) {
++        // Paper start - loops instead of streams
++        if (LOOPS) {
++            for (final Direction spreadDirection : DIRECTIONS) {
++                if (this.getSpreadFromFaceTowardDirection(state, level, pos, startingFace, spreadDirection, this.config::canSpreadInto).isPresent()) {
++                    return true;
++                }
++            }
++            return false;
++        }
++        // Paper end - loops instead of streams
+         return Direction.stream()
+             .anyMatch(
+                 spreadDirection -> this.getSpreadFromFaceTowardDirection(state, level, pos, startingFace, spreadDirection, this.config::canSpreadInto)
+@@ -45,6 +57,17 @@ public class MultifaceSpreader {
+     }
+ 
+     public long spreadAll(final BlockState state, final LevelAccessor level, final BlockPos pos, final boolean postProcess) {
++        // Paper start - loops instead of streams
++        if (LOOPS) {
++            long count = 0L;
++            for (final Direction faceDirection : DIRECTIONS) {
++                if (this.config.canSpreadFrom(state, faceDirection)) {
++                    count += this.spreadFromFaceTowardAllDirections(state, level, pos, faceDirection, postProcess);
++                }
++            }
++            return count;
++        }
++        // Paper end - loops instead of streams
+         return Direction.stream()
+             .filter(faceDirection -> this.config.canSpreadFrom(state, faceDirection))
+             .map(faceDirection -> this.spreadFromFaceTowardAllDirections(state, level, pos, faceDirection, postProcess))
+@@ -70,6 +93,17 @@ public class MultifaceSpreader {
+     private long spreadFromFaceTowardAllDirections(
+         final BlockState state, final LevelAccessor level, final BlockPos pos, final Direction startingFace, final boolean postProcess
+     ) {
++        // Paper start - loops instead of streams
++        if (LOOPS) {
++            long count = 0L;
++            for (final Direction spreadDirection : DIRECTIONS) {
++                if (this.spreadFromFaceTowardDirection(state, level, pos, startingFace, spreadDirection, postProcess).isPresent()) {
++                    count++;
++                }
++            }
++            return count;
++        }
++        // Paper end - loops instead of streams
+         return Direction.stream()
+             .map(spreadDirection -> this.spreadFromFaceTowardDirection(state, level, pos, startingFace, spreadDirection, postProcess))
+             .filter(Optional::isPresent)

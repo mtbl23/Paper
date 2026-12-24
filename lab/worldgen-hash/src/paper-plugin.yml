@@ -1,0 +1,5 @@
+name: GenHash
+version: '1'
+main: lab.genhash.GenHashPlugin
+api-version: '1.21'
+load: POSTWORLD

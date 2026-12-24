@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:27:19 -0500
+Subject: [PATCH] Worldgen: read the biomes around a chunk once for the surface
+ step
+
+When all eight quarts around a block hold the same biome, the random pick
+between them does not matter and is skipped.
+
+-Dopt.surfaceBiomes.off=true restores the old path.
+-Dopt.surfaceBiomes.check=true compares every answer and throws on a
+difference.
+
+diff --git a/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+index 52dfed0fefb7f981303a45f337be5dada603e7ee..269f156bc4c8163d4f59b1aebc629cb5fc4032d0 100644
+--- a/net/minecraft/world/level/levelgen/material/MaterialSystem.java
++++ b/net/minecraft/world/level/levelgen/material/MaterialSystem.java
+@@ -140,8 +140,9 @@ public class MaterialSystem {
+             fullVolume.minBlockY(),
+             fullVolume.minBlockZ()
+         );
++        final Function<BlockPos, Holder<Biome>> biomeGetter = SurfaceBiomes.create(biomeManager, minBlockX, minBlockZ, protoChunk.getMinY(), maxBlockY + 1); // Paper - cache the biomes around the chunk
+         MaterialRuleContext context = new MaterialRuleContext(
+-            this, randomState, narrowedVolume, noiseChunk.cachingSamplers(), biomeManager::getBiome, generationContext, possibleBiomes
++            this, randomState, narrowedVolume, noiseChunk.cachingSamplers(), biomeGetter, generationContext, possibleBiomes // Paper - cache the biomes around the chunk
+         );
+         context.moonrise$setDensityBufferAllocator(BUFFERS_FOR_BUILD_SURFACE.get().acquire()); // Paper - optimise chunk generation - provide a buffer allocator to significantly reduce memory allocations
+         RuleEvaluator rule = FlatMaterialRule.ENABLED && !FlatMaterialRule.CHECK ? FlatMaterialRule.compile(ruleSource, context) : ruleSource.compile(context);
+@@ -157,7 +158,7 @@ public class MaterialSystem {
+                 int blockZ = minBlockZ + z;
+                 int startingHeight = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, x, z) + 1;
+                 columnPos.setX(blockX).setZ(blockZ);
+-                Holder<Biome> surfaceBiome = biomeManager.getBiome(blockPos.set(blockX, startingHeight, blockZ));
++                Holder<Biome> surfaceBiome = biomeGetter.apply(blockPos.set(blockX, startingHeight, blockZ)); // Paper - cache the biomes around the chunk
+                 if (surfaceBiome.is(Biomes.ERODED_BADLANDS)) {
+                     this.erodedBadlandsExtension(column, blockX, blockZ, startingHeight, protoChunk);
+                 }
+diff --git a/net/minecraft/world/level/levelgen/material/SurfaceBiomes.java b/net/minecraft/world/level/levelgen/material/SurfaceBiomes.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..11a35ff93cf191baf36899f5fcdffabe420fc2ff
+--- /dev/null
++++ b/net/minecraft/world/level/levelgen/material/SurfaceBiomes.java
+@@ -0,0 +1,93 @@
++package net.minecraft.world.level.levelgen.material;
++
++import java.util.function.Function;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.Holder;
++import net.minecraft.world.level.biome.Biome;
++import net.minecraft.world.level.biome.BiomeManager;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * {@link BiomeManager#getBiome(BlockPos)} for the blocks of one chunk.
++ *
++ * <p>The biome of a block is that of one of the eight quarts around it, picked by a random distance. When all eight hold the same
++ * biome the pick does not matter, so it is skipped. The quarts of the chunk and its border are read once.</p>
++ */
++final class SurfaceBiomes implements Function<BlockPos, Holder<Biome>> {
++    private static final boolean ENABLED = !Boolean.getBoolean("opt.surfaceBiomes.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.surfaceBiomes.check");
++
++    // blocks 0 to 15 look at the quarts -1 to 4 of the chunk, that is at five cells between quarts per axis
++    private static final int CELLS = 5;
++    private static final int QUARTS = 6;
++    private static final byte UNIFORM = 1;
++    private static final byte MIXED = 2;
++
++    private final BiomeManager biomeManager;
++    private final int minQuartX;
++    private final int minQuartY;
++    private final int minQuartZ;
++    private final int cellsY;
++    private final byte[] cells; // 0 is unknown
++    private final @Nullable Holder<Biome>[] quarts;
++
++    @SuppressWarnings("unchecked")
++    private SurfaceBiomes(final BiomeManager biomeManager, final int minBlockX, final int minBlockZ, final int minY, final int maxY) {
++        this.biomeManager = biomeManager;
++        this.minQuartX = minBlockX - 2 >> 2;
++        this.minQuartY = minY - 2 >> 2;
++        this.minQuartZ = minBlockZ - 2 >> 2;
++        this.cellsY = (maxY - 2 >> 2) - this.minQuartY + 1;
++        this.cells = new byte[CELLS * CELLS * this.cellsY];
++        this.quarts = new Holder[QUARTS * QUARTS * (this.cellsY + 1)];
++    }
++
++    /**
++     * @param maxY the highest block that is usually asked for; others work too, but are not cached
++     */
++    static Function<BlockPos, Holder<Biome>> create(final BiomeManager biomeManager, final int minBlockX, final int minBlockZ, final int minY, final int maxY) {
++        return ENABLED ? new SurfaceBiomes(biomeManager, minBlockX, minBlockZ, minY, maxY) : biomeManager::getBiome;
++    }
++
++    @Override
++    public Holder<Biome> apply(final BlockPos pos) {
++        final int cellX = (pos.getX() - 2 >> 2) - this.minQuartX;
++        final int cellY = (pos.getY() - 2 >> 2) - this.minQuartY;
++        final int cellZ = (pos.getZ() - 2 >> 2) - this.minQuartZ;
++        if (cellX < 0 || cellX >= CELLS || cellZ < 0 || cellZ >= CELLS || cellY < 0 || cellY >= this.cellsY) {
++            return this.biomeManager.getBiome(pos);
++        }
++        final int index = (cellZ * CELLS + cellX) * this.cellsY + cellY;
++        byte cell = this.cells[index];
++        if (cell == 0) {
++            this.cells[index] = cell = this.isUniform(cellX, cellY, cellZ) ? UNIFORM : MIXED;
++        }
++        if (cell == MIXED) {
++            return this.biomeManager.getBiome(pos);
++        }
++        final Holder<Biome> biome = this.quart(cellX, cellY, cellZ);
++        if (CHECK && biome != this.biomeManager.getBiome(pos)) {
++            throw new IllegalStateException("Biome mismatch at " + pos + ": expected " + this.biomeManager.getBiome(pos) + ", got " + biome);
++        }
++        return biome;
++    }
++
++    private boolean isUniform(final int cellX, final int cellY, final int cellZ) {
++        final Holder<Biome> biome = this.quart(cellX, cellY, cellZ);
++        for (int i = 1; i < 8; i++) {
++            if (this.quart(cellX + (i & 1), cellY + (i >> 1 & 1), cellZ + (i >> 2)) != biome) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private Holder<Biome> quart(final int x, final int y, final int z) {
++        final int index = (z * QUARTS + x) * (this.cellsY + 1) + y;
++        Holder<Biome> biome = this.quarts[index];
++        if (biome == null) {
++            this.quarts[index] = biome = this.biomeManager.getNoiseBiomeAtQuart(this.minQuartX + x, this.minQuartY + y, this.minQuartZ + z);
++        }
++        return biome;
++    }
++}
