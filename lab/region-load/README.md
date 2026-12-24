@@ -64,3 +64,9 @@ threads are at 100% (`thread_cpu_seconds`, `Paper Common Worker`), use a world w
     JAVA_HOME=<jdk 25> ./build.sh <that folder>        # writes build/RegionLoad.jar
 
 It is compiled against Folia and runs on both. Tested on Folia 78a3f62 and Paper 26.3 (`lab/next`).
+
+## Pre-explored world
+
+`KEEP=<new world dir> ./run_load.sh <jar> <world> <run dir> players=96 pregen=320` joins no players: it generates every chunk that the
+scripted players come near in 320 seconds and keeps the world. A later run on that world with the same seed, at most that many players and
+at most that long (join + warm + secs) loads chunks and generates almost none.

@@ -2,6 +2,7 @@
 # One real-time run on a throwaway copy of a world. Linux (or macOS for small tests), Java 25 runtime only.
 # run_load.sh <server.jar> <world dir> <run dir> [load properties: players=24 warm=120 secs=180 seed=1 slots=0.3.6.8.9 farm=true label=folia-2t ...]
 # env: JAVA (java), HEAP (8G), JVM (extra flags), THREADS (region threads, Folia family only, default 2), GRID (grid exponent, default 4),
+#      KEEP (move the world here after the run; it must not exist; not with OVERLAY),
 #      YML (more lines for config/paper-global.yml), PORT (25871), LIMIT (seconds before the server is killed, default warm + secs + 900), OVERLAY=1 (root on Linux: overlay mount instead of a copy)
 set -euo pipefail
 JAR=$(realpath "$1"); WORLD=$(realpath "$2"); mkdir -p "$3"; RUN=$(realpath "$3"); shift 3
@@ -11,6 +12,7 @@ HERE=$(cd "$(dirname "$0")" && pwd); PLUGIN=${PLUGIN:-$HERE/RegionLoad.jar}; [ -
 warm=120; secs=180; props=()
 for p in "$@"; do props+=("-Dload.$p"); case $p in warm=*) warm=${p#*=};; secs=*) secs=${p#*=};; esac; done
 S=$RUN/server; mkdir -p "$S/plugins" "$S/config"
+[ -n "${KEEP:-}" ] && { [ -z "${OVERLAY:-}" ] && [ ! -e "$KEEP" ] || { echo "KEEP: must not exist, and not with OVERLAY" >&2; exit 2; }; }
 cleanup() { [ -n "${OVERLAY:-}" ] && { umount "$S/world" || umount -l "$S/world"; }; rm -rf "$S"; [ -n "${OVERLAY:-}" ] && rm -rf "$RUN/upper" "$RUN/work"; true; }
 if [ -n "${OVERLAY:-}" ]; then
   mkdir -p "$RUN/upper" "$RUN/work" "$S/world"; mount -t overlay overlay -o "lowerdir=$WORLD,upperdir=$RUN/upper,workdir=$RUN/work" "$S/world"
@@ -50,4 +52,4 @@ pid=$!
 end=$(( $(date +%s) + ${LIMIT:-$((warm + secs + 900))} ))
 while kill -0 $pid 2>/dev/null; do [ "$(date +%s)" -gt $end ] && { echo "time limit, killing $pid"; kill -KILL $pid; }; sleep 1; done
 wait $pid || true
-grep -q '^DONE' "$RUN/summary.txt" 2>/dev/null && echo "ok $RUN" || { echo "FAILED $RUN"; tail -30 "$RUN/console.log"; exit 1; }
+grep -q '^DONE' "$RUN/summary.txt" 2>/dev/null && { [ -z "${KEEP:-}" ] || mv "$S/world" "$KEEP"; } && echo "ok $RUN" || { echo "FAILED $RUN"; tail -30 "$RUN/console.log"; exit 1; }

@@ -89,6 +89,8 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     private static final double MAX_RISE = 8.0; // blocks per step
     private static final int STALL_MS = Integer.getInteger("load.stall", 0); // tests only: every 40th tick of every player lasts this much longer
     private static final long STEP_NS = 50_000_000L;
+    private static final int PREGEN = Integer.getInteger("load.pregen", 0); // > 0: no players, only generate what the players of this many seconds see
+    private static final int PREGEN_RADIUS = Integer.getInteger("load.pregen.radius", 12); // chunks, for view distance 10
 
     // {dimension, x, z}: the same machine areas as LabReplay
     private static final int[][] FARMS = {
@@ -306,6 +308,10 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         if (!up.await(300, TimeUnit.SECONDS)) {
             throw new IllegalStateException("the server did not tick");
         }
+        if (PREGEN > 0) {
+            this.pregenerate();
+            return;
+        }
         if (Boolean.getBoolean("load.farm")) {
             this.farm = new FarmCheck(this, this.levels[0].getWorld());
             this.farm.build();
@@ -358,6 +364,64 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             this.summary(secs, process, cpuBefore, cpuAfter, gcMillis() - gcBefore, sentAfter[0] - sent[0], sentAfter[1] - sent[1], before, at, loaded, generated);
         }
         System.out.println("LOAD DONE");
+    }
+
+    /** Generate and save every chunk that the scripted players come near in PREGEN seconds, so that a later run on the saved world only loads. */
+    private void pregenerate() throws Exception {
+        final List<java.util.LinkedHashSet<Long>> want = List.of(new java.util.LinkedHashSet<>(), new java.util.LinkedHashSet<>(), new java.util.LinkedHashSet<>());
+        for (int i = 0; i < PLAYERS; i++) {
+            final Bot b = this.role(i);
+            final java.util.Set<Long> to = want.get(b.dim);
+            around(to, b.cx, b.cz);
+            if (b.role == Role.TELEPORT) {
+                for (long step = b.nextTeleport; step <= PREGEN * 20L; step += TELEPORT_EVERY) { // the same draws as in step()
+                    final double x = b.rng.nextInt(16000) - 8000, z = b.rng.nextInt(16000) - 8000;
+                    around(to, x, z);
+                }
+            } else if (b.role != Role.FARM) {
+                final double length = PREGEN * 20.0 * SPEED;
+                for (double at = 0.0; at <= length; at += 8.0) {
+                    around(to, b.cx + b.dirX * at, b.cz + b.dirZ * at);
+                }
+            }
+        }
+        final int total = want.stream().mapToInt(java.util.Set::size).sum();
+        final java.util.concurrent.Semaphore room = new java.util.concurrent.Semaphore(Integer.getInteger("load.pregen.pending", 256));
+        final int most = room.availablePermits();
+        final AtomicLong done = new AtomicLong(), bad = new AtomicLong();
+        final long start = System.nanoTime();
+        System.out.println("pregen: " + total + " chunks");
+        for (int d = 0; d < want.size(); d++) {
+            final World world = this.levels[d].getWorld();
+            for (final long key : want.get(d)) {
+                room.acquire();
+                world.getChunkAtAsync((int) key, (int) (key >> 32), true).whenComplete((chunk, error) -> {
+                    if (chunk == null || error != null) {
+                        bad.incrementAndGet();
+                    }
+                    final long n = done.incrementAndGet();
+                    if (n % 5000L == 0L) {
+                        System.out.println("pregen: " + n + " of " + total + " after " + (System.nanoTime() - start) / 1_000_000_000L + " s");
+                    }
+                    room.release();
+                });
+            }
+        }
+        room.acquire(most);
+        if (bad.get() > 0L) {
+            throw new IllegalStateException(bad.get() + " chunks failed");
+        }
+        Files.writeString(this.out.resolve("summary.txt"), "pregenerated " + total + "\nnew " + this.chunksGenerated.get() + "\nseconds " + (System.nanoTime() - start) / 1_000_000_000L + "\nDONE\n");
+        System.out.println("LOAD DONE");
+    }
+
+    private static void around(final java.util.Set<Long> to, final double x, final double z) {
+        final int cx = Mth.floor(x) >> 4, cz = Mth.floor(z) >> 4;
+        for (int dz = -PREGEN_RADIUS; dz <= PREGEN_RADIUS; dz++) {
+            for (int dx = -PREGEN_RADIUS; dx <= PREGEN_RADIUS; dx++) {
+                to.add((cx + dx) & 0xFFFFFFFFL | (long) (cz + dz) << 32);
+            }
+        }
     }
 
     private void summary(final double secs, final long process, final Map<String, Long> before, final Map<String, Long> after, final long gc, final long bytes, final long packets,
