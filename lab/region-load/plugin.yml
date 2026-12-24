@@ -1,0 +1,5 @@
+name: RegionLoad
+version: 0.1.0
+main: lab.load.RegionLoad
+api-version: '26.3'
+folia-supported: true
