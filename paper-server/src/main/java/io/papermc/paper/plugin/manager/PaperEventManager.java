@@ -42,8 +42,8 @@ class PaperEventManager {
 
         HandlerList handlers = event.getHandlers();
         RegisteredListener[] listeners = handlers.getRegisteredListeners();
-        if (net.minecraft.server.level.TrackerPrecompute.WORKERS > 0 && listeners.length != 0 && !event.isAsynchronous()) {
-            ++net.minecraft.server.level.TrackerPrecompute.pluginCalls; // opt-tracker - parallel prototype, off by default
+        if (net.minecraft.server.level.TrackerPrecompute.ENABLED && listeners.length != 0 && !event.isAsynchronous()) {
+            net.minecraft.server.level.TrackerPrecompute.pluginCall(); // opt-tracker - results found ahead no longer hold
         }
 
         for (RegisteredListener registration : listeners) {

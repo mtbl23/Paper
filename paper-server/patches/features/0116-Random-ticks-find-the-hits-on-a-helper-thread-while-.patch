@@ -1,0 +1,809 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 05:35:36 -0500
+Subject: [PATCH] Random ticks: find the hits on a helper thread while mobs are
+ counted and spawned
+
+SAME ODDS as before: the chunks are walked in segments of 64 with a random
+source of their own per segment and tick, so the hits do not depend on what
+the ticked blocks draw. The helper writes down every hit with the position
+of the walk after it. The server thread ticks them in order and goes on with
+the same walk itself when the helper is late or a chunk of the segment was
+reported as changed since the scan started. The outcome is the same with any
+number of helpers, and the server thread never waits.
+
+Off: -Dopt.randomTickScan.off=true. Check: -Dopt.randomTickScan.check=true.
+Helpers: -Dopt.tickHelpers=<threads>, default 1, 0 for none.
+
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 14e23840e552ace0525f61a76d907d1a4728c3e2..55406ea6e5aff1d1ef7f95e43e41776b6a5c2437 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -640,6 +640,9 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     }
+ 
+     private void tickChunks(final ProfilerFiller profiler) {
++        // Random tick scan: a helper looks for the hits while the mobs are counted and spawned
++        final ca.spottedleaf.moonrise.common.list.ReferenceList<LevelChunk> randomTickChunks = this.level.moonrise$getEntityTickingChunks();
++        this.level.beginRandomTicks(randomTickChunks.getRawDataUnchecked(), randomTickChunks.size(), this.level.getGameRules().get(GameRules.RANDOM_TICK_SPEED));
+         profiler.push("naturalSpawnCount");
+         int chunkCount = this.distanceManager.getNaturalSpawnChunkCount();
+         // Paper start - Optional per player mob spawns
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index e61bab25d71c02bf276c22b4a54fd1ef0aa2886e..58248987350c6202a2927aa54f9bc8dd813900eb 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1072,7 +1072,24 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         }
+     };
+ 
++    // Random tick scan start - see RandomTickScan
++    private static final boolean RANDOM_TICK_SCAN = RANDOM_TICK_SKIP && !Boolean.getBoolean("opt.randomTickScan.off") && net.minecraft.server.UpkeepConfig.RANDOM_TICK_FAR_BATCH <= 1;
++    private boolean scanningRandomTicks;
++
++    void beginRandomTicks(final LevelChunk[] chunks, final int size, final int tickSpeed) {
++        if (RANDOM_TICK_SCAN) {
++            this.scanningRandomTicks = true;
++            this.randomTickIndex.beginScan(chunks, size, tickSpeed, !this.paperConfig().environment.disableIceAndSnow, this.simpleRandom.nextLong());
++        }
++    }
++    // Random tick scan end
++
+     void randomTickChunks(final LevelChunk[] chunks, final int size, final int tickSpeed) {
++        if (this.scanningRandomTicks) { // Random tick scan
++            this.scanningRandomTicks = false;
++            this.randomTickIndex.finishScan(chunks, size, tickSpeed, !this.paperConfig().environment.disableIceAndSnow, this.randomTicker);
++            return;
++        }
+         this.randomTickIndex.tick(chunks, size, tickSpeed, !this.paperConfig().environment.disableIceAndSnow, this.simpleRandom, this.randomTicker);
+     }
+ 
+diff --git a/net/minecraft/server/level/TickHelpers.java b/net/minecraft/server/level/TickHelpers.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad711a4578ac94e4cb2da05570829eac2b75cefa
+--- /dev/null
++++ b/net/minecraft/server/level/TickHelpers.java
+@@ -0,0 +1,81 @@
++package net.minecraft.server.level;
++
++import com.mojang.logging.LogUtils;
++import java.util.concurrent.ThreadLocalRandom;
++import java.util.concurrent.locks.LockSupport;
++import org.jspecify.annotations.Nullable;
++import org.slf4j.Logger;
++
++/**
++ * A few threads that look things up ahead of the server thread. A job only reads game state and writes to its own result arrays. The server
++ * thread never waits for it: it uses the results that are there when it needs them and does the rest itself, with the same outcome. Between
++ * jobs the threads are parked.
++ * <p>
++ * -Dopt.tickHelpers=&lt;threads&gt;, 0 to do everything on the server thread. The default is 1, or 0 with one or two processors.
++ */
++public final class TickHelpers {
++    private static final Logger LOGGER = LogUtils.getLogger();
++    public static final int COUNT = Math.clamp(Integer.getInteger("opt.tickHelpers", Runtime.getRuntime().availableProcessors() > 2 ? 1 : 0), 0, 4);
++    // for tests: up to this many microseconds of sleep whenever a helper calls testDelay
++    private static final int TEST_DELAY = Integer.getInteger("opt.tickHelpers.testDelay", 0);
++
++    private static final Thread[] THREADS = new Thread[COUNT];
++    private static volatile @Nullable Job current;
++
++    static {
++        for (int i = 0; i < COUNT; i++) {
++            final Thread thread = THREADS[i] = new Thread(TickHelpers::run, "Tick Helper #" + i);
++            thread.setDaemon(true);
++            thread.start();
++        }
++    }
++
++    private TickHelpers() {
++    }
++
++    public interface Job {
++        /** Called once by every helper that is free in time. Returns when nothing is left to claim. */
++        void help();
++    }
++
++    /** Server thread only. Takes the place of a job that was not withdrawn. */
++    public static void offer(final Job job) {
++        current = job;
++        for (final Thread thread : THREADS) {
++            LockSupport.unpark(thread);
++        }
++    }
++
++    /** Server thread only. A helper may still be inside the job after this. */
++    public static void withdraw(final Job job) {
++        if (current == job) {
++            current = null; // do not keep the chunks and entities alive
++        }
++    }
++
++    public static void testDelay() {
++        if (TEST_DELAY > 0) {
++            LockSupport.parkNanos(ThreadLocalRandom.current().nextLong(TEST_DELAY * 1000L));
++        }
++    }
++
++    private static void run() {
++        Job last = null;
++        while (true) {
++            final Job job = current;
++            if (job == null || job == last) {
++                if (job == null) {
++                    last = null;
++                }
++                LockSupport.park(TickHelpers.class);
++                continue;
++            }
++            last = job;
++            try {
++                job.help();
++            } catch (final Throwable ex) {
++                LOGGER.error("Tick helper failed, the server thread does the work itself", ex);
++            }
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/RandomTickIndex.java b/net/minecraft/world/level/chunk/RandomTickIndex.java
+index 9bc397c993cad1ca53d455847d8c155bc90c05d9..33e73bd23c98663800165330b0d8b5a51a7808fb 100644
+--- a/net/minecraft/world/level/chunk/RandomTickIndex.java
++++ b/net/minecraft/world/level/chunk/RandomTickIndex.java
+@@ -20,7 +20,7 @@ import org.jspecify.annotations.Nullable;
+  */
+ public final class RandomTickIndex {
+ 
+-    private static final boolean CHECK = Boolean.getBoolean("opt.randomTickSkip.check");
++    static final boolean CHECK = Boolean.getBoolean("opt.randomTickSkip.check");
+     private static final int SECTION_SIZE = 16 * 16 * 16;
+     private static final int INITIAL_CAPACITY = 64;
+ 
+@@ -40,8 +40,11 @@ public final class RandomTickIndex {
+         LENGTHS[SECTION_SIZE] = 64.0; // always hits, a miss has the probability 1.6e-28
+     }
+ 
+-    private @Nullable LevelChunk[] chunks = new LevelChunk[INITIAL_CAPACITY];
+-    private float[] lengths = new float[INITIAL_CAPACITY]; // per pick, without ice and snow
++    @Nullable LevelChunk[] chunks = new LevelChunk[INITIAL_CAPACITY];
++    float[] lengths = new float[INITIAL_CAPACITY]; // per pick, without ice and snow
++    // Random tick scan: per segment of slots, how often the chunk or the number of ticking blocks of a slot changed
++    int[] changes = new int[RandomTickScan.segments(INITIAL_CAPACITY)];
++    private final RandomTickScan scan = new RandomTickScan(this);
+     private int size;
+     private int sweep;
+ 
+@@ -60,8 +63,24 @@ public final class RandomTickIndex {
+ 
+     void setUnknown(final int slot) {
+         this.lengths[slot] = UNKNOWN;
++        this.changes[slot >> RandomTickScan.SEGMENT_SHIFT]++;
+     }
+ 
++    // Random tick scan start
++    /**
++     * Starts to look for the hits of this tick on a helper thread, if there is one. To be followed by {@link #finishScan}, which gives the
++     * same result however far the helper came. Between the two calls the world may change.
++     */
++    public void beginScan(final LevelChunk[] raw, final int size, final int tickSpeed, final boolean iceAndSnow, final long seed) {
++        this.scan.begin(raw, size, tickSpeed, iceAndSnow ? ICE_AND_SNOW_LENGTH : 0.0, seed);
++    }
++
++    /** Does the random ticks of the tick, with the same odds as {@link #tick} but other random numbers. */
++    public void finishScan(final LevelChunk[] raw, final int size, final int tickSpeed, final boolean iceAndSnow, final Ticker ticker) {
++        this.scan.finish(raw, size, tickSpeed, iceAndSnow ? ICE_AND_SNOW_LENGTH : 0.0, ticker);
++    }
++    // Random tick scan end
++
+     public void tick(final LevelChunk[] raw, final int size, final int tickSpeed, final boolean iceAndSnow, final RandomSource random, final Ticker ticker) {
+         this.sync(raw, size);
+         if (tickSpeed <= 0) {
+@@ -151,11 +170,12 @@ public final class RandomTickIndex {
+     /**
+      * Makes slot i belong to raw[i]. The list of ticking chunks moves its last entry on removal, so few slots change per tick.
+      */
+-    private void sync(final LevelChunk[] raw, final int size) {
++    void sync(final LevelChunk[] raw, final int size) {
+         if (size > this.chunks.length) {
+             final int capacity = Math.max(size, this.chunks.length * 2);
+             this.chunks = Arrays.copyOf(this.chunks, capacity);
+             this.lengths = FloatArrays.forceCapacity(this.lengths, capacity, this.lengths.length);
++            this.changes = Arrays.copyOf(this.changes, RandomTickScan.segments(capacity));
+         }
+         final LevelChunk[] chunks = this.chunks;
+         for (int i = 0; i < size; i++) {
+@@ -175,13 +195,14 @@ public final class RandomTickIndex {
+             previous.getRandomTickSections().leaveSlot(this, slot);
+         }
+         this.chunks[slot] = chunk;
+-        this.lengths[slot] = UNKNOWN;
++        this.setUnknown(slot);
+         if (chunk != null) {
++            chunk.getRandomTickSections().next(0); // makes its sections known, a scan stops at a chunk with others
+             chunk.getRandomTickSections().enterSlot(this, slot);
+         }
+     }
+ 
+-    private static void check(final LevelChunk chunk, final float length) {
++    static void check(final LevelChunk chunk, final float length) {
+         if (chunk.getRandomTickSections().hasReplacedSections()) {
+             return; // found by the sweep
+         }
+diff --git a/net/minecraft/world/level/chunk/RandomTickScan.java b/net/minecraft/world/level/chunk/RandomTickScan.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6888a0ba88463e2ad8dcfb31a898e8826c7d944a
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/RandomTickScan.java
+@@ -0,0 +1,517 @@
++package net.minecraft.world.level.chunk;
++
++import java.util.Arrays;
++import java.util.concurrent.atomic.AtomicInteger;
++import net.minecraft.server.level.TickHelpers;
++import net.minecraft.world.level.levelgen.RandomSupport;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Finds the random tick hits of {@link RandomTickIndex} ahead of time, on a helper thread.
++ * <p>
++ * The chunks are walked in segments of 64. Every segment starts with a new draw, which changes no odds because the process has no memory, and
++ * with a random source of its own, which nothing else draws from. The hits of a segment therefore depend on nothing but the seed of the tick
++ * and the ticking blocks of its chunks, and {@link Walk} finds them one after the other. Its position between two hits is a handful of numbers.
++ * <p>
++ * A helper runs the walk while the server thread counts mobs and spawns, and writes down every hit with the position after it. When the
++ * server thread gets to a segment it ticks the hits that are there. As soon as there are no more, or a chunk of the segment was reported as
++ * changed since the scan started, it continues the walk itself from the position after the last hit. That is the same walk over the same
++ * blocks, so the outcome does not depend on how far a helper came, or whether there is one. The server thread never waits.
++ * <p>
++ * The helper may read a section while the server thread writes to it. What it finds then is wrong, but never used, because the server thread
++ * itself reported that change before it gets to the segment.
++ */
++final class RandomTickScan {
++
++    private static final boolean CHECK = Boolean.getBoolean("opt.randomTickScan.check");
++    private static final int MIN_CHUNKS = Integer.getInteger("opt.randomTickScan.minChunks", 256);
++    static final int SEGMENT_SHIFT = 6;
++
++    private static final int CLOSED = 1 << 30;
++    // values of Walk.section below the first section
++    private static final int ENTER = -2;
++    private static final int ICE_AND_SNOW = -1;
++
++    // checks only: hits taken from a helper, hits found by the server thread, segments with a change after the scan started
++    static long planned;
++    static long live;
++    static long changed;
++
++    private final RandomTickIndex index;
++    private final Walk walk = new Walk();
++    private @Nullable Plan[] plans = new Plan[0];
++    private @Nullable Job job;
++    private boolean begun;
++    private int tickSpeed;
++    private double iceAndSnowLength;
++    private int sweep;
++    private long seed;
++
++    RandomTickScan(final RandomTickIndex index) {
++        this.index = index;
++    }
++
++    static int segments(final int chunks) {
++        return (chunks + (1 << SEGMENT_SHIFT) - 1) >> SEGMENT_SHIFT;
++    }
++
++    void begin(final LevelChunk[] raw, final int size, final int tickSpeed, final double iceAndSnowLength, final long seed) {
++        this.close();
++        this.index.sync(raw, size);
++        this.begun = true;
++        this.tickSpeed = tickSpeed;
++        this.iceAndSnowLength = iceAndSnowLength;
++        this.sweep = (this.sweep + 1) & (RandomTickIndex.SWEEP_INTERVAL - 1);
++        this.seed = seed;
++        if (TickHelpers.COUNT == 0 || tickSpeed <= 0 || size < MIN_CHUNKS) {
++            return;
++        }
++
++        final int segments = segments(size);
++        if (this.plans.length < segments) {
++            this.plans = Arrays.copyOf(this.plans, segments);
++        }
++        for (int segment = 0; segment < segments; segment++) {
++            Plan plan = this.plans[segment];
++            if (plan == null) {
++                plan = this.plans[segment] = new Plan();
++            }
++            plan.reset(this.index.changes[segment]);
++        }
++        this.job = new Job(this.plans, segments, size, this.index.chunks, this.index.lengths, tickSpeed, iceAndSnowLength, this.sweep, seed);
++        TickHelpers.offer(this.job);
++    }
++
++    void finish(final LevelChunk[] raw, final int size, final int tickSpeed, final double iceAndSnowLength, final RandomTickIndex.Ticker ticker) {
++        if (!this.begun) {
++            throw new IllegalStateException("Not begun");
++        }
++        this.begun = false;
++        try {
++            this.index.sync(raw, size); // reports the slots that hold another chunk now
++            if (tickSpeed <= 0) {
++                return;
++            }
++
++            // an event may have changed the settings
++            final Job job = this.job != null && this.job.tickSpeed == tickSpeed && this.job.iceAndSnowLength == iceAndSnowLength ? this.job : null;
++            final Walk walk = this.walk;
++            walk.init(this.index.chunks, this.index.lengths, tickSpeed, iceAndSnowLength, this.sweep, null);
++            final int segments = segments(size);
++            for (int segment = 0; segment < segments; segment++) {
++                walk.start(segment, size, this.seed);
++                if (job != null && segment < job.segments && walk.end == job.end(segment) && !job.claimForServer(segment)
++                    && this.tickPlanned(job.plans[segment], segment, walk, ticker)) {
++                    ticker.afterChunk();
++                    continue;
++                }
++
++                while (walk.next()) {
++                    if (CHECK) {
++                        live++;
++                    }
++                    walk.tick(ticker);
++                }
++                ticker.afterChunk();
++            }
++        } finally {
++            this.close();
++            this.walk.chunks = null;
++        }
++    }
++
++    /**
++     * Ticks the hits a helper found. Returns true if the segment is done, otherwise the walk is at the position from which to go on.
++     */
++    private boolean tickPlanned(final Plan plan, final int segment, final Walk walk, final RandomTickIndex.Ticker ticker) {
++        final int[] changes = this.index.changes;
++        if (changes[segment] != plan.changes) {
++            if (CHECK) {
++                changed++;
++            }
++            plan.cancelled = true;
++            return false;
++        }
++
++        int hit = 0;
++        int published = 0;
++        while (true) {
++            if (hit == plan.hits) {
++                // in this order: the number of hits is final once the plan is finished
++                if (!plan.finished) {
++                    plan.cancelled = true; // the server thread is faster from here on
++                    return false;
++                }
++                if (hit == plan.hits) {
++                    break;
++                }
++            }
++
++            final LevelChunk chunk = walk.chunks[plan.slot[hit]];
++            final int section = plan.section[hit];
++            if (section >= 0 && !chunk.getRandomTickSections().isKnown(section)) {
++                plan.cancelled = true;
++                return false; // replaced by a plugin, the walk finds out
++            }
++
++            if (CHECK) {
++                planned++;
++                final boolean found = walk.next();
++                if (!found || !plan.isAt(hit, walk)) {
++                    throw new IllegalStateException("Random tick scan: hit " + hit + " of segment " + segment + " in " + chunk.getPos() + " section " + section
++                        + " differs, the server thread finds " + (found ? walk.toString() : "none"));
++                }
++                plan.checkLengths(plan.measuredBefore[hit], this.index.lengths);
++            } else {
++                published = plan.publishLengths(published, plan.measuredBefore[hit], this.index.lengths);
++            }
++            plan.restore(hit, walk);
++            hit++;
++            walk.tick(ticker);
++            if (changes[segment] != plan.changes) {
++                plan.cancelled = true;
++                return false;
++            }
++        }
++
++        if (CHECK) {
++            if (walk.next()) {
++                throw new IllegalStateException("Random tick scan: segment " + segment + " misses " + walk);
++            }
++            plan.checkLengths(plan.measured, this.index.lengths);
++        } else {
++            plan.publishLengths(published, plan.measured, this.index.lengths);
++        }
++        return true;
++    }
++
++    private void close() {
++        final Job job = this.job;
++        if (job == null) {
++            return;
++        }
++        this.job = null;
++        TickHelpers.withdraw(job);
++        final int claimed = Math.min(job.next.getAndSet(CLOSED), job.segments);
++        for (int segment = 0; segment < claimed; segment++) {
++            final Plan plan = job.plans[segment];
++            if (!plan.released) {
++                plan.cancelled = true;
++                this.plans[segment] = null; // a helper may still write to it
++            }
++        }
++    }
++
++    private static final class Job implements TickHelpers.Job {
++        private final Plan[] plans;
++        private final int segments;
++        private final int size;
++        private final LevelChunk[] chunks;
++        private final float[] lengths;
++        private final int tickSpeed;
++        private final double iceAndSnowLength;
++        private final int sweep;
++        private final long seed;
++        private final AtomicInteger next = new AtomicInteger();
++
++        private Job(final Plan[] plans, final int segments, final int size, final LevelChunk[] chunks, final float[] lengths, final int tickSpeed,
++                    final double iceAndSnowLength, final int sweep, final long seed) {
++            this.plans = plans.clone(); // the array of the scan changes when a plan is given up
++            this.segments = segments;
++            this.size = size;
++            this.chunks = chunks;
++            this.lengths = lengths;
++            this.tickSpeed = tickSpeed;
++            this.iceAndSnowLength = iceAndSnowLength;
++            this.sweep = sweep;
++            this.seed = seed;
++        }
++
++        private int end(final int segment) {
++            return Math.min((segment + 1) << SEGMENT_SHIFT, this.size);
++        }
++
++        /** Returns false if a helper has the segment. */
++        private boolean claimForServer(final int segment) {
++            while (true) {
++                final int next = this.next.get();
++                if (next > segment) {
++                    return false;
++                }
++                if (this.next.compareAndSet(next, segment + 1)) {
++                    this.plans[segment].released = true;
++                    return true;
++                }
++            }
++        }
++
++        @Override
++        public void help() {
++            final Walk walk = new Walk();
++            while (true) {
++                TickHelpers.testDelay();
++                final int segment = this.next.getAndIncrement();
++                if (segment >= this.segments) {
++                    return;
++                }
++
++                final Plan plan = this.plans[segment];
++                try {
++                    walk.init(this.chunks, this.lengths, this.tickSpeed, this.iceAndSnowLength, this.sweep, plan);
++                    walk.start(segment, this.size, this.seed);
++                    while (!plan.cancelled && walk.next()) {
++                        plan.add(walk);
++                        TickHelpers.testDelay();
++                    }
++                    if (walk.slot == walk.end) {
++                        plan.finished = true;
++                    }
++                } catch (final RuntimeException ignored) {
++                    // read a section while it was changed: the server thread goes on after the last hit, or from the start
++                } finally {
++                    plan.released = true;
++                }
++            }
++        }
++    }
++
++    /** The hits of one segment, written by one helper. The server thread may read everything up to the number of hits. */
++    private static final class Plan {
++        private int changes; // of the segment, when the scan started
++        private volatile int hits;
++        private volatile boolean finished;
++        private volatile boolean released; // nobody writes to it any more
++        private volatile boolean cancelled;
++        private int[] slot = new int[32];
++        private int[] section = new int[32];
++        private int[] location = new int[32];
++        private int[] picks = new int[32];
++        private double[] distance = new double[32];
++        private long[] random = new long[32];
++        private int[] measuredBefore = new int[32];
++        // chunks of which the length was not known
++        private int measured;
++        private final int[] measuredSlot = new int[1 << SEGMENT_SHIFT];
++        private final float[] measuredLength = new float[1 << SEGMENT_SHIFT];
++        private int sink;
++
++        private void reset(final int changes) {
++            this.changes = changes;
++            this.hits = 0;
++            this.finished = false;
++            this.released = false;
++            this.cancelled = false;
++            this.measured = 0;
++        }
++
++        private void add(final Walk walk) {
++            final int hit = this.hits;
++            if (hit == this.slot.length) {
++                final int capacity = hit * 2;
++                this.slot = Arrays.copyOf(this.slot, capacity);
++                this.section = Arrays.copyOf(this.section, capacity);
++                this.location = Arrays.copyOf(this.location, capacity);
++                this.picks = Arrays.copyOf(this.picks, capacity);
++                this.distance = Arrays.copyOf(this.distance, capacity);
++                this.random = Arrays.copyOf(this.random, capacity);
++                this.measuredBefore = Arrays.copyOf(this.measuredBefore, capacity);
++            }
++            this.slot[hit] = walk.slot;
++            this.section[hit] = walk.section;
++            this.location[hit] = walk.location;
++            this.picks[hit] = walk.picks;
++            this.distance[hit] = walk.distance;
++            this.random[hit] = walk.random;
++            this.measuredBefore[hit] = this.measured;
++            if (walk.section >= 0) {
++                // the server thread needs this block next, so have it in the shared cache
++                this.sink += walk.chunks[walk.slot].getSections()[walk.section].getStates().get(walk.location).hashCode();
++            }
++            this.hits = hit + 1;
++        }
++
++        private void addLength(final int slot, final float length) {
++            this.measuredSlot[this.measured] = slot;
++            this.measuredLength[this.measured] = length;
++            this.measured++;
++        }
++
++        private int publishLengths(final int from, final int to, final float[] lengths) {
++            for (int i = from; i < to; i++) {
++                lengths[this.measuredSlot[i]] = this.measuredLength[i];
++            }
++            return to;
++        }
++
++        private void checkLengths(final int count, final float[] lengths) {
++            for (int i = 0; i < count; i++) {
++                if (lengths[this.measuredSlot[i]] != this.measuredLength[i]) {
++                    throw new IllegalStateException("Random tick scan: length " + this.measuredLength[i] + " instead of " + lengths[this.measuredSlot[i]]);
++                }
++            }
++        }
++
++        private void restore(final int hit, final Walk walk) {
++            walk.slot = this.slot[hit];
++            walk.section = this.section[hit];
++            walk.location = this.location[hit];
++            walk.picks = this.picks[hit];
++            walk.distance = this.distance[hit];
++            walk.random = this.random[hit];
++        }
++
++        private boolean isAt(final int hit, final Walk walk) {
++            return walk.slot == this.slot[hit] && walk.section == this.section[hit] && walk.location == this.location[hit] && walk.picks == this.picks[hit]
++                && walk.distance == this.distance[hit] && walk.random == this.random[hit];
++        }
++    }
++
++    /** Goes from hit to hit through one segment. Everything it needs to go on is in its fields. */
++    private static final class Walk {
++        private @Nullable LevelChunk[] chunks;
++        private float[] lengths;
++        private int tickSpeed;
++        private double iceAndSnowLength;
++        private int sweep;
++        private @Nullable Plan plan; // set for a helper, which must not write to anything else
++
++        private int end;
++        private int slot;
++        private int section; // ENTER, ICE_AND_SNOW or the section
++        private int picks; // left in the section
++        private double distance; // to the next hit
++        private long random;
++        private int location; // of the hit
++
++        private void init(final LevelChunk[] chunks, final float[] lengths, final int tickSpeed, final double iceAndSnowLength, final int sweep, final @Nullable Plan plan) {
++            this.chunks = chunks;
++            this.lengths = lengths;
++            this.tickSpeed = tickSpeed;
++            this.iceAndSnowLength = iceAndSnowLength;
++            this.sweep = sweep;
++            this.plan = plan;
++        }
++
++        private void start(final int segment, final int size, final long seed) {
++            this.slot = segment << SEGMENT_SHIFT;
++            this.end = Math.min(this.slot + (1 << SEGMENT_SHIFT), size);
++            this.section = ENTER;
++            this.random = RandomSupport.mixStafford13(seed + RandomSupport.mixStafford13(segment + 1L));
++            this.distance = this.nextDistance();
++        }
++
++        private long nextLong() {
++            return RandomSupport.mixStafford13(this.random += RandomSupport.GOLDEN_RATIO_64);
++        }
++
++        private double nextDistance() {
++            return -Math.log(((this.nextLong() >>> 11) + 1L) * 0x1.0p-53);
++        }
++
++        /** Goes to the next hit. Returns false at the end of the segment, and for a helper also at a chunk it can not read. */
++        private boolean next() {
++            while (this.slot < this.end) {
++                final int slot = this.slot;
++                if (this.section == ENTER) {
++                    // read for every chunk: a random tick can change the blocks of a chunk further on
++                    final double length = this.tickSpeed * (this.iceAndSnowLength + this.lengths[slot]);
++                    if (this.distance >= length && (slot & (RandomTickIndex.SWEEP_INTERVAL - 1)) != this.sweep) {
++                        if (RandomTickIndex.CHECK && this.plan == null) {
++                            RandomTickIndex.check(this.chunks[slot], this.lengths[slot]);
++                        }
++                        this.distance -= length;
++                        this.slot = slot + 1;
++                        continue;
++                    }
++                    this.section = ICE_AND_SNOW;
++                    this.picks = this.tickSpeed;
++                }
++
++                if (this.section == ICE_AND_SNOW && this.iceAndSnowLength > 0.0 && this.pick(this.iceAndSnowLength)) {
++                    this.location = 0;
++                    this.distance = this.nextDistance();
++                    return true;
++                }
++
++                final LevelChunk chunk = this.chunks[slot];
++                final RandomTickSections tickSections = chunk.getRandomTickSections();
++                final LevelChunkSection[] sections = chunk.getSections();
++                if (this.section == ICE_AND_SNOW && !this.enterSection(tickSections, 0)) {
++                    return false;
++                }
++                while (this.section < sections.length) {
++                    final LevelChunkSection section = sections[this.section];
++                    if (section.isRandomlyTickingBlocks()) {
++                        final ca.spottedleaf.moonrise.common.list.ShortList tickList = section.moonrise$getTickingBlockList();
++                        final int tickingBlocks = tickList.size();
++                        if (tickingBlocks > 0 && this.pick(RandomTickIndex.length(tickingBlocks))) {
++                            this.location = (int)tickList.getRaw((int)(((this.nextLong() >>> 32) * tickingBlocks) >>> 32)) & 0xFFFF;
++                            this.distance = this.nextDistance();
++                            return true;
++                        }
++                    }
++                    // looked up after the section ticked, which may have changed the sections above it
++                    if (!this.enterSection(tickSections, this.section + 1)) {
++                        return false;
++                    }
++                }
++
++                if (this.lengths[slot] == RandomTickIndex.UNKNOWN) {
++                    if (this.plan == null) {
++                        this.lengths[slot] = tickSections.length();
++                    } else {
++                        final float length = tickSections.peekLength();
++                        if (Float.isNaN(length)) {
++                            return false;
++                        }
++                        this.plan.addLength(slot, length);
++                    }
++                }
++                this.section = ENTER;
++                this.slot = slot + 1;
++            }
++            return false;
++        }
++
++        private boolean enterSection(final RandomTickSections tickSections, final int from) {
++            final int section = this.plan == null ? tickSections.next(from) : tickSections.peek(from);
++            if (section == RandomTickSections.UNREADABLE) {
++                return false;
++            }
++            this.section = section;
++            this.picks = this.tickSpeed;
++            return true;
++        }
++
++        /** Uses up picks until one hits (true) or none are left. */
++        private boolean pick(final double length) {
++            final int picks = this.picks;
++            if (picks <= 0) {
++                return false;
++            }
++            final double misses = this.distance / length;
++            if (misses >= picks) {
++                this.distance -= picks * length;
++                this.picks = 0;
++                return false;
++            }
++            this.picks = picks - (int)misses - 1;
++            return true;
++        }
++
++        private void tick(final RandomTickIndex.Ticker ticker) {
++            final LevelChunk chunk = this.chunks[this.slot];
++            if (this.section == ICE_AND_SNOW) {
++                ticker.tickIceAndSnow(chunk);
++            } else {
++                ticker.tickBlock(chunk, chunk.getSections()[this.section], this.section, this.location);
++            }
++            ticker.afterChunk();
++        }
++
++        @Override
++        public String toString() {
++            return "slot " + this.slot + " section " + this.section + " location " + this.location + " picks " + this.picks + " distance " + this.distance;
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/RandomTickSections.java b/net/minecraft/world/level/chunk/RandomTickSections.java
+index 08c60a7ac5ee07dd7ae8da8edf12ef728ac95996..1771f31d6ba970d979f9652a532bd5da60623355 100644
+--- a/net/minecraft/world/level/chunk/RandomTickSections.java
++++ b/net/minecraft/world/level/chunk/RandomTickSections.java
+@@ -74,6 +74,51 @@ public final class RandomTickSections {
+         return next;
+     }
+ 
++    // Random tick scan start - for a helper thread, which must not change anything here
++    static final int UNREADABLE = -1;
++
++    /**
++     * Same as {@link #next}, but returns UNREADABLE if the chunk has a section that was not seen yet, or one that may not report its changes
++     * to this chunk.
++     */
++    int peek(final int from) {
++        final LevelChunkSection[] sections = this.sections;
++        final int length = sections.length;
++        if (this.unusable) {
++            return UNREADABLE;
++        }
++        if (from >= length) {
++            return from;
++        }
++        for (int i = 0; i < length; i++) {
++            if (sections[i] != this.seen[i]) {
++                return UNREADABLE;
++            }
++        }
++        final long remaining = this.mask & (-1L << from);
++        return remaining == 0L ? length : Long.numberOfTrailingZeros(remaining);
++    }
++
++    /** Same as {@link #length}, or NaN if the chunk is unreadable. */
++    float peekLength() {
++        double length = 0.0;
++        for (int i = this.peek(0); i < this.sections.length; i = this.peek(i + 1)) {
++            if (i == UNREADABLE) {
++                return Float.NaN;
++            }
++            final LevelChunkSection section = this.sections[i];
++            if (section.isRandomlyTickingBlocks()) {
++                length += RandomTickIndex.length(section.moonrise$getTickingBlockList().size());
++            }
++        }
++        return (float)length;
++    }
++
++    boolean isKnown(final int index) {
++        return this.sections[index] == this.seen[index];
++    }
++    // Random tick scan end
++
+     private void replace(final int index, final LevelChunkSection section) {
+         final LevelChunkSection previous = this.seen[index];
+         if (previous != null && previous.randomTickSections == this && previous.randomTickIndex == index) {

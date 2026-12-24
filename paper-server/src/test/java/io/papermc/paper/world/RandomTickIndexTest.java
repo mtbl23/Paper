@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.function.ObjIntConsumer;
+import net.minecraft.server.level.TickHelpers;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -18,16 +19,22 @@ import net.minecraft.world.level.chunk.RandomTickIndex;
 import org.bukkit.support.RegistryHelper;
 import org.bukkit.support.environment.VanillaFeature;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import sun.reflect.ReflectionFactory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 @VanillaFeature
 public class RandomTickIndexTest {
 
     static {
-        System.setProperty("opt.randomTickSkip.check", "true"); // read when the class is loaded
+        // read when the classes are loaded
+        System.setProperty("opt.randomTickSkip.check", "true");
+        System.setProperty("opt.randomTickScan.check", "true");
+        System.setProperty("opt.randomTickScan.minChunks", "1");
     }
 
     private static final BlockState TICKING = Blocks.GRASS_BLOCK.defaultBlockState();
@@ -44,7 +51,7 @@ public class RandomTickIndexTest {
     public void sameDistributionAsSinglePicks() {
         for (final int speed : new int[] {1, 3, 50, 5_000}) {
             final int ticks = speed == 5_000 ? 3_000 : speed == 50 ? 60_000 : 400_000;
-            for (final boolean skip : new boolean[] {true, false}) {
+            for (final Mode mode : Mode.values()) {
                 final LevelChunk[] chunks = this.chunks();
                 final Counter counter = new Counter(chunks);
                 final SimpleThreadUnsafeRandom random = new SimpleThreadUnsafeRandom(speed * 31L + 5L);
@@ -56,11 +63,7 @@ public class RandomTickIndexTest {
                 final double[] none = new double[slots];
                 double productSum = 0.0; // of two sections of different chunks
                 for (int tick = 0; tick < ticks; tick++) {
-                    if (skip) {
-                        index.tick(chunks, chunks.length, speed, true, random, counter);
-                    } else {
-                        singlePicks(chunks, speed, random, counter);
-                    }
+                    mode.tick(index, chunks, speed, true, random, counter);
                     for (int slot = 0; slot < slots; slot++) {
                         final int hits = counter.hits[slot] - before[slot];
                         before[slot] = counter.hits[slot];
@@ -73,7 +76,7 @@ public class RandomTickIndexTest {
                     }
                 }
 
-                final String name = "speed " + speed + " skip " + skip + " slot ";
+                final String name = "speed " + speed + " " + mode + " slot ";
                 for (int slot = 0; slot < slots; slot++) {
                     final int[] layout = LAYOUTS[slot / 5];
                     final int section = slot % 5;
@@ -112,12 +115,12 @@ public class RandomTickIndexTest {
     @Test
     public void changesDuringTheTickCount() {
         for (final int speed : new int[] {3, 700}) {
-            final double[] removed = new double[2];
-            final double[] secondary = new double[2];
+            final double[] removed = new double[3];
+            final double[] secondary = new double[3];
             double expected = 0.0;
             double count = 0.0;
-            for (final boolean skip : new boolean[] {true, false}) {
-                final int mode = skip ? 0 : 1;
+            for (final Mode mode : Mode.values()) {
+                final int m = mode.ordinal();
                 final SimpleThreadUnsafeRandom random = new SimpleThreadUnsafeRandom(99L + speed);
                 final int rounds = 100;
                 final int ticks = 3_000 / speed;
@@ -134,18 +137,14 @@ public class RandomTickIndexTest {
                         final int position = chunk.getPos().x();
                         set(chunk.getSections()[0], location, NOT_TICKING);
                         if ((position & 1) == 0) {
-                            removed[mode]++;
+                            removed[m]++;
                             set(chunks[position + 1].getSections()[0], location, TICKING);
                         } else {
-                            secondary[mode]++;
+                            secondary[m]++;
                         }
                     });
                     for (int tick = 0; tick < ticks; tick++) {
-                        if (skip) {
-                            index.tick(chunks, size, speed, false, random, ticker);
-                        } else {
-                            singlePicks(chunks, speed, random, ticker);
-                        }
+                        mode.tick(index, chunks, speed, false, random, ticker);
                     }
                     count += size / 2 * 600;
                     expected += size / 2 * 600 * (1.0 - Math.pow(1.0 - 1.0 / 4096.0, ticks * speed));
@@ -153,16 +152,81 @@ public class RandomTickIndexTest {
             }
             final double p = expected / count;
             final double deviation = Math.sqrt(count * p * (1.0 - p));
-            near("removed", expected, removed[0], deviation);
-            near("removed, single picks", expected, removed[1], deviation);
-            near("secondary", secondary[1], secondary[0], Math.sqrt(secondary[0] + secondary[1]));
-            assertTrue(secondary[0] > 50_000, "secondary " + secondary[0]);
+            for (final Mode mode : Mode.values()) {
+                final int m = mode.ordinal();
+                near("removed " + mode, expected, removed[m], deviation);
+                near("secondary " + mode, secondary[0], secondary[m], Math.sqrt(secondary[0] + secondary[m]));
+                assertTrue(secondary[m] > 50_000, "secondary " + secondary[m]);
+            }
         }
     }
 
-    /** Chunks come, go and move, sections are edited directly. The check of the index throws if a skipped chunk has other counts. */
+    /**
+     * The hits do not depend on how much a helper has done when the server thread needs them. Blocks and chunks change before the scan, while it
+     * runs and with every other hit. The check of the scan compares every hit that is taken from a helper.
+     */
     @Test
-    public void followsTheChunks() {
+    public void scanDoesNotDependOnTiming() {
+        assumeTrue(TickHelpers.COUNT > 0); // none by default with one or two processors
+        final long atOnce = this.scan(0L);
+        for (final long delay : new long[] {2_000L, 20_000L, 200_000L}) {
+            assertEquals(atOnce, this.scan(delay), "delay " + delay);
+        }
+        // the test shows nothing if the helper never came first, or no block changed in between
+        assertTrue(scanCounter("planned") > 10_000 && scanCounter("live") > 10_000 && scanCounter("changed") > 1_000,
+            scanCounter("planned") + " " + scanCounter("live") + " " + scanCounter("changed"));
+    }
+
+    private static long scanCounter(final String name) {
+        try {
+            final Field field = Class.forName("net.minecraft.world.level.chunk.RandomTickScan").getDeclaredField(name);
+            field.setAccessible(true);
+            return field.getLong(null);
+        } catch (final ReflectiveOperationException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    private long scan(final long delay) {
+        final int size = 300;
+        final Random random = new Random(7L);
+        final SimpleThreadUnsafeRandom ticks = new SimpleThreadUnsafeRandom(8L);
+        final LevelChunk[] pool = new LevelChunk[size + 50];
+        for (int i = 0; i < pool.length; i++) {
+            pool[i] = this.chunk(i, i % 3 == 0 ? new int[] {random.nextInt(300), 0, random.nextInt(40)} : new int[] {random.nextInt(3)});
+        }
+        final RandomTickIndex index = new RandomTickIndex();
+        final long[] hash = new long[1];
+        final RandomTickIndex.Ticker ticker = new Ticker((chunk, location) -> {
+            hash[0] = hash[0] * 31L + chunk.getPos().x() * 4096L + location;
+            if (random.nextBoolean()) {
+                set(pool[random.nextInt(pool.length)].getSections()[random.nextInt(4)], random.nextInt(4096), random.nextInt(3) == 0 ? TICKING : NOT_TICKING);
+            }
+        });
+        for (int tick = 0; tick < 4_000; tick++) {
+            index.beginScan(pool, size, 3, true, ticks.nextLong());
+            for (final long end = System.nanoTime() + delay; System.nanoTime() < end;) {
+                Thread.onSpinWait();
+            }
+            for (int i = random.nextInt(4); i > 0; i--) {
+                set(pool[random.nextInt(pool.length)].getSections()[random.nextInt(4)], random.nextInt(4096), random.nextInt(3) == 0 ? TICKING : NOT_TICKING);
+            }
+            if (random.nextInt(4) == 0) {
+                final int slot = random.nextInt(size);
+                final int other = size + random.nextInt(50);
+                final LevelChunk chunk = pool[slot];
+                pool[slot] = pool[other];
+                pool[other] = chunk;
+            }
+            index.finishScan(pool, size, 3, true, ticker);
+        }
+        return hash[0];
+    }
+
+    /** Chunks come, go and move, sections are edited directly. The check of the index throws if a skipped chunk has other counts. */
+    @ParameterizedTest
+    @EnumSource(value = Mode.class, names = {"INDEX", "SCAN"})
+    public void followsTheChunks(final Mode mode) {
         final Random random = new Random(3L);
         final SimpleThreadUnsafeRandom ticks = new SimpleThreadUnsafeRandom(4L);
         final RandomTickIndex index = new RandomTickIndex();
@@ -197,13 +261,14 @@ public class RandomTickIndexTest {
                     set(section, random.nextInt(4096), random.nextBoolean() ? TICKING : NOT_TICKING);
                 }
             }
-            index.tick(ticking.toArray(new LevelChunk[0]), ticking.size(), 1, false, ticks, ticker);
+            mode.tick(index, ticking.toArray(new LevelChunk[0]), 1, false, ticks, ticker);
         }
     }
 
     /** A section that is put into the array of a chunk is found after at most one sweep. */
-    @Test
-    public void findsReplacedSections() {
+    @ParameterizedTest
+    @EnumSource(value = Mode.class, names = {"INDEX", "SCAN"})
+    public void findsReplacedSections(final Mode mode) {
         final LevelChunk[] chunks = new LevelChunk[40];
         for (int i = 0; i < chunks.length; i++) {
             chunks[i] = this.chunk(i, new int[] {});
@@ -212,24 +277,39 @@ public class RandomTickIndexTest {
         final SimpleThreadUnsafeRandom random = new SimpleThreadUnsafeRandom(1L);
         final Counter counter = new Counter(chunks);
         for (int tick = 0; tick < 40; tick++) {
-            index.tick(chunks, chunks.length, 3, false, random, counter);
+            mode.tick(index, chunks, 3, false, random, counter);
         }
         assertEquals(0, Arrays.stream(counter.hits).sum());
         for (final LevelChunk chunk : chunks) {
             chunk.getSections()[2] = this.section(4096);
         }
         for (int tick = 0; tick < RandomTickIndex.SWEEP_INTERVAL; tick++) {
-            index.tick(chunks, chunks.length, 3, false, random, counter);
+            mode.tick(index, chunks, 3, false, random, counter);
         }
         Arrays.fill(counter.hits, 0);
-        index.tick(chunks, chunks.length, 3, false, random, counter);
+        mode.tick(index, chunks, 3, false, random, counter);
         assertEquals(40 * 3, Arrays.stream(counter.hits).sum());
     }
 
+    private enum Mode {
+        SINGLE_PICKS, INDEX, SCAN;
+
+        void tick(final RandomTickIndex index, final LevelChunk[] chunks, final int speed, final boolean iceAndSnow, final SimpleThreadUnsafeRandom random, final RandomTickIndex.Ticker ticker) {
+            switch (this) {
+                case SINGLE_PICKS -> singlePicks(chunks, speed, iceAndSnow, random, ticker);
+                case INDEX -> index.tick(chunks, chunks.length, speed, iceAndSnow, random, ticker);
+                case SCAN -> {
+                    index.beginScan(chunks, chunks.length, speed, iceAndSnow, random.nextLong());
+                    index.finishScan(chunks, chunks.length, speed, iceAndSnow, ticker);
+                }
+            }
+        }
+    }
+
     // The loop of ServerLevel#optimiseRandomTick and tickChunk with one draw per pick
-    private static void singlePicks(final LevelChunk[] chunks, final int speed, final SimpleThreadUnsafeRandom random, final RandomTickIndex.Ticker ticker) {
+    private static void singlePicks(final LevelChunk[] chunks, final int speed, final boolean iceAndSnow, final SimpleThreadUnsafeRandom random, final RandomTickIndex.Ticker ticker) {
         for (final LevelChunk chunk : chunks) {
-            for (int i = 0; i < speed; i++) {
+            for (int i = 0; iceAndSnow && i < speed; i++) {
                 if (random.nextInt(48) == 0) {
                     ticker.tickIceAndSnow(chunk);
                 }
