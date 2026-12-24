@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:17:05 -0500
+Subject: [PATCH] Entities: read synced data from one flat array
+
+Every read went entity data -> item array -> DataItem -> boxed value, and one
+mob tick reads about a dozen different items. The values now also sit in one
+array, written by DataItem#setValue, and small whole Integers and Floats (air
+supply, health) share one box instead of having one per entity.
+
+-Dopt.syncedValues.off=true reads the items again.
+-Dopt.syncedValues.check=true compares every read and throws on a difference.
+
+diff --git a/net/minecraft/network/syncher/SynchedEntityData.java b/net/minecraft/network/syncher/SynchedEntityData.java
+index bdb4f9f5052fa5c919783b9cbe744c4c55cf9cae..628fd9a9b80ad2e30eccbeeff3fc53151e78592c 100644
+--- a/net/minecraft/network/syncher/SynchedEntityData.java
++++ b/net/minecraft/network/syncher/SynchedEntityData.java
+@@ -20,10 +20,46 @@ public class SynchedEntityData {
+     private final SyncedDataHolder entity;
+     private final SynchedEntityData.DataItem<?>[] itemsById;
+     private boolean isDirty;
++    // The current value of every item in one array, so that reading does not go through the DataItem objects.
++    // DataItem#setValue is the only writer of a value and writes here too.
++    private static final boolean FLAT_VALUES = !Boolean.getBoolean("opt.syncedValues.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.syncedValues.check");
++    private final Object[] values;
+ 
+     private SynchedEntityData(final SyncedDataHolder entity, final SynchedEntityData.DataItem<?>[] itemsById) {
+         this.entity = entity;
+         this.itemsById = itemsById;
++        this.values = new Object[itemsById.length];
++        for (int i = 0; i < itemsById.length; i++) {
++            itemsById[i].attach(this.values, i);
++        }
++    }
++
++    // Health, air supply and similar are boxed per entity. Small whole numbers share one box, which is equal to the original one
++    private static final int SHARED_BOXES = 1024;
++    private static final Integer[] SHARED_INTEGERS = new Integer[SHARED_BOXES + 1];
++    private static final Float[] SHARED_FLOATS = new Float[SHARED_BOXES + 1];
++
++    static {
++        for (int i = 0; i <= SHARED_BOXES; i++) {
++            SHARED_INTEGERS[i] = i;
++            SHARED_FLOATS[i] = (float)i;
++        }
++    }
++
++    private static Object shareBox(final Object value) {
++        if (value instanceof Float f) {
++            final int whole = (int)f.floatValue();
++            // Float#equals compares the bits, so -0.0 and NaN keep their own box
++            return whole >= 0 && whole <= SHARED_BOXES && SHARED_FLOATS[whole].equals(f) ? SHARED_FLOATS[whole] : value;
++        }
++
++        if (value instanceof Integer i) {
++            final int whole = i;
++            return whole >= 0 && whole <= SHARED_BOXES ? SHARED_INTEGERS[whole] : value;
++        }
++
++        return value;
+     }
+ 
+     public static <T> EntityDataAccessor<T> defineId(final Class<? extends SyncedDataHolder> clazz, final EntityDataSerializer<T> type) {
+@@ -50,14 +86,42 @@ public class SynchedEntityData {
+     }
+ 
+     public <T> T get(final EntityDataAccessor<T> accessor) {
++        if (FLAT_VALUES) {
++            final T value = (T)this.values[accessor.id()];
++            if (CHECK) {
++                this.checkValue(accessor, value);
++            }
++
++            return value;
++        }
++
+         return this.getItem(accessor).getValue();
+     }
+ 
++    private void checkValue(final EntityDataAccessor<?> accessor, final Object value) {
++        final Object expected = this.getItem(accessor).getValue();
++        io.papermc.paper.optcheck.OptCheck.count("syncedValues");
++        if (!Objects.equals(expected, value)) {
++            io.papermc.paper.optcheck.OptCheck.fail("syncedValues", this.entity + " id " + accessor.id() + " expected " + expected + " but got " + value);
++        }
++    }
++
+     public <T> void set(final EntityDataAccessor<T> accessor, final T value) {
+         this.set(accessor, value, false);
+     }
+ 
+     public <T> void set(final EntityDataAccessor<T> accessor, final T value, final boolean forceDirty) {
++        if (FLAT_VALUES && !forceDirty) {
++            final Object current = this.values[accessor.id()];
++            if (CHECK) {
++                this.checkValue(accessor, current);
++            }
++
++            if (!ObjectUtils.notEqual(value, current)) {
++                return;
++            }
++        }
++
+         SynchedEntityData.DataItem<T> dataItem = this.getItem(accessor);
+         if (forceDirty || ObjectUtils.notEqual(value, dataItem.getValue())) {
+             dataItem.setValue(value);
+@@ -197,6 +261,14 @@ public class SynchedEntityData {
+         private T value;
+         private final T initialValue;
+         private boolean dirty;
++        private Object @Nullable [] values; // SynchedEntityData#values, once the item belongs to an entity
++        private int index;
++
++        private void attach(final Object[] values, final int index) {
++            this.values = values;
++            this.index = index;
++            values[index] = shareBox(this.value);
++        }
+ 
+         public DataItem(final EntityDataAccessor<T> accessor, final T initialValue) {
+             this.accessor = accessor;
+@@ -210,6 +282,9 @@ public class SynchedEntityData {
+ 
+         public void setValue(final T value) {
+             this.value = value;
++            if (this.values != null) {
++                this.values[this.index] = shareBox(value);
++            }
+         }
+ 
+         public T getValue() {
