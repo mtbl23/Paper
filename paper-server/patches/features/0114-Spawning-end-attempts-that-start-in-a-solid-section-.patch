@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:35:21 -0500
+Subject: [PATCH] Spawning: end attempts that start in a solid section without
+ reading blocks
+
+A quarter of all attempts start in a section made of redstone conductors
+only, where they always end. The sections count these blocks like they
+count the ticking ones, so the palette and the block storage are not read.
+Same results and same random numbers as before.
+
+-Dopt.spawnSolidSections.off=true restores the old path.
+-Dopt.spawnSolidSections.check=true reads the block anyway and throws on a
+difference.
+
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 528f1648f57b2d8792f218d6964061c9181988cd..85147a6d916dc4cba4d8918efe3a4dd44ca9808b 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -306,6 +306,9 @@ public final class NaturalSpawner {
+         // Paper end - Optional per player mob spawns
+         BlockPos start = getRandomPosWithin(level, chunk);
+         if (start.getY() >= level.getMinY() + 1) {
++            if (SOLID_SECTIONS && !level.captureTreeGeneration && startsInSolidSection(chunk, start)) { // Spawn solid sections
++                return;
++            }
+             // Spawn lazy pick start
+             if (LAZY_PICK && !level.captureTreeGeneration
+                 && com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent.getHandlerList().getRegisteredListeners().length == 0) { // that event sees every picked mob
+@@ -464,6 +467,23 @@ public final class NaturalSpawner {
+         }
+     }
+ 
++    // Spawn solid sections start - an attempt that starts in a redstone conductor ends there, so a section full of them needs no block read
++    private static final boolean SOLID_SECTIONS = !Boolean.getBoolean("opt.spawnSolidSections.off");
++    private static final boolean SOLID_SECTIONS_CHECK = Boolean.getBoolean("opt.spawnSolidSections.check");
++
++    private static boolean startsInSolidSection(final LevelChunk chunk, final BlockPos start) {
++        final int index = chunk.getSectionIndex(start.getY());
++        final LevelChunkSection[] sections = chunk.getSections();
++        if (index < 0 || index >= sections.length || !sections[index].hasOnlyRedstoneConductors()) {
++            return false;
++        }
++        if (SOLID_SECTIONS_CHECK && !chunk.getBlockState(start).isRedstoneConductor(chunk, start)) {
++            throw new IllegalStateException("Not a solid section at " + start);
++        }
++        return true;
++    }
++    // Spawn solid sections end
++
+     // Spawn lazy pick start
+     private static final boolean LAZY_PICK = !Boolean.getBoolean("opt.spawnLazyPick.off");
+ 
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 44d7a378852c3d0a33edd845341c10213a16faef..4dc71c20dc795a3c4066bc4be8d98059175fe160 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -619,6 +619,20 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+             }
+         }
+ 
++        // Spawn solid sections start
++        private byte alwaysRedstoneConductor; // 0 unknown, 1 yes, 2 no. Not set in initCache, the tests of some blocks need Blocks to be initialised
++
++        /** Whether {@link #isRedstoneConductor} is true at every position. Blocks with a changing shape have no cache and count as no. */
++        public final boolean isAlwaysRedstoneConductor() {
++            byte known = this.alwaysRedstoneConductor;
++            if (known == 0) {
++                known = this.cache != null && this.isRedstoneConductor.test(this.asState(), net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO) ? (byte)1 : (byte)2;
++                this.alwaysRedstoneConductor = known;
++            }
++            return known == 1;
++        }
++        // Spawn solid sections end
++
+         protected boolean shapeExceedsCube = true; // Paper - moved from actual method to here
+         public void initCache() {
+             this.fluidState = this.owner.getFluidState(this.asState());
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 195621cb82fab9f4dcc69c7381f168a071e98842..45c79cc263c6246c2729f836b6967ee1b9e0b53a 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -14,6 +14,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     private short fluidCount;
+     private short tickingBlockCount;
+     private short tickingFluidCount;
++    private short redstoneConductorCount; // Spawn solid sections
+     // Random tick sections: the chunk to tell when tickingBlockCount changes, set by the chunk itself
+     volatile @org.jspecify.annotations.Nullable RandomTickSections randomTickSections;
+     int randomTickIndex;
+@@ -49,6 +50,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.fluidCount = source.fluidCount;
+         this.tickingBlockCount = source.tickingBlockCount;
+         this.tickingFluidCount = source.tickingFluidCount;
++        this.redstoneConductorCount = source.redstoneConductorCount; // Spawn solid sections
+         this.states = source.states.copy();
+         this.biomes = source.biomes.copy();
+     }
+@@ -167,6 +169,15 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             }
+         }
+ 
++        // Spawn solid sections start
++        if (previous.isAlwaysRedstoneConductor()) {
++            this.redstoneConductorCount--;
++        }
++        if (state.isAlwaysRedstoneConductor()) {
++            this.redstoneConductorCount++;
++        }
++        // Spawn solid sections end
++
+         this.updateBlockCallback(sectionX, sectionY, sectionZ, state, previous); // Paper - block counting
+         this.updateRandomTickSections();
+ 
+@@ -184,6 +195,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             return;
+         }
+         this.nonEmptyBlockCount += (short)count;
++        if (state.isAlwaysRedstoneConductor()) { // Spawn solid sections
++            this.redstoneConductorCount += (short)count;
++        }
+         if (state.isRandomlyTicking()) {
+             this.tickingBlockCount += (short)count;
+         }
+@@ -204,6 +218,11 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     }
+     // Paper end - direct terrain fill
+ 
++    /** Whether every block is a redstone conductor. May be false when some are only conductors at certain positions. */
++    public boolean hasOnlyRedstoneConductors() { // Spawn solid sections
++        return this.redstoneConductorCount == 16 * 16 * 16;
++    }
++
+     public boolean hasOnlyAir() {
+         return this.nonEmptyBlockCount == 0;
+     }
+@@ -231,6 +250,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.fluidCount = (short)0;
+         this.tickingBlockCount = (short)0;
+         this.tickingFluidCount = (short)0;
++        this.redstoneConductorCount = (short)0; // Spawn solid sections
+         this.specialCollidingBlocks = (short)0;
+         this.tickingBlocks.clear();
+ 
+@@ -261,6 +281,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+                     this.specialCollidingBlocks += (short)paletteCount;
+                 }
+                 this.nonEmptyBlockCount += (short)paletteCount;
++                if (state.isAlwaysRedstoneConductor()) { // Spawn solid sections
++                    this.redstoneConductorCount += (short)paletteCount;
++                }
+                 if (state.isRandomlyTicking()) {
+                     final it.unimi.dsi.fastutil.shorts.ShortArrayList coordinates = blockCountingEntry.coords;
+                     this.tickingBlockCount += (short) paletteCount;

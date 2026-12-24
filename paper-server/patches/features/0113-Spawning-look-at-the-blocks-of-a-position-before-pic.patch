@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:35:20 -0500
+Subject: [PATCH] Spawning: look at the blocks of a position before picking its
+ mob
+
+Most groups pick a mob, which needs the biome, its spawn attribute and the
+structures, for positions in mid air or in rock. The steps of a group do
+not depend on the mob except for their number. So the blocks are looked at
+first and the mob is picked, at the same first valid position as before,
+once a position has a floor, water or lava that fits the category.
+
+Every spawn keeps its odds, the numbers are drawn in another order. The
+old path is used while a plugin listens to PreCreatureSpawnEvent, which
+sees every pick, and with generators that bring their own mob lists.
+
+-Dopt.spawnLazyPick.off=true restores the old path.
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index a3b04495c69fda73e25fced88dc190464af98926..6cd9c99cd20db675eced1251c13c5fdb3a3eebe0 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -195,6 +195,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private static final AtomicInteger ENTITY_COUNTER = new AtomicInteger();
+     private final List<ServerPlayer> players = Lists.newArrayList();
+     private final ServerChunkCache chunkSource;
++    public final net.minecraft.world.level.NaturalSpawner.LazyPick lazySpawnPick = new net.minecraft.world.level.NaturalSpawner.LazyPick(); // Spawn lazy pick
+     private final MinecraftServer server;
+     public final io.papermc.paper.world.saveddata.PaperLevelOverrides serverLevelData; // Paper - type
+     private final EntityTickList entityTickList = new EntityTickList();
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 1c67a19a9819c89eaf7d51237562a6422c46ab77..528f1648f57b2d8792f218d6964061c9181988cd 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -306,6 +306,16 @@ public final class NaturalSpawner {
+         // Paper end - Optional per player mob spawns
+         BlockPos start = getRandomPosWithin(level, chunk);
+         if (start.getY() >= level.getMinY() + 1) {
++            // Spawn lazy pick start
++            if (LAZY_PICK && !level.captureTreeGeneration
++                && com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent.getHandlerList().getRegisteredListeners().length == 0) { // that event sees every picked mob
++                final SpawnShapes shapes = level.lazySpawnPick.shapes(level);
++                if (shapes.usable) {
++                    spawnCategoryForPositionLazily(mobCategory, level, chunk, start, extraTest, spawnCallback, maxSpawns, trackEntity, shapes);
++                    return;
++                }
++            }
++            // Spawn lazy pick end
+             spawnCategoryForPosition(mobCategory, level, chunk, start, extraTest, spawnCallback, maxSpawns, trackEntity, chunk); // Paper - Optional per player mob spawns; spawn rework - the chunk being ticked is the loaded chunk of the start position
+         }
+     }
+@@ -454,6 +464,183 @@ public final class NaturalSpawner {
+         }
+     }
+ 
++    // Spawn lazy pick start
++    private static final boolean LAZY_PICK = !Boolean.getBoolean("opt.spawnLazyPick.off");
++
++    /** Per level state of the lazy pick. */
++    public static final class LazyPick {
++        private static final int FIRST_STEPS = 4; // a group without a mob takes at most this many steps
++        private @Nullable SpawnShapes shapes;
++        private int[] stepX = new int[0];
++        private int[] stepZ = new int[0];
++
++        private SpawnShapes shapes(final ServerLevel level) {
++            if (this.shapes == null) {
++                this.shapes = new SpawnShapes(level);
++                this.stepX = new int[FIRST_STEPS];
++                this.stepZ = new int[FIRST_STEPS];
++            }
++            return this.shapes;
++        }
++    }
++
++    // nextInt(6) - nextInt(6) for the 36 equally likely pairs
++    private static final byte[] STEP = new byte[36];
++    static {
++        for (int i = 0; i < STEP.length; i++) {
++            STEP[i] = (byte)(i / 6 - i % 6);
++        }
++    }
++
++    private static @Nullable LevelChunk chunkAt(final ServerLevel level, final LevelChunk origin, final int x, final int z) {
++        final ChunkPos originPos = origin.getPos();
++        return (x >> 4) == originPos.x() && (z >> 4) == originPos.z() ? origin : level.getChunkSource().getChunkAtIfLoadedImmediately(x >> 4, z >> 4);
++    }
++
++    // The tests a position has to pass before a mob is picked or tried there. Returns the squared distance of the nearest player, or -1 if one fails.
++    private static double spawnDistanceSqr(final ServerLevel level, final LevelChunk origin, final BlockPos.MutableBlockPos pos) {
++        final double x = pos.getX() + 0.5;
++        final double y = pos.getY();
++        final double z = pos.getZ() + 0.5;
++        final Player nearestPlayer = nearestNonSpectatorPlayer(level, x, y, z);
++        if (nearestPlayer == null) {
++            return -1.0;
++        }
++        final double distanceSqr = nearestPlayer.distanceToSqr(x, y, z);
++        return level.getWorldBorder().isWithinBounds(pos)
++            && chunkAt(level, origin, pos.getX(), pos.getZ()) != null
++            && isRightDistanceToPlayerAndSpawnPoint(level, origin, pos, distanceSqr) ? distanceSqr : -1.0;
++    }
++
++    // Same odds as spawnCategoryForPosition, which picks the mob of a group at the first position that is loaded and at the right distance
++    // from the players, and only then looks at the blocks. Here the blocks of each position are looked at first. The mob is picked (at that
++    // same first position) once a position has blocks that some mob of the category could spawn in, which is rare. The steps do not depend on
++    // the mob, except for their number, so the steps up to the largest group size are taken before the pick and the ones past the
++    // size of the picked mob's group are dropped.
++    private static void spawnCategoryForPositionLazily(
++        final MobCategory mobCategory,
++        final ServerLevel level,
++        final LevelChunk chunk,
++        final BlockPos start,
++        final NaturalSpawner.SpawnPredicate extraTest,
++        final NaturalSpawner.AfterSpawnCallback spawnCallback,
++        final int maxSpawns,
++        final @Nullable Consumer<Entity> trackEntity,
++        final SpawnShapes shapes
++    ) {
++        if (!level.getWorldBorder().isWithinBounds(start) || chunk.getBlockState(start).isRedstoneConductor(chunk, start)) {
++            return;
++        }
++
++        final StructureManager structureManager = level.structureManager();
++        final ChunkGenerator generator = level.getChunkSource().getGenerator();
++        final RandomSource random = level.random;
++        final int[] stepX = level.lazySpawnPick.stepX;
++        final int[] stepZ = level.lazySpawnPick.stepZ;
++        final int y = start.getY();
++        final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++        int clusterSize = 0;
++
++        for (int groupCount = 0; groupCount < 3; groupCount++) {
++            int x = start.getX();
++            int z = start.getZ();
++            SpawnGroupData groupData = null;
++            int groupSize = 0;
++            final int firstSteps = Mth.ceil(random.nextFloat() * 4.0F);
++            int steps = firstSteps == 0 ? 0 : Math.max(firstSteps, shapes.maxGroupSize(mobCategory));
++            int tested = 0; // of the first steps, how many are known to be at a wrong position
++            MobSpawnSettings.SpawnerData mobData = null;
++
++            for (int step = 0; step < steps; step++) {
++                final int move = random.nextInt(36 * 36);
++                x += STEP[move / 36];
++                z += STEP[move % 36];
++                if (step < firstSteps) {
++                    stepX[step] = x;
++                    stepZ[step] = z;
++                }
++
++                final LevelChunk posChunk = chunkAt(level, chunk, x, z);
++                if (posChunk == null || !shapes.mayFit(mobCategory, posChunk, pos.set(x, y, z))) {
++                    continue;
++                }
++
++                boolean pickedHere = false;
++                if (mobData == null) {
++                    final int known = Math.min(step + 1, firstSteps);
++                    while (tested < known && spawnDistanceSqr(level, chunk, pos.set(stepX[tested], y, stepZ[tested])) < 0.0) {
++                        tested++;
++                    }
++                    if (tested == known) {
++                        if (known == firstSteps) {
++                            break; // the group ends without a mob
++                        }
++                        continue;
++                    }
++
++                    final Optional<MobSpawnSettings.SpawnerData> picked = getRandomSpawnMobAt(
++                        level, structureManager, generator, mobCategory, random, pos, chunkAt(level, chunk, pos.getX(), pos.getZ())
++                    );
++                    if (picked.isEmpty()) {
++                        break;
++                    }
++
++                    mobData = picked.get();
++                    if (checkNoMobExpected) { // Spawn biome mask
++                        throw new IllegalStateException("Spawn biome mask of " + chunk.getPos() + " misses " + mobCategory + " at " + pos);
++                    }
++                    steps = mobData.count().sample(random);
++                    pickedHere = tested == step;
++                    if (!pickedHere && step >= steps) {
++                        break;
++                    }
++                    pos.set(x, y, z);
++                }
++
++                final double distanceSqr = spawnDistanceSqr(level, chunk, pos);
++                if (distanceSqr < 0.0) {
++                    continue;
++                }
++
++                if (isValidSpawnPostitionForType(level, mobCategory, structureManager, generator, mobData, pos, distanceSqr, pickedHere, posChunk) != PreSpawnStatus.SUCCESS
++                    || !extraTest.test(mobData.type(), level, pos, chunk)) {
++                    continue;
++                }
++
++                final Mob mob = getMobForSpawn(level, mobData.type());
++                if (mob == null) {
++                    return;
++                }
++
++                mob.snapTo(x + 0.5, y, z + 0.5, random.nextFloat() * 360.0F, 0.0F);
++                if (!isValidPositionForMob(level, mob, distanceSqr)) {
++                    continue;
++                }
++
++                groupData = mob.finalizeSpawn(level, level.getCurrentDifficultyAt(mob.blockPosition()), EntitySpawnReason.NATURAL, groupData);
++                // SPIGOT-7045, see spawnCategoryForPosition
++                level.addFreshEntityWithPassengers(mob, mob instanceof net.minecraft.world.entity.animal.feline.Ocelot && !((org.bukkit.entity.Ageable)mob.getBukkitEntity()).isAdult()
++                    ? org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.OCELOT_BABY
++                    : org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL);
++                if (!mob.isRemoved()) {
++                    clusterSize++;
++                    groupSize++;
++                    spawnCallback.run(mob, chunk);
++                    if (trackEntity != null) {
++                        trackEntity.accept(mob);
++                    }
++                }
++                if (clusterSize >= maxSpawns || clusterSize >= mob.getMaxSpawnClusterSize()) {
++                    return;
++                }
++                if (mob.isMaxGroupSizeReached(groupSize)) {
++                    break;
++                }
++            }
++        }
++    }
++    // Spawn lazy pick end
++
+     // Same player as EntityGetter.getNearestPlayer(x, y, z, -1.0, NO_SPECTATORS) (first of equal distances wins), but the spectator test only runs for a player that would be the new best
+     private static @Nullable Player nearestNonSpectatorPlayer(final ServerLevel level, final double x, final double y, final double z) {
+         double best = -1.0;
+diff --git a/net/minecraft/world/level/SpawnShapes.java b/net/minecraft/world/level/SpawnShapes.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ee71f9583ccfa1bb681f45686f754d5762ec380
+--- /dev/null
++++ b/net/minecraft/world/level/SpawnShapes.java
+@@ -0,0 +1,101 @@
++package net.minecraft.world.level;
++
++import java.util.Arrays;
++import java.util.List;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.registries.Registries;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.tags.FluidTags;
++import net.minecraft.util.random.Weighted;
++import net.minecraft.util.random.WeightedList;
++import net.minecraft.world.entity.MobCategory;
++import net.minecraft.world.entity.SpawnPlacementType;
++import net.minecraft.world.entity.SpawnPlacementTypes;
++import net.minecraft.world.entity.SpawnPlacements;
++import net.minecraft.world.level.biome.MobSpawnSettings;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.LevelChunk;
++import net.minecraft.world.level.levelgen.structure.structures.NetherFortressStructure;
++import net.minecraft.world.level.material.FluidState;
++
++/**
++ * What the mobs that can spawn naturally in a category have in common, over all biomes and structures: the kinds of places they spawn in
++ * and the largest group size. Lets the spawner look at the blocks of a position before it picks the mob. The lists come from registries
++ * that do not change while the server runs.
++ */
++final class SpawnShapes {
++    private static final int GROUND = 1;
++    private static final int WATER = 2;
++    private static final int LAVA = 4;
++    private static final int ANYWHERE = 8;
++
++    private final int[] places = new int[MobCategory.values().length];
++    private final int[] maxGroupSize = new int[MobCategory.values().length];
++    final boolean usable;
++
++    SpawnShapes(final ServerLevel level) {
++        this.usable = SpawnListCategories.usesBiomeLists(level.getChunkSource().getGenerator()) && !level.isDebug() && this.addBiomes(level);
++        level.registryAccess().lookupOrThrow(Registries.STRUCTURE).forEach(structure ->
++            structure.spawnOverrides().forEach((category, override) -> this.add(category, override.spawns()))
++        );
++        this.add(MobCategory.MONSTER, NetherFortressStructure.FORTRESS_ENEMIES);
++    }
++
++    private boolean addBiomes(final ServerLevel level) {
++        final List<MobSpawnSettings> settings = level.registryAccess().lookupOrThrow(Registries.BIOME).listElements()
++            .map(biome -> level.environmentAttributes().getNaturalMobSpawnsOfBiome(biome))
++            .toList();
++        for (final MobSpawnSettings biome : settings) {
++            if (biome == null) {
++                return false; // the lists do not only depend on the biome
++            }
++            for (final MobCategory category : MobCategory.values()) {
++                this.add(category, biome.getMobsToSpawn(category));
++            }
++        }
++        return true;
++    }
++
++    private void add(final MobCategory category, final WeightedList<MobSpawnSettings.SpawnerData> mobs) {
++        final int index = category.ordinal();
++        for (final Weighted<MobSpawnSettings.SpawnerData> mob : mobs.unwrap()) {
++            this.places[index] |= place(SpawnPlacements.getPlacementType(mob.value().type()));
++            this.maxGroupSize[index] = Math.max(this.maxGroupSize[index], mob.value().count().maxInclusive());
++        }
++    }
++
++    private static int place(final SpawnPlacementType type) {
++        if (type == SpawnPlacementTypes.ON_GROUND) {
++            return GROUND;
++        }
++        if (type == SpawnPlacementTypes.IN_WATER) {
++            return WATER;
++        }
++        return type == SpawnPlacementTypes.IN_LAVA ? LAVA : ANYWHERE;
++    }
++
++    int maxGroupSize(final MobCategory category) {
++        return this.maxGroupSize[category.ordinal()];
++    }
++
++    /**
++     * False only if {@link SpawnPlacements#isSpawnPositionOk} is false at the position for every mob of the category. Leaves out what
++     * depends on the mob.
++     */
++    boolean mayFit(final MobCategory category, final LevelChunk chunk, final BlockPos pos) {
++        final int places = this.places[category.ordinal()];
++        if ((places & ANYWHERE) != 0) {
++            return true;
++        }
++
++        final BlockState state = chunk.getBlockStateFinal(pos.getX(), pos.getY(), pos.getZ());
++        final FluidState fluid = state.getFluidState();
++        if (!fluid.isEmpty()) {
++            return (places & WATER) != 0 && fluid.is(FluidTags.WATER) || (places & LAVA) != 0 && fluid.is(FluidTags.LAVA);
++        }
++
++        return (places & GROUND) != 0
++            && !chunk.getBlockStateFinal(pos.getX(), pos.getY() - 1, pos.getZ()).isAir()
++            && !state.isCollisionShapeFullBlock(chunk, pos);
++    }
++}
