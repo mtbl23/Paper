@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:38:04 -0500
+Subject: [PATCH] Starlight: no light objects for chunks without light
+
+A chunk without light had 52 objects for null light. A chunk now has them
+when somebody asks for them, on any thread: the first one creates them
+under the lock of the chunk. That is when the chunk is lit. The sky light of
+a world without a sky never exists, and saving reads one shared empty array
+instead.
+
+-Dopt.lateLight.off=true restores objects from the start,
+-Dopt.lateLight.check=true checks the shared empty array at every save.
+
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index f5d49d9a086be1fd8397df1628c23c6bd39094f7..3ceff244888075050b70680ef0b6cdb6d1925fc6 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -85,12 +85,63 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     // Paper start - rewrite chunk system
+     private volatile ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] blockNibbles;
+     private volatile ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] skyNibbles;
++    // Late light start
++    private static final boolean LATE_LIGHT = !Boolean.getBoolean("opt.lateLight.off");
++    private static final boolean LATE_LIGHT_CHECK = Boolean.getBoolean("opt.lateLight.check");
++    private static final java.util.concurrent.ConcurrentHashMap<Integer, ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[]> NO_LIGHT = new java.util.concurrent.ConcurrentHashMap<>(); // only for getLightToSave
++
++    /*
++     * A chunk without light has an array of null nibbles, 26 objects for block light and 26 for sky light. Before the chunk is lit
++     * nobody looks at them, and never at the sky light of a world without a sky. So blockNibbles and skyNibbles are
++     * null instead until somebody asks, on whichever thread: the first one creates them for all.
++     */
++    private synchronized ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] createNibbles(final boolean sky) {
++        ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] ret = sky ? this.skyNibbles : this.blockNibbles;
++        if (ret == null) {
++            ret = ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(this.levelHeightAccessor);
++            if (sky) {
++                this.skyNibbles = ret;
++            } else {
++                this.blockNibbles = ret;
++            }
++        }
++        return ret;
++    }
++
++    /** The nibbles of the chunk only to call getSaveState, without creating them. */
++    public static ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] getLightToSave(final ChunkAccess of, final boolean sky) {
++        final ChunkAccess chunk = of instanceof ImposterProtoChunk imposter ? imposter.getWrapped() : of;
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] ret = sky ? chunk.skyNibbles : chunk.blockNibbles;
++        if (ret != null) {
++            return ret;
++        }
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] none = NO_LIGHT.computeIfAbsent(chunk.sectionsCount + 2, key -> ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(chunk.levelHeightAccessor));
++        if (LATE_LIGHT_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("lateLight");
++            boolean same = none.length == ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(chunk.levelHeightAccessor).length;
++            for (final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray nibble : none) {
++                same &= nibble.isNullNibbleVisible() && nibble.isNullNibbleUpdating() && nibble.getSaveState() == null;
++            }
++            if (!same) {
++                io.papermc.paper.optcheck.OptCheck.fail("lateLight", "shared null nibbles of " + chunk.getPos() + " have light, or not " + none.length + " sections");
++            }
++        }
++        return none;
++    }
++
++    /** Takes over the light of the chunk this one replaces. */
++    protected final void setLightOf(final ChunkAccess other) {
++        this.blockNibbles = other.blockNibbles;
++        this.skyNibbles = other.skyNibbles;
++    }
++    // Late light end
+     private volatile boolean[] skyEmptinessMap;
+     private volatile boolean[] blockEmptinessMap;
+ 
+     @Override
+     public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] starlight$getBlockNibbles() {
+-        return this.blockNibbles;
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] ret = this.blockNibbles;
++        return ret == null ? this.createNibbles(false) : ret; // Late light
+     }
+ 
+     @Override
+@@ -100,7 +151,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+ 
+     @Override
+     public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] starlight$getSkyNibbles() {
+-        return this.skyNibbles;
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] ret = this.skyNibbles;
++        return ret == null ? this.createNibbles(true) : ret; // Late light
+     }
+ 
+     @Override
+@@ -177,7 +229,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+ 
+         this.replaceMissingSections(containerFactory, this.sections); // Paper - Anti-Xray - make it a non-static method
+         // Paper start - rewrite chunk system
+-        if (!((Object)this instanceof ImposterProtoChunk)) {
++        if (!LATE_LIGHT && !((Object)this instanceof ImposterProtoChunk)) { // Late light
+             this.starlight$setBlockNibbles(ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(levelHeightAccessor));
+             this.starlight$setSkyNibbles(ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(levelHeightAccessor));
+         }
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 13ac7d98013d9ba827951b4907bc5ace70c74933..d0ec7689024eeb11797590615b8d1d65739ff290 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -290,8 +290,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         this.persistentDataContainer = protoChunk.persistentDataContainer; // SPIGOT-6814: copy PDC to account for 1.17 to 1.18 chunk upgrading.
+         // CraftBukkit end
+         // Paper start - rewrite chunk system
+-        this.starlight$setBlockNibbles(((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)protoChunk).starlight$getBlockNibbles());
+-        this.starlight$setSkyNibbles(((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)protoChunk).starlight$getSkyNibbles());
++        this.setLightOf(protoChunk instanceof ImposterProtoChunk imposter ? imposter.getWrapped() : protoChunk); // Late light
+         this.starlight$setSkyEmptinessMap(((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)protoChunk).starlight$getSkyEmptinessMap());
+         this.starlight$setBlockEmptinessMap(((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)protoChunk).starlight$getBlockEmptinessMap());
+         // Paper end - rewrite chunk system
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index 1ed941480f90ca57545c060f9b47b47ee030099c..dd953e39766eb9ee90f38ca1d38dda408664b38f 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -266,14 +266,20 @@ public record SerializableChunkData(
+         );
+     }
+ 
++    private static final boolean LATE_LIGHT = !Boolean.getBoolean("opt.lateLight.off"); // Late light
+     // Paper start - starlight
+     private ProtoChunk loadStarlightLightData(final ServerLevel world, final ProtoChunk ret) {
+ 
+         final boolean hasSkyLight = world.dimensionType().hasSkyLight();
+         final int minSection = ca.spottedleaf.moonrise.common.util.WorldUtil.getMinLightSection(world);
+ 
++        // Late light start
++        if (LATE_LIGHT && !this.lightCorrect) {
++            return ret; // it is new and has no light yet
++        }
++        // Late light end
+         final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] blockNibbles = ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(world);
+-        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] skyNibbles = ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(world);
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] skyNibbles = LATE_LIGHT && !hasSkyLight ? null : ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(world); // Late light - null if never needed
+ 
+         if (!this.lightCorrect) {
+             ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)ret).starlight$setBlockNibbles(blockNibbles);
+@@ -453,8 +459,8 @@ public record SerializableChunkData(
+         final boolean copy = !ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder.DO_NOT_COPY_SAVED_DATA.get().booleanValue();
+ 
+         final LevelChunkSection[] chunkSections = chunk.getSections();
+-        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] blockNibbles = ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)chunk).starlight$getBlockNibbles();
+-        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] skyNibbles = ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)chunk).starlight$getSkyNibbles();
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] blockNibbles = ChunkAccess.getLightToSave(chunk, false); // Late light
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] skyNibbles = ChunkAccess.getLightToSave(chunk, true); // Late light
+ 
+         for (int lightSection = minLightSection; lightSection <= maxLightSection; ++lightSection) {
+             final int lightSectionIdx = lightSection - minLightSection;

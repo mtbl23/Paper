@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:38:04 -0500
+Subject: [PATCH] Chunks: share the data of containers with a single value
+
+Three of four block sections and most biome sections hold one value. Each
+had its own storage object, palette and arrays, about 170 bytes. Nothing
+writes to them: another value makes the container create new data. The
+data is now shared by all containers of a strategy with the same value, on
+any thread. Only the read from a packet wrote to the palette, it now asks
+for new data.
+
+-Dopt.sharedSingles.off=true restores own data,
+-Dopt.sharedSingles.check=true checks the shared data at every use.
+
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 47e48a3136fad9e18925046b01531292900450c9..2f6a4bc105bc35c6d165fdd9d8c77bf61ce1fee3 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -87,13 +87,51 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+     // Paper end - optimise palette reads
+ 
++    // Shared single values start
++    private static final boolean SHARE_SINGLES = !Boolean.getBoolean("opt.sharedSingles.off");
++    private static final boolean SHARE_SINGLES_CHECK = Boolean.getBoolean("opt.sharedSingles.check");
++
++    /**
++     * The data of a container without storage, which holds one value everywhere. Nothing changes such data: the storage has no
++     * bits and the palette is full, so another value makes onResize create new data. Only read, from a packet, writes
++     * to the palette, and it asks for new data. So all containers of any thread can have the same.
++     */
++    private static <T> PalettedContainer.Data<T> singleValue(final Strategy<T> strategy, final T value) {
++        PalettedContainer.Data<T> ret = strategy.singleValues.get(value);
++        if (ret == null) {
++            final Configuration configuration = strategy.getConfigurationForBitCount(0);
++            ret = new PalettedContainer.Data<>(configuration, new ZeroBitStorage(strategy.entryCount()), configuration.createPalette(strategy, List.of(value)));
++            final PalettedContainer.Data<T> other = strategy.singleValues.putIfAbsent(value, ret);
++            ret = other == null ? ret : other;
++        }
++        if (SHARE_SINGLES_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("sharedSingles");
++            final Palette<T> palette = ret.palette;
++            if (palette.getSize() != 1 || !palette.valueFor(0).equals(value) || ret.storage.getBits() != 0 || ret.storage.getSize() != strategy.entryCount()) {
++                io.papermc.paper.optcheck.OptCheck.fail("sharedSingles", "expected " + value + ", got " + palette.getSize() + " values, the first is " + palette.valueFor(0));
++            }
++        }
++        return ret.palette.valueFor(0) == value ? ret : null; // equal, but another object: a holder without a registry
++    }
++
++    /** The shared data with the same content, or the given data if there is none. */
++    private static <T> PalettedContainer.Data<T> shared(final Strategy<T> strategy, final PalettedContainer.Data<T> data) {
++        if (!SHARE_SINGLES || data.storage.getBits() != 0 || data.palette.getSize() != 1 || data.storage.getSize() != strategy.entryCount()) {
++            return data;
++        }
++        final T value = data.palette.valueFor(0);
++        final PalettedContainer.Data<T> ret = value == null ? null : singleValue(strategy, value);
++        return ret == null ? data : ret;
++    }
++    // Shared single values end
++
+     // Paper start - Anti-Xray - Add preset values
+     private PalettedContainer(final Strategy<T> strategy, final Configuration dataConfiguration, final BitStorage storage, final Palette<T> palette,
+                               final List<T> values, final T defaultValue, final T @Nullable [] presetValues) {
+         this.presetValues = presetValues;
+         // Paper end - Anti-Xray - Add preset values
+         this.strategy = strategy;
+-        this.data = new PalettedContainer.Data<>(dataConfiguration, storage, palette);
++        this.data = shared(strategy, new PalettedContainer.Data<>(dataConfiguration, storage, palette)); // Shared single values
+         // Paper start - Anti-Xray
+         if (presetValues != null
+             && (dataConfiguration instanceof Configuration.Simple simpleFactory && simpleFactory.factory() == Strategy.SINGLE_VALUE_PALETTE_FACTORY
+@@ -130,7 +168,10 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     private PalettedContainer(final PalettedContainer<T> source, final T @Nullable [] presetValues) { // Paper - Anti-Xray - Add preset values
+         this.presetValues = presetValues; // Paper - Anti-Xray - Add preset values
+         this.strategy = source.strategy;
+-        this.data = source.data.copy();
++        // Shared single values start
++        final PalettedContainer.Data<T> sourceData = source.data;
++        this.data = SHARE_SINGLES && sourceData.storage.getBits() == 0 && sourceData.palette.getSize() == 1 ? sourceData : sourceData.copy();
++        // Shared single values end
+     }
+ 
+     @Deprecated @io.papermc.paper.annotation.DoNotUse // Paper - Anti-Xray
+@@ -142,6 +183,13 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         this.presetValues = presetValues;
+         // Paper end - Anti-Xray
+         this.strategy = strategy;
++        // Shared single values start
++        final PalettedContainer.Data<T> shared = SHARE_SINGLES && initialValue != null ? singleValue(strategy, initialValue) : null;
++        if (shared != null) {
++            this.data = shared;
++            return;
++        }
++        // Shared single values end
+         this.data = this.createOrReuseData(null, 0);
+         this.data.palette.idFor(initialValue, this);
+     }
+@@ -262,7 +310,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+ 
+         try {
+             int newBits = buffer.readByte();
+-            PalettedContainer.Data<T> newData = this.createOrReuseData(this.data, newBits);
++            PalettedContainer.Data<T> newData = this.createOrReuseData(SHARE_SINGLES && this.data.storage.getBits() == 0 ? null : this.data, newBits); // Shared single values - they must not be written to
+             newData.palette.read(buffer, this.strategy.globalMap());
+             buffer.readFixedSizeLongArray(newData.storage.getRaw());
+             this.data = newData;
+diff --git a/net/minecraft/world/level/chunk/Strategy.java b/net/minecraft/world/level/chunk/Strategy.java
+index 38e4abe3307c020ec7e2385a559ff4708b09c899..5e117303282a7b1e567b31e5808c54b267e51af6 100644
+--- a/net/minecraft/world/level/chunk/Strategy.java
++++ b/net/minecraft/world/level/chunk/Strategy.java
+@@ -21,6 +21,8 @@ public abstract class Strategy<T> {
+     protected final int globalPaletteBitsInMemory;
+     private final int bitsPerAxis;
+     private final int entryCount;
++    /** The data of containers with a single value, see PalettedContainer#singleValue. Has at most one entry for each value. */
++    final java.util.concurrent.ConcurrentHashMap<T, PalettedContainer.Data<T>> singleValues = new java.util.concurrent.ConcurrentHashMap<>(); // Shared single values
+ 
+     private Strategy(final IdMap<T> globalMap, final int bitsPerAxis) {
+         this.globalMap = globalMap;

@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:38:04 -0500
+Subject: [PATCH] Chunks: no arrays for empty maps
+
+The maps of block entities, game event listeners and scheduled ticks have
+arrays for 16 entries from the start, in every chunk and again in the
+ImposterProtoChunk of every full chunk. Most stay empty. The arrays, or for
+ticks and listeners the whole collections, are now created with the first
+entry. The map of block entities then has the same capacity as before, at
+all times, so its order is the same: it decides the order of saved and
+ticked block entities.
+
+As before, only the thread which owns the chunk uses them.
+
+-Dopt.lateChunkMaps.off=true restores arrays from the start,
+-Dopt.lateChunkMaps.check=true keeps a normal map next to that of the block entities
+and compares content and order.
+
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 39ea7198f3bbe4525e686504887e0074de80854d..f5d49d9a086be1fd8397df1628c23c6bd39094f7 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -74,7 +74,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     private final Map<Structure, StructureStart> structureStarts = Maps.newHashMap();
+     private final Map<Structure, LongSet> structureReferences = Maps.newHashMap();
+     protected final Map<BlockPos, CompoundTag> pendingBlockEntities = Maps.newHashMap();
+-    public final Map<BlockPos, BlockEntity> blockEntities = new Object2ObjectOpenHashMap<>();
++    public final Map<BlockPos, BlockEntity> blockEntities = LateMap.create(); // Late chunk collections
+     protected final LevelHeightAccessor levelHeightAccessor;
+     protected final LevelChunkSection[] sections;
+     // CraftBukkit start - SPIGOT-6814: move to ChunkAccess to account for 1.17 to 1.18 chunk upgrading.
+diff --git a/net/minecraft/world/level/chunk/LateMap.java b/net/minecraft/world/level/chunk/LateMap.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed2c684a23fc5202a74ad34294aee6e39ba92c5c
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/LateMap.java
+@@ -0,0 +1,120 @@
++package net.minecraft.world.level.chunk;
++
++import it.unimi.dsi.fastutil.objects.Object2ObjectFunction;
++import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
++import java.util.Arrays;
++import java.util.Map;
++import java.util.function.BiFunction;
++import java.util.function.Function;
++
++/**
++ * A {@code new Object2ObjectOpenHashMap<>()} which has its two arrays of 33 only from the first entry on. From then on every
++ * array is as long as it would be in the normal one, so the entries also come in the same order.
++ * Not safe for several threads, just as the normal one.
++ */
++final class LateMap<K, V> extends Object2ObjectOpenHashMap<K, V> {
++
++    private static final boolean ENABLED = !Boolean.getBoolean("opt.lateChunkMaps.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.lateChunkMaps.check");
++    private static final int NORMAL_LENGTH = 32; // of an Object2ObjectOpenHashMap for 16 entries, which is also its smallest
++
++    private final Object2ObjectOpenHashMap<K, V> expected = CHECK ? new Object2ObjectOpenHashMap<>() : null;
++
++    private LateMap() {
++        super(0);
++    }
++
++    static <K, V> Map<K, V> create() {
++        return ENABLED ? new LateMap<>() : new Object2ObjectOpenHashMap<>();
++    }
++
++    private void prepare() {
++        if (this.n < NORMAL_LENGTH) {
++            super.rehash(NORMAL_LENGTH);
++        }
++    }
++
++    @Override
++    protected void rehash(final int length) {
++        if (length >= NORMAL_LENGTH) {
++            super.rehash(length);
++        } else {
++            this.prepare();
++        }
++    }
++
++    private <R> R checked(final R ret, final Object key, final V now) {
++        if (CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("lateChunkMaps");
++            if (now == null) {
++                this.expected.remove(key);
++            } else {
++                this.expected.put((K)key, now);
++            }
++            if (!Arrays.equals(this.keySet().toArray(), this.expected.keySet().toArray()) || !Arrays.equals(this.values().toArray(), this.expected.values().toArray())) {
++                io.papermc.paper.optcheck.OptCheck.fail("lateChunkMaps", "expected " + this.expected.keySet() + ", got " + this.keySet());
++            }
++        }
++        return ret;
++    }
++
++    @Override
++    public V put(final K key, final V value) {
++        this.prepare();
++        return this.checked(super.put(key, value), key, value);
++    }
++
++    @Override
++    public V putIfAbsent(final K key, final V value) {
++        this.prepare();
++        final V ret = super.putIfAbsent(key, value);
++        return this.checked(ret, key, super.get(key));
++    }
++
++    @Override
++    public V computeIfAbsent(final K key, final Object2ObjectFunction<? super K, ? extends V> function) {
++        this.prepare();
++        final V ret = super.computeIfAbsent(key, function);
++        return this.checked(ret, key, super.get(key));
++    }
++
++    @Override
++    public V computeIfAbsent(final K key, final Function<? super K, ? extends V> function) {
++        this.prepare();
++        final V ret = super.computeIfAbsent(key, function);
++        return this.checked(ret, key, super.get(key));
++    }
++
++    @Override
++    public V computeIfPresent(final K key, final BiFunction<? super K, ? super V, ? extends V> function) {
++        final V ret = super.computeIfPresent(key, function);
++        return this.checked(ret, key, super.get(key));
++    }
++
++    @Override
++    public V compute(final K key, final BiFunction<? super K, ? super V, ? extends V> function) {
++        this.prepare();
++        final V ret = super.compute(key, function);
++        return this.checked(ret, key, super.get(key));
++    }
++
++    @Override
++    public V merge(final K key, final V value, final BiFunction<? super V, ? super V, ? extends V> function) {
++        this.prepare();
++        final V ret = super.merge(key, value, function);
++        return this.checked(ret, key, super.get(key));
++    }
++
++    @Override
++    public V remove(final Object key) {
++        return this.checked(super.remove(key), key, null);
++    }
++
++    @Override
++    public void clear() {
++        super.clear();
++        if (CHECK) {
++            this.expected.clear();
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index fd8551fd8c0f531681ee7b8f2b394db4bab8323e..13ac7d98013d9ba827951b4907bc5ace70c74933 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -97,7 +97,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     private final ServerLevel level; // CraftBukkit - type
+     private @Nullable Supplier<FullChunkStatus> fullStatus;
+     private LevelChunk.@Nullable PostLoadProcessor postLoad;
+-    private final Int2ObjectMap<GameEventListenerRegistry> gameEventListenerRegistrySections;
++    // Late chunk collections start
++    private static final boolean LATE_REGISTRIES = !Boolean.getBoolean("opt.lateChunkMaps.off");
++    private @Nullable Int2ObjectMap<GameEventListenerRegistry> gameEventListenerRegistrySections; // only used by the region, null until something listens
++    // Late chunk collections end
+     private final LevelChunkTicks<Block> blockTicks;
+     private final LevelChunkTicks<Fluid> fluidTicks;
+     private LevelChunk.UnsavedListener unsavedListener = chunkPos -> {};
+@@ -223,7 +226,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     ) {
+         super(pos, upgradeData, level, containerFactory(level), inhabitedTime, sections, blendingData); // Paper - Anti-Xray - The world isn't ready yet, use server singleton for registry
+         this.level = (ServerLevel) level; // CraftBukkit - type
+-        this.gameEventListenerRegistrySections = new Int2ObjectOpenHashMap<>();
++        this.gameEventListenerRegistrySections = LATE_REGISTRIES ? null : new Int2ObjectOpenHashMap<>(); // Late chunk collections
+ 
+         for (Heightmap.Types type : Heightmap.Types.values()) {
+             if (ChunkStatus.FULL.heightmapsAfter().contains(type)) {
+@@ -329,6 +332,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+     @Override
+     public GameEventListenerRegistry getListenerRegistry(final int section) {
++        // Late chunk collections start
++        if (this.gameEventListenerRegistrySections == null) {
++            this.gameEventListenerRegistrySections = new Int2ObjectOpenHashMap<>();
++        }
++        // Late chunk collections end
+         return this.level instanceof ServerLevel serverLevel
+             ? this.gameEventListenerRegistrySections
+                 .computeIfAbsent(section, key -> new EuclideanGameEventListenerRegistry(serverLevel, section, this::removeGameEventListenerRegistry))
+@@ -696,7 +704,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     }
+ 
+     private void removeGameEventListenerRegistry(final int sectionY) {
+-        this.gameEventListenerRegistrySections.remove(sectionY);
++        if (this.gameEventListenerRegistrySections != null) { // Late chunk collections
++            this.gameEventListenerRegistrySections.remove(sectionY);
++        }
+     }
+ 
+     private void removeBlockEntityTicker(final BlockPos pos) {
+diff --git a/net/minecraft/world/ticks/LevelChunkTicks.java b/net/minecraft/world/ticks/LevelChunkTicks.java
+index ddb55f5b7088c84607a457e3e1d6041e2cebf6e3..6ac8e966a16703b5206584f7e01986449decb97c 100644
+--- a/net/minecraft/world/ticks/LevelChunkTicks.java
++++ b/net/minecraft/world/ticks/LevelChunkTicks.java
+@@ -16,9 +16,23 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T>, ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks { // Paper - rewrite chunk system
+     private static final Comparator<ScheduledTick<?>> SUB_TICK_ORDERING = Comparator.comparingLong(ScheduledTick::subTickOrder);
+-    private final Queue<ScheduledTick<T>> tickQueue = new PriorityQueue<>(ScheduledTick.DRAIN_ORDER);
++    // Late chunk collections start
++    private static final boolean LATE = !Boolean.getBoolean("opt.lateChunkMaps.off");
++    private static final PriorityQueue<ScheduledTick<?>> NO_TICKS = new PriorityQueue<>(1); // never written to
++    /** NO_TICKS until the first tick is scheduled. Like all of this object it is only used by the region or by the thread which makes the chunk. */
++    private Queue<ScheduledTick<T>> tickQueue = LATE ? (Queue)NO_TICKS : new PriorityQueue<>(ScheduledTick.DRAIN_ORDER);
++    // Late chunk collections end
+     private @Nullable List<SavedTick<T>> pendingTicks;
+-    private final Set<ScheduledTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
++    // Late chunk collections start
++    private @Nullable Set<ScheduledTick<?>> ticksPerPosition = LATE ? null : new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH); // null until the first tick
++
++    private boolean addPosition(final ScheduledTick<?> tick) {
++        if (this.ticksPerPosition == null) {
++            this.ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
++        }
++        return this.ticksPerPosition.add(tick);
++    }
++    // Late chunk collections end
+     private @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded;
+ 
+     // Paper start - rewrite chunk system
+@@ -67,7 +81,7 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+         this.pendingTicks = pendingTicks;
+ 
+         for (SavedTick<T> pendingTick : pendingTicks) {
+-            this.ticksPerPosition.add(ScheduledTick.probe(pendingTick.type(), pendingTick.pos()));
++            this.addPosition(ScheduledTick.probe(pendingTick.type(), pendingTick.pos())); // Late chunk collections
+         }
+     }
+ 
+@@ -90,12 +104,17 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+ 
+     @Override
+     public void schedule(final ScheduledTick<T> tick) {
+-        if (this.ticksPerPosition.add(tick)) {
++        if (this.addPosition(tick)) { // Late chunk collections
+             this.scheduleUnchecked(tick); this.dirty = true; // Paper - rewrite chunk system
+         }
+     }
+ 
+     private void scheduleUnchecked(final ScheduledTick<T> tick) {
++        // Late chunk collections start
++        if (this.tickQueue == (Queue)NO_TICKS) {
++            this.tickQueue = new PriorityQueue<>(ScheduledTick.DRAIN_ORDER);
++        }
++        // Late chunk collections end
+         this.tickQueue.add(tick);
+         if (this.onTickAdded != null) {
+             this.onTickAdded.accept(this, tick);
+@@ -104,7 +123,7 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+ 
+     @Override
+     public boolean hasScheduledTick(final BlockPos pos, final T type) {
+-        return this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
++        return this.ticksPerPosition != null && this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
+     }
+ 
+     public void removeIf(final Predicate<ScheduledTick<T>> test) {
+diff --git a/net/minecraft/world/ticks/ProtoChunkTicks.java b/net/minecraft/world/ticks/ProtoChunkTicks.java
+index 468e91d8db40e3ccc397e38255d83ce4f23f3d59..b6b35a1283b3fb2856ea6f42d5078b5e63f3329d 100644
+--- a/net/minecraft/world/ticks/ProtoChunkTicks.java
++++ b/net/minecraft/world/ticks/ProtoChunkTicks.java
+@@ -8,7 +8,10 @@ import net.minecraft.core.BlockPos;
+ 
+ public class ProtoChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T> {
+     private final List<SavedTick<T>> ticks = Lists.newArrayList();
+-    private final Set<SavedTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(SavedTick.UNIQUE_TICK_HASH);
++    // Late chunk collections start
++    private static final boolean LATE = !Boolean.getBoolean("opt.lateChunkMaps.off");
++    private @org.jspecify.annotations.Nullable Set<SavedTick<?>> ticksPerPosition = LATE ? null : new ObjectOpenCustomHashSet<>(SavedTick.UNIQUE_TICK_HASH); // null while there are no ticks
++    // Late chunk collections end
+ 
+     @Override
+     public void schedule(final ScheduledTick<T> tick) {
+@@ -17,6 +20,11 @@ public class ProtoChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+     }
+ 
+     private void schedule(final SavedTick<T> newTick) {
++        // Late chunk collections start
++        if (this.ticksPerPosition == null) {
++            this.ticksPerPosition = new ObjectOpenCustomHashSet<>(SavedTick.UNIQUE_TICK_HASH);
++        }
++        // Late chunk collections end
+         if (this.ticksPerPosition.add(newTick)) {
+             this.ticks.add(newTick);
+         }
+@@ -24,7 +32,7 @@ public class ProtoChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+ 
+     @Override
+     public boolean hasScheduledTick(final BlockPos pos, final T type) {
+-        return this.ticksPerPosition.contains(SavedTick.probe(type, pos));
++        return this.ticksPerPosition != null && this.ticksPerPosition.contains(SavedTick.probe(type, pos));
+     }
+ 
+     @Override

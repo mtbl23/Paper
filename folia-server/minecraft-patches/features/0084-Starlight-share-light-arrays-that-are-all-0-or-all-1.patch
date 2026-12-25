@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:38:04 -0500
+Subject: [PATCH] Starlight: share light arrays that are all 0 or all 15
+
+A third of the light arrays in loaded chunks hold the same light
+everywhere, nearly always full sky light. Each takes 2 KB. They are now
+replaced with one of two arrays used by all, when light is loaded and when
+an update becomes visible. The shared arrays are never written to and never
+get into the pool of arrays to write to: light is written to a copy, and
+where the visible array was reused for the next update, a shared one is
+left alone.
+
+-Dopt.sharedLight.off=true restores own arrays,
+-Dopt.sharedLight.check=true checks that the shared arrays are unchanged and never
+handed out for writing.
+
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index 98c3256bf5042e0f0c9ba542b4abd2eb5faee3f1..8ac9c159a1183ab3ed9f7cebf776c88824a25e54 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -32,6 +32,11 @@ public final class SWMRNibbleArray {
+     private static byte[] allocateBytes() {
+         final byte[] inPool = WORKING_BYTES_POOL.get().pollFirst();
+         if (inPool != null) {
++            // Shared light start
++            if (SHARED_CHECK && isShared(inPool)) {
++                io.papermc.paper.optcheck.OptCheck.fail("sharedLight", "a shared array would be written to");
++            }
++            // Shared light end
+             return inPool;
+         }
+ 
+@@ -55,6 +60,53 @@ public final class SWMRNibbleArray {
+     private int stateUpdating;
+     private volatile int stateVisible;
+ 
++    // Shared light start
++    private static final boolean SHARED = !Boolean.getBoolean("opt.sharedLight.off");
++    private static final boolean SHARED_CHECK = Boolean.getBoolean("opt.sharedLight.check");
++    /**
++     * Arrays where every value is 0 or 15, used by all nibbles of all threads and never written to. An array is only written
++     * to while it is storageUpdating and updatingDirty is set, then it comes from allocateBytes(), and in updateVisible(),
++     * which makes a new one instead when it finds one of these.
++     */
++    private static final byte[] ALL_ZERO = new byte[ARRAY_SIZE];
++    private static final byte[] ALL_FULL = new byte[ARRAY_SIZE];
++    static {
++        Arrays.fill(ALL_FULL, (byte)-1);
++    }
++
++    private static boolean isShared(final byte[] bytes) {
++        return bytes == ALL_ZERO || bytes == ALL_FULL;
++    }
++
++    /** The shared array with the same content, or null. */
++    private static byte[] findShared(final byte[] bytes) {
++        final long first = (long)LONG_VIEW.get(bytes, 0);
++        if (!SHARED || first != 0L && first != -1L) {
++            return null;
++        }
++        for (int i = ARRAY_SIZE - Long.BYTES; i > 0; i -= Long.BYTES) { // the light mostly differs between the bottom and the top
++            if (first != (long)LONG_VIEW.get(bytes, i)) {
++                return null;
++            }
++        }
++        final byte[] ret = first == 0L ? ALL_ZERO : ALL_FULL;
++        if (SHARED_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("sharedLight");
++            for (int i = 0; i < ARRAY_SIZE; ++i) {
++                if (ALL_ZERO[i] != 0 || ALL_FULL[i] != -1 || bytes[i] != ret[i]) {
++                    io.papermc.paper.optcheck.OptCheck.fail("sharedLight", "byte " + i + " is " + bytes[i] + ", shared arrays " + ALL_ZERO[i] + " and " + ALL_FULL[i]);
++                }
++            }
++        }
++        return ret;
++    }
++
++    private static byte[] sharedOrSame(final byte[] bytes) {
++        final byte[] shared = bytes == null ? null : findShared(bytes);
++        return shared == null ? bytes : shared;
++    }
++    // Shared light end
++
+     private byte[] storageUpdating;
+     private boolean updatingDirty; // only returns whether storageUpdating is dirty
+     private volatile byte[] storageVisible;
+@@ -72,7 +124,7 @@ public final class SWMRNibbleArray {
+             throw new IllegalArgumentException("Data of wrong length: " + bytes.length);
+         }
+         this.stateVisible = this.stateUpdating = bytes == null ? (isNullNibble ? INIT_STATE_NULL : INIT_STATE_UNINIT) : INIT_STATE_INIT;
+-        this.storageUpdating = this.storageVisible = bytes;
++        this.storageUpdating = this.storageVisible = sharedOrSame(bytes); // Shared light
+     }
+ 
+     public SWMRNibbleArray(final byte[] bytes, final int state) {
+@@ -83,7 +135,7 @@ public final class SWMRNibbleArray {
+             throw new IllegalArgumentException("Data cannot be null and have state be initialised");
+         }
+         this.stateUpdating = this.stateVisible = state;
+-        this.storageUpdating = this.storageVisible = bytes;
++        this.storageUpdating = this.storageVisible = sharedOrSame(bytes); // Shared light
+     }
+ 
+     @Override
+@@ -339,7 +391,12 @@ public final class SWMRNibbleArray {
+             if (this.stateUpdating == INIT_STATE_NULL || this.stateUpdating == INIT_STATE_UNINIT) {
+                 this.storageVisible = null;
+             } else {
+-                if (this.storageVisible == null) {
++                // Shared light start
++                final byte[] shared = this.storageUpdating == this.storageVisible ? null : findShared(this.storageUpdating);
++                if (shared != null) {
++                    this.storageVisible = shared; // the old one is not used again, others may still read it
++                } else if (this.storageVisible == null || this.storageUpdating != this.storageVisible && isShared(this.storageVisible)) {
++                    // Shared light end
+                     this.storageVisible = this.storageUpdating.clone();
+                 } else {
+                     if (this.storageUpdating != this.storageVisible) {
