@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:02:43 -0500
+Subject: [PATCH] Chunk I/O: no save is left out while the header is not on
+ disk
+
+When the header of a region file cannot be written, for example after a
+repair, the file keeps the old one, which may point to an older copy of
+a chunk. The chunk was then read with the new header, and its unchanged
+first save was left out, so that the next start or opening had the older
+copy.
+
+Now the region file knows that its header is not on disk, from a failed
+write or force until the whole header is written, and no save is left
+out while that is so. The file also gets a new number, so that nothing
+that was read before matches after it is closed and opened again. The
+header is written completely, or the write counts as failed.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+index 3b168a8b4c569601cff7a8c7e953f14df0201be5..163eec2c8d48f1a6c71c599d8ef3af84d686ca72 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+@@ -67,10 +67,12 @@ final class StoredContents {
+         if (entry.first != hash.first || entry.second != hash.second) {
+             return false;
+         }
+-        // The file may have been removed or repaired since, also while or after it was closed and opened again, and then the chunk must be written
++        // The file may have been removed or repaired since, also while or after it was closed and opened again, and then the chunk must be written.
++        // The same if the header could not be written: the file may still point to an older copy
+         final RegionFile regionFile = ((ChunkSystemRegionFileStorage)controller.getCache()).moonrise$getRegionFileIfExists(chunkX, chunkZ);
+         if (regionFile == null || !regionFile.hasChunk(new ChunkPos(chunkX, chunkZ))
+-            || ((ChunkSystemRegionFile)regionFile).moonrise$getLastRepair() != entry.lastRepair) {
++            || ((ChunkSystemRegionFile)regionFile).moonrise$getLastRepair() != entry.lastRepair
++            || !((ChunkSystemRegionFile)regionFile).moonrise$isHeaderOnDisk()) {
+             if (CHECK) {
+                 OptCheck.count("skipSameSave.repaired");
+             }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/storage/ChunkSystemRegionFile.java b/ca/spottedleaf/moonrise/patches/chunk_system/storage/ChunkSystemRegionFile.java
+index f0ee8012288c3656c7c128a0d6cbb23295343edf..442372b0f12fc734c881708c9f80a9f051fb5769 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/storage/ChunkSystemRegionFile.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/storage/ChunkSystemRegionFile.java
+@@ -14,6 +14,9 @@ public interface ChunkSystemRegionFile {
+     // Skip same save start
+     // another number after every recalculation of the header, never used twice in a process. It stays when the file is closed and opened again
+     public long moonrise$getLastRepair();
++
++    // false after the header could not be written, until it was
++    public boolean moonrise$isHeaderOnDisk();
+     // Skip same save end
+ 
+     // returns false if the header cannot be recalculated for this regionfile
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFile.java b/net/minecraft/world/level/chunk/storage/RegionFile.java
+index 28520d865d3c5c40789443d1a1f332780d55c775..ca10f187e545c919a7ff55d76e844d6237359197 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFile.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFile.java
+@@ -64,6 +64,31 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+     public final long moonrise$getLastRepair() {
+         return this.lastRepair;
+     }
++
++    // Set while the file may have another header than this object, because writing or forcing it failed. The next whole header that is
++    // written clears it.
++    private volatile boolean headerNotOnDisk;
++
++    @Override
++    public final boolean moonrise$isHeaderOnDisk() {
++        return !this.headerNotOnDisk;
++    }
++
++    private void headerFailed() {
++        this.headerNotOnDisk = true;
++        // what is read from now on may not be what the file has when it is opened again. This object keeps its number, so that nothing
++        // that was read through it is the same as in the opened file
++        REPAIRS.put(this.path.toAbsolutePath().normalize(), LAST_REPAIR.incrementAndGet());
++    }
++
++    private void forceFile() throws IOException {
++        try {
++            this.file.force(true);
++        } catch (final Throwable ex) {
++            this.headerFailed();
++            throw ex;
++        }
++    }
+     // Skip same save end
+ 
+     private static long roundToSectors(final long bytes) {
+@@ -172,7 +197,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+     private synchronized void backupRegionFile() {
+         final Path backup = this.path.resolveSibling(this.path.getFileName() + "." + Long.toUnsignedString(java.util.concurrent.ThreadLocalRandom.current().nextLong()) + ".backup");
+         try {
+-            this.file.force(true);
++            this.forceFile();
+             LOGGER.warn("Backing up regionfile \"{}\" to {}", this.path.toAbsolutePath(), backup.toAbsolutePath());
+             Files.copy(this.path, backup, StandardCopyOption.COPY_ATTRIBUTES);
+             LOGGER.warn("Backed up the regionfile to {}", backup.toAbsolutePath());
+@@ -423,7 +448,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+             // write new header
+             try {
+                 this.writeHeader();
+-                this.file.force(true);
++                this.forceFile();
+                 LOGGER.info("Successfully wrote new header to disk for regionfile {}", this.path.toAbsolutePath());
+             } catch (final IOException ex) {
+                 LOGGER.error("Failed to write new header to disk for regionfile {}", this.path.toAbsolutePath(), ex);
+@@ -560,7 +585,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+                 // persist removed entries, otherwise every open of the regionfile would detect and back them up again
+                 try {
+                     this.writeHeader();
+-                    this.file.force(true);
++                    this.forceFile();
+                 } catch (final IOException ex) {
+                     LOGGER.error("Failed to write new header to disk for regionfile {}", this.path.toAbsolutePath(), ex);
+                 }
+@@ -778,7 +803,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+     }
+ 
+     public void flush() throws IOException {
+-        this.file.force(true);
++        this.forceFile();
+     }
+ 
+     public synchronized void clear(final ChunkPos pos) throws IOException { // Paper - rewrite chunk system; synchronize header modification
+@@ -850,8 +875,18 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+     }
+ 
+     private void writeHeader() throws IOException {
+-        this.header.position(0);
+-        this.file.write(this.header, 0L);
++        // Skip same save start
++        try {
++            this.header.position(0);
++            while (this.header.hasRemaining()) {
++                this.file.write(this.header, this.header.position());
++            }
++        } catch (final Throwable ex) {
++            this.headerFailed();
++            throw ex;
++        }
++        this.headerNotOnDisk = false;
++        // Skip same save end
+     }
+ 
+     private int getOffset(final ChunkPos pos) {
+@@ -872,7 +907,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+             this.padToFullSector();
+         } finally {
+             try {
+-                this.file.force(true);
++                this.forceFile();
+             } finally {
+                 this.file.close();
+             }
