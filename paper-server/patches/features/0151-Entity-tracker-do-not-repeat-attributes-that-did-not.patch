@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:53:56 -0500
+Subject: [PATCH] Entity tracker: do not repeat attributes that did not change
+
+An effect that is renewed, by a beacon every few seconds for example, takes
+its attribute modifiers away and puts the same ones back. That marks the
+attributes as changed, and everybody who sees the entity was sent them again.
+Those with the same base and the same modifiers in the same order as last time
+are now left out. Maximum health, maximum absorption and scale are always
+sent, because the client does more than to store them, and the player itself
+is always sent all of them, because its client changes some on its own. When a
+viewer is added while an attribute waits to be sent, that one is sent.
+
+The set of changed attributes is filled and emptied as before.
+
+EXACT: every client has the same attributes.
+
+-Dopt.sameAttributes.off=true sends all of them, .check=true keeps what each
+viewer was sent and compares it with every one that is left out.
+
+diff --git a/net/minecraft/network/protocol/game/ClientboundUpdateAttributesPacket.java b/net/minecraft/network/protocol/game/ClientboundUpdateAttributesPacket.java
+index 703da05c356f1d4aa260c4eab9c4c1c7f3b4b865..0dc4560ea70cadbaaf1738fc9e794c52bd14cc76 100644
+--- a/net/minecraft/network/protocol/game/ClientboundUpdateAttributesPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundUpdateAttributesPacket.java
+@@ -36,7 +36,7 @@ public class ClientboundUpdateAttributesPacket implements Packet<ClientGamePacke
+         }
+     }
+ 
+-    private ClientboundUpdateAttributesPacket(final int entityId, final List<ClientboundUpdateAttributesPacket.AttributeSnapshot> attributes) {
++    public ClientboundUpdateAttributesPacket(final int entityId, final List<ClientboundUpdateAttributesPacket.AttributeSnapshot> attributes) {
+         this.entityId = entityId;
+         this.attributes = attributes;
+     }
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 6791d6363acda165634b2ceb7ef6882a9d9a0cae..18e0b4df804ce903a17196f5c3a0c060dde54bb9 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -408,6 +408,7 @@ public class ServerEntity {
+ 
+     public void removePairing(final ServerPlayer player) {
+         this.entity.stopSeenByPlayer(player);
++        if (this.checkedAttributes != null) this.checkedAttributes.remove(player.connection); // same attributes
+         if (this.entity instanceof ServerPlayer source) this.level.getWaypointManager().beforeUntracked(source, player); // waypoint lazy
+         player.connection.send(new ClientboundRemoveEntitiesPacket(this.entity.getId()));
+     }
+@@ -442,6 +443,10 @@ public class ServerEntity {
+                     ((ServerPlayer) this.entity).getBukkitEntity().injectScaledMaxHealth(attributes, false);
+                 }
+                 // CraftBukkit end
++                // same attributes start
++                this.beforeAttributePairing(livingEntity);
++                if (SAME_ATTRIBUTES_CHECK) this.noteAttributes(player.connection, new ClientboundUpdateAttributesPacket(this.entity.getId(), attributes).getValues());
++                // same attributes end
+                 broadcast.accept(new ClientboundUpdateAttributesPacket(this.entity.getId(), attributes));
+             }
+         }
+@@ -495,6 +500,88 @@ public class ServerEntity {
+         return Mth.unpackDegrees(this.lastSentYHeadRot);
+     }
+ 
++    // same attributes start
++    private static final boolean SAME_ATTRIBUTES = !Boolean.getBoolean("opt.sameAttributes.off");
++    private static final boolean SAME_ATTRIBUTES_CHECK = Boolean.getBoolean("opt.sameAttributes.check");
++    // What everybody who sees this entity has: the last one sent of each attribute that changed since this tracker exists
++    private java.util.@Nullable Map<net.minecraft.core.Holder<net.minecraft.world.entity.ai.attributes.Attribute>, ClientboundUpdateAttributesPacket.AttributeSnapshot> sentAttributes;
++    private java.util.@Nullable Map<Object, java.util.Map<Object, ClientboundUpdateAttributesPacket.AttributeSnapshot>> checkedAttributes; // only for the check: by viewer
++
++    /** The client also cuts the health and the absorption down to these two, or takes its size anew, whenever it gets them. */
++    private static boolean hasSideEffects(final net.minecraft.core.Holder<net.minecraft.world.entity.ai.attributes.Attribute> attribute) {
++        return attribute.is(net.minecraft.world.entity.ai.attributes.Attributes.MAX_HEALTH)
++            || attribute.is(net.minecraft.world.entity.ai.attributes.Attributes.MAX_ABSORPTION)
++            || attribute.is(net.minecraft.world.entity.ai.attributes.Attributes.SCALE);
++    }
++
++    /** The order of the modifiers counts: it can change the last bit of the value. */
++    private static boolean isSame(final ClientboundUpdateAttributesPacket.@Nullable AttributeSnapshot known, final ClientboundUpdateAttributesPacket.AttributeSnapshot current) {
++        return known != null && Double.compare(known.base(), current.base()) == 0 && List.copyOf(known.modifiers()).equals(List.copyOf(current.modifiers()));
++    }
++
++    /**
++     * An effect that is renewed, such as that of a beacon, takes its modifiers away and puts the same ones back, which marks the attributes as changed.
++     * Only the player itself is sent such attributes again, because its client also changes them on its own (sprinting).
++     */
++    private void sendAttributes(final ClientboundUpdateAttributesPacket packet) {
++        final List<ClientboundUpdateAttributesPacket.AttributeSnapshot> changed = new ArrayList<>(packet.getValues().size());
++        if (this.sentAttributes == null) {
++            this.sentAttributes = new java.util.HashMap<>();
++        }
++        for (final ClientboundUpdateAttributesPacket.AttributeSnapshot attribute : packet.getValues()) {
++            if (!isSame(this.sentAttributes.put(attribute.attribute(), attribute), attribute) || hasSideEffects(attribute.attribute())) {
++                changed.add(attribute);
++            } else if (SAME_ATTRIBUTES_CHECK) {
++                this.checkAttribute(attribute);
++            }
++        }
++        if (SAME_ATTRIBUTES_CHECK) {
++            for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
++                if (this.checkedAttributes != null && this.checkedAttributes.containsKey(connection)) this.noteAttributes(connection, changed);
++            }
++        }
++        if (changed.size() == packet.getValues().size()) {
++            this.synchronizer.sendToTrackingPlayersAndSelf(packet);
++            return;
++        }
++        if (!changed.isEmpty()) {
++            this.synchronizer.sendToTrackingPlayers(new ClientboundUpdateAttributesPacket(this.entity.getId(), changed));
++        }
++        if (this.entity instanceof ServerPlayer self) {
++            self.connection.send(packet);
++        }
++    }
++
++    /** A new viewer is sent the attributes as they are. Those that wait to be sent are then not the same for everybody any more. */
++    private void beforeAttributePairing(final LivingEntity livingEntity) {
++        if (this.sentAttributes != null) {
++            for (final AttributeInstance attribute : livingEntity.getAttributes().getAttributesToSync()) {
++                this.sentAttributes.remove(attribute.getAttribute());
++            }
++        }
++    }
++
++    private void noteAttributes(final Object connection, final Collection<ClientboundUpdateAttributesPacket.AttributeSnapshot> attributes) {
++        if (this.checkedAttributes == null) {
++            this.checkedAttributes = new java.util.WeakHashMap<>();
++        }
++        final java.util.Map<Object, ClientboundUpdateAttributesPacket.AttributeSnapshot> known = this.checkedAttributes.computeIfAbsent(connection, key -> new java.util.HashMap<>());
++        attributes.forEach(attribute -> known.put(attribute.attribute(), attribute));
++    }
++
++    private void checkAttribute(final ClientboundUpdateAttributesPacket.AttributeSnapshot attribute) {
++        io.papermc.paper.optcheck.OptCheck.count("sameAttributes");
++        for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
++            final java.util.Map<Object, ClientboundUpdateAttributesPacket.AttributeSnapshot> known = this.checkedAttributes == null ? null : this.checkedAttributes.get(connection);
++            if (known == null) {
++                io.papermc.paper.optcheck.OptCheck.count("sameAttributes viewer without the entity"); // a plugin cancelled PlayerTrackEntityEvent
++            } else if (!isSame(known.get(attribute.attribute()), attribute)) {
++                io.papermc.paper.optcheck.OptCheck.fail("sameAttributes", connection.getPlayer() + " has " + known.get(attribute.attribute()) + " instead of " + attribute + " of " + this.entity);
++            }
++        }
++    }
++    // same attributes end
++
+     private void sendDirtyEntityData() {
+         SynchedEntityData entityData = this.entity.getEntityData();
+         List<SynchedEntityData.DataValue<?>> packedValues = entityData.packDirty();
+@@ -511,6 +598,11 @@ public class ServerEntity {
+                     serverPlayer.getBukkitEntity().injectScaledMaxHealth(attributes, false);
+                 }
+                 // CraftBukkit end
++                // same attributes start
++                if (SAME_ATTRIBUTES) {
++                    this.sendAttributes(new ClientboundUpdateAttributesPacket(this.entity.getId(), attributes));
++                } else
++                // same attributes end
+                 this.synchronizer.sendToTrackingPlayersAndSelf(new ClientboundUpdateAttributesPacket(this.entity.getId(), attributes));
+             }
+ 
