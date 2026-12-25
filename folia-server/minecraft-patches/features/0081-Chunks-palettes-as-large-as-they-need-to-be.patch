@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:38:03 -0500
+Subject: [PATCH] Chunks: palettes as large as they need to be
+
+Every section has two palettes with three arrays: the values, sized for all
+ids the bits allow, and a table with twice as many keys and as many ints,
+even if the palette is so small that it is searched one by one. On average
+4.3 KB per chunk for blocks and 2 KB for biomes.
+
+SmallPalette gives the same ids. Its array of values grows with the
+palette, and the table exists only with more than six entries and has one
+byte per place, the id. Reading a block makes the same comparisons as
+before.
+
+The values may be read by other threads while the region adds one, as
+before: a longer array is published with its values before the new size.
+
+-Dopt.smallPalettes.off=true restores FastHashMapPalette,
+-Dopt.smallPalettes.check=true keeps one of those next to each and compares every
+answer.
+
+diff --git a/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java b/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java
+index 91f790178c51b2caab353877d5531b0f913854d6..22f17b1dfc2e34f190f526a57022a664f11e01f5 100644
+--- a/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java
++++ b/ca/spottedleaf/moonrise/patches/fast_palette/FastHashMapPalette.java
+@@ -140,6 +140,22 @@ public final class FastHashMapPalette<T> implements Palette<T> {
+         return onResize.onResize(this.bits + 1, value);
+     }
+ 
++    // Small palettes start - used by the check of SmallPalette
++    void addForCheck(final T value) {
++        this.idToValue[this.size] = value;
++        this.insertEntryIfAbsent(value, this.size);
++        ++this.size;
++    }
++
++    int getEntryForCheck(final T value) {
++        return this.getEntry(value);
++    }
++
++    void clearForCheck() {
++        this.clear();
++    }
++    // Small palettes end
++
+     @Override
+     public boolean maybeHas(final Predicate<T> predicate) {
+         final T[] values = this.idToValue;
+diff --git a/ca/spottedleaf/moonrise/patches/fast_palette/SmallPalette.java b/ca/spottedleaf/moonrise/patches/fast_palette/SmallPalette.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..337f1843b46080604f3a6361b882794fc9752324
+--- /dev/null
++++ b/ca/spottedleaf/moonrise/patches/fast_palette/SmallPalette.java
+@@ -0,0 +1,250 @@
++package ca.spottedleaf.moonrise.patches.fast_palette;
++
++import java.lang.invoke.VarHandle;
++import java.util.Arrays;
++import java.util.List;
++import java.util.function.Predicate;
++import net.minecraft.core.IdMap;
++import net.minecraft.network.FriendlyByteBuf;
++import net.minecraft.network.VarInt;
++import net.minecraft.world.level.chunk.MissingPaletteEntryException;
++import net.minecraft.world.level.chunk.Palette;
++import net.minecraft.world.level.chunk.PaletteResize;
++
++/**
++ * Gives the same ids as {@link FastHashMapPalette}, in less memory: the array of values is as long as needed and grows,
++ * and the table for the search by value only exists with more than LINEAR_THRESHOLD entries, where it holds ids of one byte.
++ * <p>
++ * One thread writes at a time (the region, or whoever makes the chunk; most callers hold the lock of the container). Others may
++ * read at the same time (light, saving, plugins): they only use {@link #valueFor}, {@link #maybeHas} and the size, never the table.
++ */
++public final class SmallPalette<T> implements Palette<T> {
++
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.smallPalettes.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.smallPalettes.check");
++
++    private static final int ENTRY_NOT_FOUND = -1;
++    private static final int LINEAR_THRESHOLD = 6;
++
++    private T[] idToValue;
++    /**
++     * The id of a value at the place of its hash, or behind it, 0 for an empty place. The value with the id 0 is not in
++     * here, it is always compared first.
++     */
++    private byte[] hashToId;
++    private int size;
++    private final byte bits;
++    private final FastHashMapPalette<T> expected; // only for the check
++
++    private SmallPalette(final int bits, final List<T> palette) {
++        final int size = palette.size();
++        this.bits = (byte)bits;
++        this.idToValue = (T[])new Object[Math.max(1, Math.min(1 << bits, size))];
++        this.expected = CHECK ? FastHashMapPalette.create(bits, List.of()) : null;
++        // note: the list may contain duplicates
++        for (int i = 0; i < size; ++i) {
++            this.add(palette.get(i));
++        }
++    }
++
++    private SmallPalette(final SmallPalette<T> other) {
++        this.idToValue = other.idToValue.clone();
++        this.hashToId = other.hashToId == null ? null : other.hashToId.clone();
++        this.size = other.size;
++        this.bits = other.bits;
++        this.expected = CHECK ? other.expected.copy() : null;
++    }
++
++    public static <A> SmallPalette<A> create(final int bits, final List<A> palette) {
++        return new SmallPalette<>(bits, palette);
++    }
++
++    private void add(final T value) {
++        final int id = this.size;
++        if (id >= 1 << this.bits) {
++            throw new ArrayIndexOutOfBoundsException("Index " + id + " out of bounds for length " + (1 << this.bits)); // as FastHashMapPalette
++        }
++        T[] values = this.idToValue;
++        if (id == values.length) {
++            values = Arrays.copyOf(values, Math.min(1 << this.bits, Math.max(4, id << 1)));
++            values[id] = value;
++            VarHandle.releaseFence(); // readers must not see the new array without its values
++            this.idToValue = values;
++        } else {
++            values[id] = value;
++        }
++        if (this.hashToId != null) {
++            this.addToTable(value, id);
++        } else if (id >= LINEAR_THRESHOLD) {
++            this.hashToId = new byte[2 << this.bits];
++            for (int i = 1; i <= id; ++i) {
++                this.addToTable(values[i], i);
++            }
++        }
++        VarHandle.releaseFence();
++        this.size = id + 1;
++        if (CHECK) {
++            this.expected.addForCheck(value);
++            this.check(value);
++        }
++    }
++
++    /** Of duplicates only the smallest id gets in, as in FastHashMapPalette. */
++    private void addToTable(final T value, final int id) {
++        final T[] values = this.idToValue;
++        if (value == values[0]) {
++            return;
++        }
++        final byte[] ids = this.hashToId;
++        final int mask = ids.length - 1;
++        for (int index = System.identityHashCode(value) & mask;; index = (index + 1) & mask) {
++            final int other = ids[index] & 0xFF;
++            if (other == 0) {
++                ids[index] = (byte)id;
++                return;
++            }
++            if (values[other] == value) {
++                return;
++            }
++        }
++    }
++
++    private int getEntry(final T value) {
++        final T[] values = this.idToValue;
++        final byte[] ids = this.hashToId;
++        if (ids == null) {
++            for (int i = 0, len = this.size; i < len; ++i) {
++                if (value == values[i]) {
++                    return i;
++                }
++            }
++            return ENTRY_NOT_FOUND;
++        }
++        if (value == values[0]) {
++            return 0;
++        }
++        final int mask = ids.length - 1;
++        for (int index = System.identityHashCode(value) & mask;; index = (index + 1) & mask) {
++            final int id = ids[index] & 0xFF;
++            if (id == 0) {
++                return ENTRY_NOT_FOUND;
++            }
++            if (value == values[id]) {
++                return id;
++            }
++        }
++    }
++
++    private void check(final T asked) {
++        io.papermc.paper.optcheck.OptCheck.count("smallPalettes");
++        final int size = this.size;
++        boolean same = size == this.expected.getSize() && this.getEntry(asked) == this.expected.getEntryForCheck(asked);
++        for (int i = 0; same && i < size; ++i) {
++            final T value = this.expected.valueFor(i);
++            same = this.valueFor(i) == value && this.getEntry(value) == this.expected.getEntryForCheck(value);
++        }
++        if (!same) {
++            io.papermc.paper.optcheck.OptCheck.fail("smallPalettes", "size " + size + " expected " + this.expected.getSize() + ", bits " + this.bits
++                + ", id " + this.getEntry(asked) + " expected " + this.expected.getEntryForCheck(asked) + " of " + asked);
++        }
++    }
++
++    @Override
++    public int idFor(final T value, final PaletteResize<T> onResize) {
++        final int ret = this.getEntry(value);
++        if (CHECK) {
++            this.check(value);
++        }
++        if (ret != ENTRY_NOT_FOUND) {
++            return ret;
++        }
++        final int nextId = this.size;
++        if (nextId < 1 << this.bits) {
++            this.add(value);
++            return nextId;
++        }
++        return onResize.onResize(this.bits + 1, value);
++    }
++
++    @Override
++    public boolean maybeHas(final Predicate<T> predicate) {
++        final T[] values = this.idToValue;
++        for (int i = 0, len = Math.min(this.size, values.length); i < len; ++i) { // another thread may set a longer array right now
++            if (predicate.test(values[i])) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    @Override
++    public T valueFor(final int id) {
++        // the same two comparisons as in FastHashMapPalette, of which one is the range check of the array there
++        if (id >= 0 && id < this.size) {
++            final T[] values = this.idToValue;
++            if (id < values.length) {
++                return values[id];
++            }
++        }
++        return this.valueForSlow(id);
++    }
++
++    private T valueForSlow(final int id) {
++        VarHandle.acquireFence(); // another thread may have made the array longer just now
++        final int size = this.size;
++        VarHandle.acquireFence();
++        final T[] values = this.idToValue;
++        if (id >= 0 && id < size) {
++            return values[id];
++        }
++        throw new MissingPaletteEntryException(id);
++    }
++
++    // the format is that of FastHashMapPalette: a single value palette has no size field
++
++    @Override
++    public void read(final FriendlyByteBuf friendlyByteBuf, final IdMap<T> global) {
++        this.size = 0;
++        this.hashToId = null;
++        Arrays.fill(this.idToValue, null);
++        if (CHECK) {
++            this.expected.clearForCheck();
++        }
++        for (int i = 0, len = this.bits == 0 ? 1 : friendlyByteBuf.readVarInt(); i < len; ++i) {
++            this.add(global.byIdOrThrow(friendlyByteBuf.readVarInt()));
++        }
++    }
++
++    @Override
++    public void write(final FriendlyByteBuf friendlyByteBuf, final IdMap<T> global) {
++        final int size = this.size;
++        if (this.bits != 0) {
++            friendlyByteBuf.writeVarInt(size);
++        }
++        final T[] values = this.idToValue;
++        for (int i = 0, len = this.bits == 0 ? 1 : size; i < len; ++i) {
++            friendlyByteBuf.writeVarInt(global.getIdOrThrow(values[i]));
++        }
++    }
++
++    @Override
++    public int getSerializedSize(final IdMap<T> global) {
++        final int size = this.size;
++        int ret = this.bits == 0 ? 0 : VarInt.getByteSize(size);
++        final T[] values = this.idToValue;
++        for (int i = 0, len = this.bits == 0 ? 1 : size; i < len; ++i) {
++            ret += VarInt.getByteSize(global.getIdOrThrow(values[i]));
++        }
++        return ret;
++    }
++
++    @Override
++    public int getSize() {
++        return this.size;
++    }
++
++    @Override
++    public SmallPalette<T> copy() {
++        return new SmallPalette<>(this);
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/Configuration.java b/net/minecraft/world/level/chunk/Configuration.java
+index 2521b46b128f175d82a9c8d8991346180583588b..3ca6a511b1148b5852bef1477896797498587de1 100644
+--- a/net/minecraft/world/level/chunk/Configuration.java
++++ b/net/minecraft/world/level/chunk/Configuration.java
+@@ -31,6 +31,11 @@ public interface Configuration {
+ 
+         @Override
+         public <T> Palette<T> createPalette(final Strategy<T> strategy, final List<T> paletteEntries) {
++            // Small palettes start
++            if (ca.spottedleaf.moonrise.patches.fast_palette.SmallPalette.ENABLED) {
++                return ca.spottedleaf.moonrise.patches.fast_palette.SmallPalette.create(this.bits, paletteEntries);
++            }
++            // Small palettes end
+             // Paper start - optimise palette reads
+             // Force use of hash palette everywhere to eliminate indirection during palette use.
+             // The hash palette will internally switch to a linear lookup under a given threshold
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 882bdfbcd94708332fed8ce8c4a177e68fd49f6b..47e48a3136fad9e18925046b01531292900450c9 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -75,6 +75,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     // Paper start - optimise palette reads
+     private static <T> T readPalette(final PalettedContainer.Data<T> data, final int paletteIdx) {
+         final Palette<T> palette = data.palette;
++        // Small palettes start
++        if (ca.spottedleaf.moonrise.patches.fast_palette.SmallPalette.ENABLED) {
++            return palette instanceof ca.spottedleaf.moonrise.patches.fast_palette.SmallPalette<T> smallPalette ? smallPalette.valueFor(paletteIdx) : palette.valueFor(paletteIdx);
++        }
++        // Small palettes end
+         if (palette instanceof ca.spottedleaf.moonrise.patches.fast_palette.FastHashMapPalette<T> hashMapPalette) {
+             return hashMapPalette.valueFor(paletteIdx);
+         }

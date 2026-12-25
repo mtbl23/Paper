@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:38:04 -0500
+Subject: [PATCH] Chunks: create the list of ticking blocks of a section when
+ it is needed
+
+Most sections have no randomly ticking blocks. They have no list now, and
+readers get one empty list which is never written to. Only the thread which
+may change the blocks creates the list.
+
+-Dopt.lazyTickLists.off=true restores a list for each section,
+-Dopt.lazyTickLists.check=true compares the length of the list with the counter of
+the section.
+
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 550760735ca1fbfde659ba9e6c26dc5270755ffa..89e6787139a04b4b2f88879b01d80e66e3c7c544 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -32,7 +32,21 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     private boolean isClient;
+     private static final short CLIENT_FORCED_SPECIAL_COLLIDING_BLOCKS = (short)9999;
+     private short specialCollidingBlocks;
+-    private final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = new ca.spottedleaf.moonrise.common.list.ShortList();
++    // Lazy tick lists start
++    private static final boolean LAZY_TICK_LISTS = !Boolean.getBoolean("opt.lazyTickLists.off");
++    private static final boolean LAZY_TICK_LISTS_CHECK = Boolean.getBoolean("opt.lazyTickLists.check");
++    private static final ca.spottedleaf.moonrise.common.list.ShortList NO_TICKING_BLOCKS = new ca.spottedleaf.moonrise.common.list.ShortList(); // never written to
++    private ca.spottedleaf.moonrise.common.list.@org.jspecify.annotations.Nullable ShortList tickingBlocks = LAZY_TICK_LISTS ? null : new ca.spottedleaf.moonrise.common.list.ShortList();
++
++    /** To write to it. Only the thread which may change the blocks does that. */
++    private ca.spottedleaf.moonrise.common.list.ShortList writableTickingBlocks() {
++        ca.spottedleaf.moonrise.common.list.ShortList ret = this.tickingBlocks;
++        if (ret == null) {
++            this.tickingBlocks = ret = new ca.spottedleaf.moonrise.common.list.ShortList();
++        }
++        return ret;
++    }
++    // Lazy tick lists end
+ 
+     @Override
+     public final boolean moonrise$hasSpecialCollidingBlocks() {
+@@ -41,7 +55,16 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+ 
+     @Override
+     public final ca.spottedleaf.moonrise.common.list.ShortList moonrise$getTickingBlockList() {
+-        return this.tickingBlocks;
++        // Lazy tick lists start
++        final ca.spottedleaf.moonrise.common.list.ShortList ret = this.tickingBlocks;
++        if (LAZY_TICK_LISTS_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("lazyTickLists");
++            if (NO_TICKING_BLOCKS.size() != 0 || (ret == null ? 0 : ret.size()) != this.tickingBlockCount) {
++                io.papermc.paper.optcheck.OptCheck.fail("lazyTickLists", this.tickingBlockCount + " ticking blocks, " + (ret == null ? "no list" : ret.size() + " in the list") + ", " + NO_TICKING_BLOCKS.size() + " in the empty one");
++            }
++        }
++        return ret == null ? NO_TICKING_BLOCKS : ret;
++        // Lazy tick lists end
+     }
+     // Paper end - block counting
+ 
+@@ -119,7 +142,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         final boolean oldTicking = oldState.isRandomlyTicking();
+         final boolean newTicking = newState.isRandomlyTicking();
+         if (oldTicking != newTicking) {
+-            final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.tickingBlocks;
++            final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.writableTickingBlocks(); // Lazy tick lists
+             final short position = (short)(x | (z << 4) | (y << (4+4)));
+ 
+             if (oldTicking) {
+@@ -216,7 +239,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     }
+ 
+     void addPlacedTickingBlock(final int index) {
+-        this.tickingBlocks.addNew((short)index); // every position is placed once, on air
++        this.writableTickingBlocks().addNew((short)index); // every position is placed once, on air
+     }
+     // Paper end - direct terrain fill
+ 
+@@ -254,7 +277,11 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.tickingFluidCount = (short)0;
+         this.redstoneConductorCount = (short)0; // Spawn solid sections
+         this.specialCollidingBlocks = (short)0;
+-        this.tickingBlocks.clear();
++        // Lazy tick lists start
++        if (this.tickingBlocks != null) {
++            this.tickingBlocks.clear();
++        }
++        // Lazy tick lists end
+ 
+         if (this.maybeHas((final BlockState state) -> !state.isAir())) {
+             final PalettedContainer.Data<BlockState> data = this.states.data;
+@@ -292,7 +319,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+                     final short[] raw = coordinates.elements();
+                     final int rawLen = raw.length;
+ 
+-                    final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.tickingBlocks;
++                    final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.writableTickingBlocks(); // Lazy tick lists
+ 
+                     if (ca.spottedleaf.moonrise.common.list.ShortList.LAZY_MAP) {
+                         tickingBlocks.setMinCapacity(tickingBlocks.size() + paletteCount);

@@ -1,0 +1,418 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:38:05 -0500
+Subject: [PATCH] Chunk system: small chunk holders
+
+There are 47 x 47 holders around a player who sees 10 chunks far, and in
+a settled world 40 percent of them have no chunk. Each had about 2.4 KB of
+empty maps, sets and lists for neighbours, callbacks, players and changes.
+Now they share empty ones, get their own before the first entry is added,
+and drop them when they are empty again. These are the places where
+something is added: there is one for each collection.
+
+The shared ones are used by many threads at the same time under different
+locks. That is safe because reading and removing write nothing to an empty
+collection. Who may use the own ones has not changed: the scheduling lock
+for neighbours and callbacks, the region for players and changes.
+
+The chunk at each status is kept without an object around it.
+
+-Dopt.smallHolders.off=true restores own collections,
+-Dopt.smallHolders.check=true checks that the shared ones are still empty.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 0fa2babf1d726285f7dfa7e5750cc5762fbd0fb4..96ac37e91d02d032328b5c8079be495ef053ab11 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -462,8 +462,48 @@ public final class NewChunkHolder {
+     private static final ChunkStatus[] ALL_STATUSES = ChunkStatus.getStatusList().toArray(new ChunkStatus[0]);
+ 
+     public static final record ChunkCompletion(ChunkAccess chunk, ChunkStatus genStatus) {};
+-    private static final VarHandle CHUNK_COMPLETION_ARRAY_HANDLE = ConcurrentUtil.getArrayHandle(ChunkCompletion[].class);
+-    private final ChunkCompletion[] chunkCompletions = new ChunkCompletion[ALL_STATUSES.length];
++    private static final boolean SMALL = !Boolean.getBoolean("opt.smallHolders.off"); // Small holders
++    private static final VarHandle CHUNK_COMPLETION_ARRAY_HANDLE = ConcurrentUtil.getArrayHandle(SMALL ? ChunkAccess[].class : ChunkCompletion[].class); // Small holders
++    // Small holders start
++    private static final boolean SMALL_CHECK = Boolean.getBoolean("opt.smallHolders.check");
++    /*
++     * Most holders wait for nobody and nobody waits for them. They have these empty collections, which are the same for all
++     * holders of all worlds: they are read and asked to remove things under different locks at the same time, which writes
++     * nothing to an empty collection. Before something is added, a holder gets its own, and drops it when it is empty again.
++     */
++    private static final ReferenceLinkedOpenHashSet<NewChunkHolder> NO_HOLDERS = new ReferenceLinkedOpenHashSet<>(0);
++    private static final Reference2ObjectLinkedOpenHashMap<NewChunkHolder, ChunkStatus> NO_WAITING_HOLDERS = new Reference2ObjectLinkedOpenHashMap<>(0);
++    private static final Reference2ObjectOpenHashMap<?, ?> NO_WAITERS = new Reference2ObjectOpenHashMap<>(0);
++
++    private static void checkEmpty() {
++        if (SMALL_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("smallHolders");
++            if (!NO_HOLDERS.isEmpty() || !NO_WAITING_HOLDERS.isEmpty() || !NO_WAITERS.isEmpty()) {
++                io.papermc.paper.optcheck.OptCheck.fail("smallHolders", "a shared empty collection has entries: " + NO_HOLDERS.size() + ", " + NO_WAITING_HOLDERS.size() + ", " + NO_WAITERS.size());
++            }
++        }
++    }
++
++    // must hold the scheduling lock for the two below functions
++
++    private boolean removeBlockingNeighbour(final NewChunkHolder neighbour) {
++        final boolean ret = this.neighboursBlockingGenTask.remove(neighbour);
++        if (SMALL && this.neighboursBlockingGenTask.isEmpty()) {
++            this.neighboursBlockingGenTask = NO_HOLDERS;
++        }
++        return ret;
++    }
++
++    private void dropWaitingNeighboursIfEmpty() {
++        if (SMALL && this.neighboursWaitingForUs.isEmpty()) {
++            this.neighboursWaitingForUs = NO_WAITING_HOLDERS;
++        }
++        checkEmpty();
++    }
++
++    /** What the chunk was at each status. With SMALL the chunk itself, else its ChunkCompletion, of which nobody asks for more than the chunk. */
++    private final Object[] chunkCompletions = SMALL ? new ChunkAccess[ALL_STATUSES.length] : new ChunkCompletion[ALL_STATUSES.length];
++    // Small holders end
+ 
+     private volatile ChunkCompletion lastChunkCompletion;
+ 
+@@ -472,7 +512,12 @@ public final class NewChunkHolder {
+     }
+ 
+     public ChunkAccess getChunkIfPresentUnchecked(final ChunkStatus status) {
+-        final ChunkCompletion completion = (ChunkCompletion)CHUNK_COMPLETION_ARRAY_HANDLE.getVolatile(this.chunkCompletions, status.getIndex());
++        // Small holders start
++        if (SMALL) {
++            return (ChunkAccess)CHUNK_COMPLETION_ARRAY_HANDLE.getVolatile((ChunkAccess[])this.chunkCompletions, status.getIndex());
++        }
++        final ChunkCompletion completion = (ChunkCompletion)CHUNK_COMPLETION_ARRAY_HANDLE.getVolatile((ChunkCompletion[])this.chunkCompletions, status.getIndex());
++        // Small holders end
+         return completion == null ? null : completion.chunk;
+     }
+ 
+@@ -488,7 +533,13 @@ public final class NewChunkHolder {
+ 
+     public void replaceProtoChunk(final ImposterProtoChunk imposterProtoChunk) {
+         for (int i = 0, max = ChunkStatus.FULL.getIndex(); i < max; ++i) {
+-            CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile(this.chunkCompletions, i, new ChunkCompletion(imposterProtoChunk, ALL_STATUSES[i]));
++            // Small holders start
++            if (SMALL) {
++                CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile((ChunkAccess[])this.chunkCompletions, i, (ChunkAccess)imposterProtoChunk);
++                continue;
++            }
++            // Small holders end
++            CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile((ChunkCompletion[])this.chunkCompletions, i, new ChunkCompletion(imposterProtoChunk, ALL_STATUSES[i])); // Small holders - cast
+         }
+     }
+ 
+@@ -503,19 +554,29 @@ public final class NewChunkHolder {
+     /**
+      * contains the neighbours that this chunk generation is blocking on
+      */
+-    private final ReferenceLinkedOpenHashSet<NewChunkHolder> neighboursBlockingGenTask = new ReferenceLinkedOpenHashSet<>(4);
++    private ReferenceLinkedOpenHashSet<NewChunkHolder> neighboursBlockingGenTask = SMALL ? NO_HOLDERS : new ReferenceLinkedOpenHashSet<>(4); // Small holders
+ 
+     /**
+      * map of ChunkHolder -> Required Status for this chunk
+      */
+-    private final Reference2ObjectLinkedOpenHashMap<NewChunkHolder, ChunkStatus> neighboursWaitingForUs = new Reference2ObjectLinkedOpenHashMap<>();
++    private Reference2ObjectLinkedOpenHashMap<NewChunkHolder, ChunkStatus> neighboursWaitingForUs = SMALL ? NO_WAITING_HOLDERS : new Reference2ObjectLinkedOpenHashMap<>(); // Small holders
+ 
+     public void addGenerationBlockingNeighbour(final NewChunkHolder neighbour) {
++        // Small holders start
++        if (this.neighboursBlockingGenTask == NO_HOLDERS) {
++            this.neighboursBlockingGenTask = new ReferenceLinkedOpenHashSet<>(4);
++        }
++        // Small holders end
+         this.neighboursBlockingGenTask.add(neighbour);
+     }
+ 
+     public void addWaitingNeighbour(final NewChunkHolder neighbour, final ChunkStatus requiredStatus) {
+         final boolean wasEmpty = this.neighboursWaitingForUs.isEmpty();
++        // Small holders start
++        if (this.neighboursWaitingForUs == NO_WAITING_HOLDERS) {
++            this.neighboursWaitingForUs = new Reference2ObjectLinkedOpenHashMap<>(8);
++        }
++        // Small holders end
+         this.neighboursWaitingForUs.put(neighbour, requiredStatus);
+         if (wasEmpty) {
+             this.checkUnload();
+@@ -839,7 +900,13 @@ public final class NewChunkHolder {
+         this.currentChunk = null;
+         this.currentGenStatus = null;
+         for (int i = 0; i < this.chunkCompletions.length; ++i) {
+-            CHUNK_COMPLETION_ARRAY_HANDLE.setRelease(this.chunkCompletions, i, (ChunkCompletion)null);
++            // Small holders start
++            if (SMALL) {
++                CHUNK_COMPLETION_ARRAY_HANDLE.setRelease((ChunkAccess[])this.chunkCompletions, i, (ChunkAccess)null);
++                continue;
++            }
++            // Small holders end
++            CHUNK_COMPLETION_ARRAY_HANDLE.setRelease((ChunkCompletion[])this.chunkCompletions, i, (ChunkCompletion)null); // Small holders - cast
+         }
+         this.lastChunkCompletion = null;
+         // entity chunk state
+@@ -952,11 +1019,18 @@ public final class NewChunkHolder {
+                     if (neighbour.neighboursWaitingForUs.remove(this) == null) {
+                         throw new IllegalStateException("Corrupt state");
+                     }
++                    neighbour.dropWaitingNeighboursIfEmpty(); // Small holders
+                     if (neighbour.neighboursWaitingForUs.isEmpty()) {
+                         neighbour.checkUnload();
+                     }
+                 }
+-                this.neighboursBlockingGenTask.clear();
++                // Small holders start
++                if (SMALL) {
++                    this.neighboursBlockingGenTask = NO_HOLDERS;
++                } else {
++                    this.neighboursBlockingGenTask.clear();
++                }
++                // Small holders end
+                 this.checkUnload();
+             }
+         }
+@@ -1332,9 +1406,14 @@ public final class NewChunkHolder {
+         return this.requestedGenStatus;
+     }
+ 
+-    private final Reference2ObjectOpenHashMap<ChunkStatus, List<Consumer<ChunkAccess>>> statusWaiters = new Reference2ObjectOpenHashMap<>();
++    private Reference2ObjectOpenHashMap<ChunkStatus, List<Consumer<ChunkAccess>>> statusWaiters = SMALL ? (Reference2ObjectOpenHashMap)NO_WAITERS : new Reference2ObjectOpenHashMap<>(); // Small holders
+ 
+     void addStatusConsumer(final ChunkStatus status, final Consumer<ChunkAccess> consumer) {
++        // Small holders start
++        if (this.statusWaiters == (Reference2ObjectOpenHashMap)NO_WAITERS) {
++            this.statusWaiters = new Reference2ObjectOpenHashMap<>(4);
++        }
++        // Small holders end
+         this.statusWaiters.computeIfAbsent(status, (final ChunkStatus keyInMap) -> {
+             return new ArrayList<>(4);
+         }).add(consumer);
+@@ -1350,6 +1429,11 @@ public final class NewChunkHolder {
+     private void completeStatusConsumers0(final ChunkStatus status, final ChunkAccess chunk) {
+         final List<Consumer<ChunkAccess>> consumers;
+         consumers = this.statusWaiters.remove(status);
++        // Small holders start
++        if (SMALL && this.statusWaiters.isEmpty()) {
++            this.statusWaiters = (Reference2ObjectOpenHashMap)NO_WAITERS;
++        }
++        // Small holders end
+ 
+         if (consumers == null) {
+             return;
+@@ -1367,9 +1451,14 @@ public final class NewChunkHolder {
+         }, Priority.HIGHEST);
+     }
+ 
+-    private final Reference2ObjectOpenHashMap<FullChunkStatus, List<Consumer<LevelChunk>>> fullStatusWaiters = new Reference2ObjectOpenHashMap<>();
++    private Reference2ObjectOpenHashMap<FullChunkStatus, List<Consumer<LevelChunk>>> fullStatusWaiters = SMALL ? (Reference2ObjectOpenHashMap)NO_WAITERS : new Reference2ObjectOpenHashMap<>(); // Small holders
+ 
+     void addFullStatusConsumer(final FullChunkStatus status, final Consumer<LevelChunk> consumer) {
++        // Small holders start
++        if (this.fullStatusWaiters == (Reference2ObjectOpenHashMap)NO_WAITERS) {
++            this.fullStatusWaiters = new Reference2ObjectOpenHashMap<>(4);
++        }
++        // Small holders end
+         this.fullStatusWaiters.computeIfAbsent(status, (final FullChunkStatus keyInMap) -> {
+             return new ArrayList<>(4);
+         }).add(consumer);
+@@ -1378,6 +1467,11 @@ public final class NewChunkHolder {
+     private void completeFullStatusConsumers(FullChunkStatus status, final LevelChunk chunk) {
+         final List<Consumer<LevelChunk>> consumers;
+         consumers = this.fullStatusWaiters.remove(status);
++        // Small holders start
++        if (SMALL && this.fullStatusWaiters.isEmpty()) {
++            this.fullStatusWaiters = (Reference2ObjectOpenHashMap)NO_WAITERS;
++        }
++        // Small holders end
+ 
+         if (consumers == null) {
+             return;
+@@ -1427,7 +1521,7 @@ public final class NewChunkHolder {
+ 
+                         if (!requestedGenStatus.isOrAfter(toStatus)) {
+                             // if we were cancelled, we are responsible for removing the waiter
+-                            if (!chunkHolder.neighboursBlockingGenTask.remove(this)) {
++                            if (!chunkHolder.removeBlockingNeighbour(this)) { // Small holders
+                                 throw new IllegalStateException("Corrupt state");
+                             }
+                             if (chunkHolder.neighboursBlockingGenTask.isEmpty()) {
+@@ -1437,6 +1531,7 @@ public final class NewChunkHolder {
+                             continue;
+                         }
+                     }
++                    this.dropWaitingNeighboursIfEmpty(); // Small holders
+                 }
+ 
+                 // note: only after generationTask -> null, generationTaskStatus -> null, and requestedGenStatus -> null
+@@ -1450,14 +1545,20 @@ public final class NewChunkHolder {
+ 
+             if (!this.neighboursWaitingForUs.isEmpty()) {
+                 for (final NewChunkHolder chunkHolder : this.neighboursWaitingForUs.keySet()) {
+-                    if (!chunkHolder.neighboursBlockingGenTask.remove(this)) {
++                    if (!chunkHolder.removeBlockingNeighbour(this)) { // Small holders
+                         throw new IllegalStateException("Corrupt state");
+                     }
+                     if (chunkHolder.neighboursBlockingGenTask.isEmpty()) {
+                         chunkHolder.checkUnload();
+                     }
+                 }
+-                this.neighboursWaitingForUs.clear();
++                // Small holders start
++                if (SMALL) {
++                    this.neighboursWaitingForUs = NO_WAITING_HOLDERS;
++                } else {
++                    this.neighboursWaitingForUs.clear();
++                }
++                // Small holders end
+             }
+             // reset priority, we have nothing left to generate to
+             this.setPriority(null);
+@@ -1468,7 +1569,13 @@ public final class NewChunkHolder {
+         this.currentChunk = newChunk;
+         this.currentGenStatus = newStatus;
+         final ChunkCompletion completion = new ChunkCompletion(newChunk, newStatus);
+-        CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile(this.chunkCompletions, newStatus.getIndex(), completion);
++        // Small holders start
++        if (SMALL) {
++            CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile((ChunkAccess[])this.chunkCompletions, newStatus.getIndex(), newChunk);
++        } else {
++            CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile((ChunkCompletion[])this.chunkCompletions, newStatus.getIndex(), completion);
++        }
++        // Small holders end
+         this.lastChunkCompletion = completion;
+ 
+         final ChunkStatus requestedGenStatus = this.requestedGenStatus;
+@@ -1484,7 +1591,7 @@ public final class NewChunkHolder {
+             if (!newStatus.isOrAfter(requiredStatus)) {
+                 if (requestedGenStatus == null || !requestedGenStatus.isOrAfter(requiredStatus)) {
+                     // if we're cancelled, still need to clear this map
+-                    if (!neighbour.neighboursBlockingGenTask.remove(this)) {
++                    if (!neighbour.removeBlockingNeighbour(this)) { // Small holders
+                         throw new IllegalStateException("Neighbour is not waiting for us?");
+                     }
+                     if (neighbour.neighboursBlockingGenTask.isEmpty()) {
+@@ -1499,7 +1606,7 @@ public final class NewChunkHolder {
+             // doesn't matter what isCancelled is here, we need to schedule if we can
+ 
+             recalculatePriority = true;
+-            if (!neighbour.neighboursBlockingGenTask.remove(this)) {
++            if (!neighbour.removeBlockingNeighbour(this)) { // Small holders
+                 throw new IllegalStateException("Neighbour is not waiting for us?");
+             }
+ 
+@@ -1517,6 +1624,7 @@ public final class NewChunkHolder {
+             // remove last; access to entry will throw if removed
+             iterator.remove();
+         }
++        this.dropWaitingNeighboursIfEmpty(); // Small holders
+ 
+         if (newStatus == ChunkStatus.FULL) {
+             this.lockPriority();
+diff --git a/net/minecraft/server/level/ChunkHolder.java b/net/minecraft/server/level/ChunkHolder.java
+index cd5a325d37f617431ceb568a655701601618198f..80f217544e92aa5384d427b495283f81eeea870b 100644
+--- a/net/minecraft/server/level/ChunkHolder.java
++++ b/net/minecraft/server/level/ChunkHolder.java
+@@ -35,9 +35,25 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+     private final LevelHeightAccessor levelHeightAccessor;
+     // Paper - rewrite chunk system
+     private boolean hasChangedSections;
+-    private final @Nullable ShortSet[] changedBlocksPerSection;
+-    private final BitSet blockChangedLightSectionFilter = new BitSet();
+-    private final BitSet skyChangedLightSectionFilter = new BitSet();
++    // Small holders start
++    private static final boolean SMALL = !Boolean.getBoolean("opt.smallHolders.off");
++    private static final boolean SMALL_CHECK = Boolean.getBoolean("opt.smallHolders.check");
++    // the same for all holders and threads, nothing is ever added to them: a holder gets its own first
++    private static final BitSet NO_SECTIONS = new BitSet(0);
++    private static final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> NO_PLAYERS = new ca.spottedleaf.moonrise.common.list.ReferenceList<>(new ServerPlayer[0]);
++    private @Nullable ShortSet @Nullable [] changedBlocksPerSection; // null until a block changes
++    private BitSet blockChangedLightSectionFilter = SMALL ? NO_SECTIONS : new BitSet();
++    private BitSet skyChangedLightSectionFilter = SMALL ? NO_SECTIONS : new BitSet();
++
++    private static void checkEmpty() {
++        if (SMALL_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("smallHolders.players");
++            if (!NO_SECTIONS.isEmpty() || NO_PLAYERS.size() != 0) {
++                io.papermc.paper.optcheck.OptCheck.fail("smallHolders", "shared empty collections: sections " + NO_SECTIONS + ", players " + NO_PLAYERS.size());
++            }
++        }
++    }
++    // Small holders end
+     private final LevelLightEngine lightEngine;
+     // Paper - rewrite chunk system
+     public final ChunkHolder.PlayerProvider playerProvider;
+@@ -47,7 +63,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+     private ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder newChunkHolder;
+ 
+     private static final ServerPlayer[] EMPTY_PLAYER_ARRAY = new ServerPlayer[0];
+-    private final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> playersSentChunkTo = new ca.spottedleaf.moonrise.common.list.ReferenceList<>(EMPTY_PLAYER_ARRAY);
++    private ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> playersSentChunkTo = SMALL ? NO_PLAYERS : new ca.spottedleaf.moonrise.common.list.ReferenceList<>(EMPTY_PLAYER_ARRAY); // Small holders
+ 
+     private ChunkMap getChunkMap() {
+         return (ChunkMap)this.playerProvider;
+@@ -65,6 +81,11 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+ 
+     @Override
+     public final void moonrise$addReceivedChunk(final ServerPlayer player) {
++        // Small holders start
++        if (this.playersSentChunkTo == NO_PLAYERS) {
++            this.playersSentChunkTo = new ca.spottedleaf.moonrise.common.list.ReferenceList<>(EMPTY_PLAYER_ARRAY);
++        }
++        // Small holders end
+         if (!this.playersSentChunkTo.add(player)) {
+             throw new IllegalStateException("Already sent chunk " + this.pos + " in world '" + ca.spottedleaf.moonrise.common.util.WorldUtil.getWorldName(this.getChunkMap().level) + "' to player " + player);
+         }
+@@ -75,6 +96,12 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+         if (!this.playersSentChunkTo.remove(player)) {
+             throw new IllegalStateException("Already sent chunk " + this.pos + " in world '" + ca.spottedleaf.moonrise.common.util.WorldUtil.getWorldName(this.getChunkMap().level) + "' to player " + player);
+         }
++        // Small holders start
++        if (SMALL && this.playersSentChunkTo.size() == 0) {
++            this.playersSentChunkTo = NO_PLAYERS;
++        }
++        checkEmpty();
++        // Small holders end
+     }
+ 
+     @Override
+@@ -151,7 +178,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+         this.playerProvider = playerProvider;
+         // Paper - rewrite chunk system
+         this.setTicketLevel(ticketLevel);
+-        this.changedBlocksPerSection = new ShortSet[levelHeightAccessor.getSectionsCount()];
++        this.changedBlocksPerSection = SMALL ? null : new ShortSet[levelHeightAccessor.getSectionsCount()]; // Small holders
+     }
+ 
+     // CraftBukkit start
+@@ -228,7 +255,12 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+ 
+         boolean hadChangedSections = this.hasChangedSections;
+         int sectionIndex = this.levelHeightAccessor.getSectionIndex(pos.getY());
+-        if (sectionIndex < 0 || sectionIndex >= this.changedBlocksPerSection.length) return false; // CraftBukkit - SPIGOT-6086, SPIGOT-6296
++        if (sectionIndex < 0 || sectionIndex >= this.levelHeightAccessor.getSectionsCount()) return false; // CraftBukkit - SPIGOT-6086, SPIGOT-6296 // Small holders
++        // Small holders start
++        if (this.changedBlocksPerSection == null) {
++            this.changedBlocksPerSection = new ShortSet[this.levelHeightAccessor.getSectionsCount()];
++        }
++        // Small holders end
+         ShortSet changedBlocksInSection = this.changedBlocksPerSection[sectionIndex];
+         if (changedBlocksInSection == null) {
+             this.hasChangedSections = true;
+@@ -258,6 +290,17 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+             BitSet filter = layer == LightLayer.SKY ? this.skyChangedLightSectionFilter : this.blockChangedLightSectionFilter;
+             int index = chunkY - minLightSection;
+             if (!filter.get(index)) {
++                // Small holders start
++                if (filter == NO_SECTIONS) {
++                    filter = new BitSet();
++                    if (layer == LightLayer.SKY) {
++                        this.skyChangedLightSectionFilter = filter;
++                    } else {
++                        this.blockChangedLightSectionFilter = filter;
++                    }
++                }
++                checkEmpty();
++                // Small holders end
+                 filter.set(index);
+                 return true;
+             } else {

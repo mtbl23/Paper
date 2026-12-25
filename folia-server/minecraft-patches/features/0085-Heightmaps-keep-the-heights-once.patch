@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:38:04 -0500
+Subject: [PATCH] Heightmaps: keep the heights once
+
+The heights were kept twice, as chars for reading and packed as they are
+saved and sent. Now they are packed when somebody asks for that. If the
+file has bits set which belong to no height, the packed form is kept too,
+so that the same is written back.
+
+-Dopt.oneHeightmapCopy.off=true restores both copies,
+-Dopt.oneHeightmapCopy.check=true keeps both and compares them.
+
+diff --git a/net/minecraft/world/level/levelgen/Heightmap.java b/net/minecraft/world/level/levelgen/Heightmap.java
+index 22990ffcb40304279530462a72c489e8e1207e08..323a32ec6b5b86eaad6d07ac2ece7b218dfca058 100644
+--- a/net/minecraft/world/level/levelgen/Heightmap.java
++++ b/net/minecraft/world/level/levelgen/Heightmap.java
+@@ -27,7 +27,56 @@ public class Heightmap {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final Predicate<BlockState> NOT_AIR = input -> !input.isAir();
+     private static final Predicate<BlockState> MATERIAL_MOTION_BLOCKING = state -> state.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP);
+-    private final BitStorage data;
++    // Single heightmap copy start
++    private static final boolean ONE_COPY = !Boolean.getBoolean("opt.oneHeightmapCopy.off");
++    private static final boolean ONE_COPY_CHECK = Boolean.getBoolean("opt.oneHeightmapCopy.check");
++    /** The same heights as heightmapRaw, as they are saved and sent. Null if they are packed when somebody asks for them. */
++    private @org.jspecify.annotations.Nullable BitStorage data;
++
++    private int bits() {
++        return Mth.ceillog2(this.chunk.getHeight() + 1);
++    }
++
++    /** What SimpleBitStorage has after 256 calls of set. */
++    private long[] pack() {
++        final int bits = this.bits();
++        final int valuesPerLong = Long.SIZE / bits;
++        final char[] raw = this.heightmapRaw;
++        final long[] ret = new long[(raw.length + valuesPerLong - 1) / valuesPerLong];
++        for (int i = 0, index = 0; i < ret.length; ++i) {
++            long packed = 0L;
++            for (int shift = 0, end = Math.min(raw.length, index + valuesPerLong); index < end; ++index, shift += bits) {
++                packed |= (long)raw[index] << shift;
++            }
++            ret[i] = packed;
++        }
++        return ret;
++    }
++
++    /** Sets the heights in packed, and returns the bits of it which are not part of any height, or 0. */
++    private static long unpack(final long[] packed, final int bits, final char[] into) {
++        final int valuesPerLong = Long.SIZE / bits;
++        final long mask = (1L << bits) - 1L;
++        long unused = 0L;
++        for (int i = 0, index = 0; i < packed.length; ++i) {
++            long values = packed[i];
++            for (final int end = Math.min(into.length, index + valuesPerLong); index < end; ++index) {
++                into[index] = (char)(values & mask);
++                values >>>= bits;
++            }
++            unused |= values;
++        }
++        return unused;
++    }
++
++    private void checkUnpacked(final long[] packed) {
++        final char[] got = new char[16 * 16];
++        unpack(packed, this.bits(), got);
++        if (!java.util.Arrays.equals(got, this.heightmapRaw)) {
++            io.papermc.paper.optcheck.OptCheck.fail("oneHeightmapCopy", "unpacked heights of " + this.chunk.getPos());
++        }
++    }
++    // Single heightmap copy end
+     private final Predicate<BlockState> isOpaque;
+     private final ChunkAccess chunk;
+     // Paper start - optimise heightmap access
+@@ -45,8 +94,7 @@ public class Heightmap {
+     public Heightmap(final ChunkAccess chunk, final Heightmap.Types heightmapType) {
+         this.isOpaque = heightmapType.isOpaque();
+         this.chunk = chunk;
+-        int heightBits = Mth.ceillog2(chunk.getHeight() + 1);
+-        this.data = new SimpleBitStorage(heightBits, 256);
++        this.data = ONE_COPY && !ONE_COPY_CHECK ? null : new SimpleBitStorage(this.bits(), 256); // Single heightmap copy
+     }
+ 
+     public static void primeHeightmaps(final ChunkAccess chunk, final Set<Heightmap.Types> types) {
+@@ -135,13 +183,29 @@ public class Heightmap {
+         // Paper start - optimise heightmap access
+         final int index = getIndex(x, z);
+         final int value = height - this.chunk.getMinY();
+-        this.data.set(index, value);
++        // Single heightmap copy start
++        if (this.data != null) {
++            this.data.set(index, value);
++        }
++        // Single heightmap copy end
+         this.heightmapRaw[index] = (char)value;
+         // Paper end - optimise heightmap access
+     }
+ 
+     public void setRawData(final ChunkAccess chunk, final Heightmap.Types type, final long[] data) {
+-        long[] rawData = this.data.getRaw();
++        // Single heightmap copy start
++        if (ONE_COPY && this.data == null) {
++            final int bits = this.bits();
++            final int valuesPerLong = Long.SIZE / bits;
++            if (data.length == (this.heightmapRaw.length + valuesPerLong - 1) / valuesPerLong) {
++                if (unpack(data, bits, this.heightmapRaw) != 0L) { // only in damaged data: keep these bits too, they are saved and sent again
++                    this.data = new SimpleBitStorage(bits, this.heightmapRaw.length, data.clone());
++                }
++                return;
++            }
++        }
++        final long[] rawData = this.data == null ? new SimpleBitStorage(this.bits(), 256).getRaw() : this.data.getRaw();
++        // Single heightmap copy end
+         if (rawData.length == data.length) {
+             System.arraycopy(data, 0, rawData, 0, data.length);
+             // Paper start - optimise heightmap access
+@@ -150,6 +214,11 @@ public class Heightmap {
+             for (int i = 0, len = tmp.length; i < len; ++i) {
+                 this.heightmapRaw[i] = (char)tmp[i];
+             }
++            // Single heightmap copy start
++            if (ONE_COPY_CHECK) {
++                this.checkUnpacked(data);
++            }
++            // Single heightmap copy end
+             // Paper end - optimise heightmap access
+         } else {
+             LOGGER.warn("Ignoring heightmap data for chunk {}, size does not match; expected: {}, got: {}", chunk.getPos(), rawData.length, data.length);
+@@ -157,7 +226,25 @@ public class Heightmap {
+         }
+     }
+ 
++    /** The heights as they are saved and sent. Not to be written to: a change may or may not get into the heightmap. */
+     public long[] getRawData() {
++        // Single heightmap copy start
++        if (this.data == null) {
++            return this.pack();
++        }
++        if (ONE_COPY_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("oneHeightmapCopy");
++            final int valuesPerLong = Long.SIZE / this.bits();
++            final long[] expected = this.data.getRaw().clone();
++            for (int i = 0; i < expected.length; ++i) { // without the unused bits
++                final int used = Math.min(valuesPerLong, 256 - i * valuesPerLong) * this.bits();
++                expected[i] &= used == Long.SIZE ? -1L : (1L << used) - 1L;
++            }
++            if (!java.util.Arrays.equals(expected, this.pack())) {
++                io.papermc.paper.optcheck.OptCheck.fail("oneHeightmapCopy", "heights of " + this.chunk.getPos() + " " + java.util.Arrays.toString(expected) + ", got " + java.util.Arrays.toString(this.pack()));
++            }
++        }
++        // Single heightmap copy end
+         return this.data.getRaw();
+     }
+ 
