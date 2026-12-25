@@ -4,13 +4,15 @@ Date: Thu, 24 Dec 2026 17:44:08 -0500
 Subject: [PATCH] Hoppers: do not repeat a try that fails like the last one
 
 A hopper that can not move anything looks for the container above it and the one in front of it, goes through all their slots and searches for
-entities, again and again. It now remembers what it saw at a failed try. When all of that is still the same at the next try, the try is skipped and
-only its effects are repeated: the cooldown, and the change report to the container above, which a comparator may notice.
+entities, again and again. It now remembers what a try saw that failed. When all of that is still the same at the next try, the try is skipped and
+only its effects are repeated: the cooldown, and the change report to the container above, which a comparator may notice. With a listener for block
+physics that report is made once for every slot, as before.
 
 Whether the stacks of a container are the same is told by a watch that its list and its stacks point to; the first slot that is set, and the first
 stack that gets another count, item or component, marks it for good. Block entities, block states, settings and the search for item and container
-entities are asked again at every try. No hopper is ever put to sleep, so nothing has to be woken and there is nothing to do when regions merge or
-split, or when chunks unload.
+entities are asked again at every try. What a try sees is written down before it, and only counts if it is still the same after it. No hopper is ever
+put to sleep, so nothing has to be woken and there is nothing to do when regions merge or split. A hopper that is removed or unloaded drops its memo,
+since that points to the chunk and to block entities around.
 
 Only without listeners for the hopper events and for containers whose outcome depends on their stacks alone; all others try as before. The search
 for container entities gets a counter in the entity presence tables.
@@ -239,20 +241,25 @@ index f237cb01d254b484eb60bacab111827674a7c742..a48596646b53ea5979667041c7c707bb
      }
  
 diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-index bdfce5533041d609f6ee94c888a6298a138a4e92..5c0e011eb62d09b1379c239aabf4fcfe806bb626 100644
+index bdfce5533041d609f6ee94c888a6298a138a4e92..88d722dfcd34c7fe9d0abf0d2c9a211c505e1c5e 100644
 --- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
 +++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-@@ -143,14 +143,69 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -143,15 +143,99 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
          entity.tickedGameTime = level.getRedstoneGameTime(); // Folia - region threading
          if (!entity.isOnCooldown()) {
              entity.setCooldown(0);
 +            // Hopper memo start
 +            final boolean canRemember = HopperMemo.ENABLED && state.getValue(HopperBlock.ENABLED);
-+            final boolean failsAgain = canRemember && entity.memo != null && entity.memo.isValid() && entity.failsLikeBefore(level);
++            final boolean failsAgain = canRemember && entity.failsLikeBefore(level);
++            HopperMemo memo = failsAgain ? entity.memo : null; // the try or its effects may remove this hopper, and the memo with it
 +            if (failsAgain && !HopperMemo.CHECK) {
-+                entity.memo.repeatSideEffects();
-+                entity.setCooldown(entity.memo.cooldown());
++                final int cooldown = memo.cooldown();
++                memo.repeatSideEffects();
++                entity.setCooldown(cooldown);
 +                return;
++            }
++            if (canRemember && !failsAgain) {
++                memo = entity.recordBeforeTry(level);
 +            }
 +            // Hopper memo end
              // Spigot start
@@ -263,9 +270,9 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..5c0e011eb62d09b1379c239aabf4fcfe
              // Spigot end
 +            // Hopper memo start
 +            if (failsAgain) {
-+                entity.memo.check(level, entity, result, entity.cooldownTime);
++                memo.check(level, entity, result, entity.cooldownTime);
 +            } else if (canRemember) {
-+                entity.remember(level, result);
++                entity.remember(level, memo, result);
 +            }
 +            // Hopper memo end
 +        }
@@ -279,6 +286,9 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..5c0e011eb62d09b1379c239aabf4fcfe
 +    private int failures;
 +
 +    private boolean failsLikeBefore(final Level level) {
++        if (this.memo == null || !this.memo.isValid()) {
++            return false;
++        }
 +        if (this.memo.stillHolds(level, this)) {
 +            return true;
 +        }
@@ -286,33 +296,55 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..5c0e011eb62d09b1379c239aabf4fcfe
 +        return false;
 +    }
 +
-+    private void remember(final Level level, final boolean moved) {
-+        if (moved) {
-+            this.failures = 0;
-+        } else if (++this.failures >= FAILURES_BEFORE_MEMO) {
-+            if (this.memo == null) {
-+                this.memo = new HopperMemo();
-+            }
-+            final int fullState = getFullState(this);
-+            this.memo.record(level, this, this.facing, this.cooldownTime, fullState == HOPPER_EMPTY, fullState == HOPPER_IS_FULL);
-+            this.failures = this.memo.isValid() ? 0 : -FAILURES_WITHOUT_MEMO;
++    /** What the coming try will see, if a failure would be the one to remember; null if not, or if it can not be remembered. */
++    private @Nullable HopperMemo recordBeforeTry(final Level level) {
++        if (this.failures + 1 < FAILURES_BEFORE_MEMO) {
++            return null;
 +        }
++        if (this.memo == null) {
++            this.memo = new HopperMemo();
++        }
++        final int fullState = getFullState(this);
++        if (this.memo.record(level, this, this.facing, fullState == HOPPER_EMPTY, fullState == HOPPER_IS_FULL)) {
++            return this.memo;
++        }
++        this.memo.forget();
++        this.failures = -FAILURES_WITHOUT_MEMO;
++        return null;
 +    }
 +
-+    static boolean canTakeAnything(final Container into, final Container from) {
++    private void remember(final Level level, final @Nullable HopperMemo recorded, final boolean moved) {
++        this.failures = moved ? 0 : this.failures + 1;
++        if (recorded != null) {
++            this.failures = 0;
++            if (moved || !recorded.confirm(level, this, this.cooldownTime)) {
++                recorded.forget();
++            }
+         }
+     }
+ 
++    @Override
++    public void setRemoved() {
++        super.setRemoved();
++        this.memo = null; // it points to block entities around and to the chunk, which may be unloaded now
++    }
++
++    static int countTakeableSlots(final Container into, final Container from) {
++        int count = 0;
 +        for (final int slot : getSlots(from, Direction.DOWN)) {
 +            final ItemStack stack = from.getItem(slot);
 +            if (!stack.isEmpty() && canTakeItemFromContainer(into, from, stack, slot, Direction.DOWN)) {
-+                return true;
++                count++;
 +            }
-         }
-+        return false;
-     }
++        }
++        return count;
++    }
 +    // Hopper memo end
- 
++
      // Paper start - Perf: Optimize Hoppers
      private static final int HOPPER_EMPTY = 0;
-@@ -245,14 +300,14 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     private static final int HOPPER_HAS_ITEMS = 1;
+@@ -245,14 +329,14 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
  
                  final int originalItemCount = origItemStack.getCount();
                  final int movedItemCount = Math.min(level.spigotConfig.hopperAmount, originalItemCount);
@@ -329,7 +361,7 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..5c0e011eb62d09b1379c239aabf4fcfe
                          return false;
                      }
                  }
-@@ -269,7 +324,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -269,7 +353,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
                      destination.setChanged();
                      return true;
                  }
@@ -338,7 +370,7 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..5c0e011eb62d09b1379c239aabf4fcfe
              }
          }
          if (foundItem && level.paperConfig().hopper.cooldownWhenFull) { // Inventory was full - cooldown
-@@ -283,12 +338,12 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -283,12 +367,12 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
          ItemStack movedItem = origItemStack;
          final int originalItemCount = origItemStack.getCount();
          final int movedItemCount = Math.min(level.spigotConfig.hopperAmount, originalItemCount);
@@ -353,7 +385,7 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..5c0e011eb62d09b1379c239aabf4fcfe
                  // Drastically improve performance by returning true.
                  // No plugin could have relied on the behavior of false as the other call
                  // site for IMIE did not exhibit the same behavior
-@@ -311,7 +366,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -311,7 +395,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
              container.setChanged();
              return true;
          }
@@ -362,7 +394,7 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..5c0e011eb62d09b1379c239aabf4fcfe
  
          Container updatedContainer = container;
          if (container instanceof net.minecraft.world.CompoundContainer compoundContainer) {
-@@ -734,7 +789,9 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -734,7 +818,9 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
          return result;
      }
  
@@ -375,10 +407,10 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..5c0e011eb62d09b1379c239aabf4fcfe
          if (block instanceof WorldlyContainerHolder worldlyContainerHolder) {
 diff --git a/net/minecraft/world/level/block/entity/HopperMemo.java b/net/minecraft/world/level/block/entity/HopperMemo.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9e6d7d6401a01900683053b3d040baff10fab9f2
+index 0000000000000000000000000000000000000000..5a3756c0d4b4e2afe3b6ac86b572c80756c7441e
 --- /dev/null
 +++ b/net/minecraft/world/level/block/entity/HopperMemo.java
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,313 @@
 +package net.minecraft.world.level.block.entity;
 +
 +import io.papermc.paper.optcheck.OptCheck;
@@ -408,7 +440,8 @@ index 0000000000000000000000000000000000000000..9e6d7d6401a01900683053b3d040baff
 + * There is nobody to wake up.
 + * <p>
 + * Folia: the hopper stays in the ticker list of its region and ticks as always, with its cooldown and its time. The memo has no clock and no
-+ * reference to a region, so merges and splits do not matter to it. What it looks at is what the hopper itself looks at.
++ * reference to a region, so merges and splits do not matter to it. It does point to the chunk and to block entities around, so it is dropped when the
++ * hopper is removed or unloaded: a hopper that stays loaded without ticking must not keep a line of unloaded chunks in memory. What it looks at is what the hopper itself looks at.
 + * <p>
 + * Only for the plain case: no plugin listens to the events of a try, and the containers are of a kind where the outcome depends on their stacks
 + * alone. Every other hopper tries as before.
@@ -426,7 +459,6 @@ index 0000000000000000000000000000000000000000..9e6d7d6401a01900683053b3d040baff
 +    private boolean pulled; // it looked above: the hopper was not full
 +    private final Contents[] sources = {new Contents(), new Contents()};
 +    private int sourceCount;
-+    private int sourcesToUpdate; // a failed pull tells the container that it changed, which a comparator may notice
 +    private @Nullable LevelChunk chunk;
 +    private @Nullable BlockState above;
 +    private @Nullable AABB aboveBox;
@@ -443,8 +475,17 @@ index 0000000000000000000000000000000000000000..9e6d7d6401a01900683053b3d040baff
 +        return this.valid;
 +    }
 +
++    /** Also lets go of the block entities and the chunk. */
 +    void forget() {
 +        this.valid = false;
++        this.own.clear();
++        this.sources[0].clear();
++        this.sources[1].clear();
++        this.targets[0].clear();
++        this.targets[1].clear();
++        this.sourceCount = 0;
++        this.targetCount = 0;
++        this.chunk = null;
 +    }
 +
 +    int cooldown() {
@@ -482,31 +523,41 @@ index 0000000000000000000000000000000000000000..9e6d7d6401a01900683053b3d040baff
 +        return true;
 +    }
 +
-+    /** What else a failed try does. */
++    /**
++     * What else a failed try does: it reports a change of the container above for every slot that it could take from and that found no place. That
++     * reaches comparators. Without a listener, telling them once is the same as telling them for every slot.
++     */
 +    void repeatSideEffects() {
-+        if (this.sourcesToUpdate != 0) {
-+            if ((this.sourcesToUpdate & 1) != 0) {
-+                this.sources[0].blockEntity.setChanged();
-+            }
-+            if ((this.sourcesToUpdate & 2) != 0) {
-+                this.sources[1].blockEntity.setChanged();
-+            }
-+        }
-+    }
-+
-+    /** Called right after a try that failed, so with everything as the try saw it. */
-+    void record(final Level level, final HopperBlockEntity hopper, final Direction facing, final int cooldown, final boolean isEmpty, final boolean isFull) {
-+        this.valid = false;
-+        final BlockPos pos = hopper.getBlockPos();
-+        if (hasListeners(level) || hopper.isRemoved() || pos.getY() >= level.getMaxY() || pos.getY() <= level.getMinY() || !this.own.set(hopper)) {
++        if ((this.sources[0].takeableSlots | this.sources[1].takeableSlots) == 0) {
 +            return;
 +        }
 +
++        final boolean everySlot = hasPhysicsListeners();
++        // not from the memo anymore once this runs: a listener may remove the hopper
++        final BlockEntity first = this.sources[0].blockEntity;
++        final BlockEntity second = this.sources[1].blockEntity;
++        final int firstTimes = everySlot ? this.sources[0].takeableSlots : Math.min(this.sources[0].takeableSlots, 1);
++        final int secondTimes = everySlot ? this.sources[1].takeableSlots : Math.min(this.sources[1].takeableSlots, 1);
++        for (int i = 0; i < firstTimes; i++) {
++            first.setChanged();
++        }
++        for (int i = 0; i < secondTimes; i++) {
++            second.setChanged();
++        }
++    }
++
++    /**
++     * Called right before a try, so with everything as the try will see it. It counts once {@link #confirm} says that the try failed and changed
++     * nothing of it. False if it is not a plain case.
++     */
++    boolean record(final Level level, final HopperBlockEntity hopper, final Direction facing, final boolean isEmpty, final boolean isFull) {
++        this.forget();
++        final BlockPos pos = hopper.getBlockPos();
++        if (hasListeners(level) || hopper.isRemoved() || pos.getY() >= level.getMaxY() || pos.getY() <= level.getMinY() || !this.own.set(hopper)) {
++            return false;
++        }
++
 +        this.config = config(level);
-+        this.cooldown = cooldown;
-+        this.sourcesToUpdate = 0;
-+        this.sourceCount = 0;
-+        this.targetCount = 0;
 +        this.pulled = !isFull;
 +        this.pushed = !isEmpty;
 +
@@ -514,25 +565,23 @@ index 0000000000000000000000000000000000000000..9e6d7d6401a01900683053b3d040baff
 +            final BlockPos abovePos = pos.above();
 +            this.chunk = level.getChunkIfLoaded(pos);
 +            if (this.chunk == null) {
-+                return;
++                return false;
 +            }
 +            this.above = this.chunk.getBlockState(abovePos);
 +            this.sourceCount = this.setContainer(level, abovePos, this.above, this.sources);
 +            if (this.sourceCount < 0) {
-+                return;
++                return false;
 +            }
 +            if (this.sourceCount == 0) {
 +                this.aboveBox = new AABB(abovePos);
 +                final boolean isBlocked = this.above.isCollisionShapeFullBlock(level, abovePos) && !this.above.is(BlockTags.DOES_NOT_BLOCK_HOPPERS);
 +                this.suckBox = isBlocked ? null : hopper.getSuckAabb().move(pos.getX(), pos.getY(), pos.getZ());
 +                if (isContainerEntityIn(level, this.aboveBox) || this.suckBox != null && isItemIn(level, this.suckBox)) {
-+                    return;
++                    return false;
 +                }
 +            } else {
 +                for (int i = 0; i < this.sourceCount; i++) {
-+                    if (HopperBlockEntity.canTakeAnything(hopper, this.sources[i].blockEntity)) {
-+                        this.sourcesToUpdate |= 1 << i;
-+                    }
++                    this.sources[i].takeableSlots = HopperBlockEntity.countTakeableSlots(hopper, this.sources[i].blockEntity);
 +                }
 +            }
 +        }
@@ -542,17 +591,24 @@ index 0000000000000000000000000000000000000000..9e6d7d6401a01900683053b3d040baff
 +            this.front = level.getBlockState(this.frontPos);
 +            this.targetCount = this.setContainer(level, this.frontPos, this.front, this.targets);
 +            if (this.targetCount < 0 || this.targetCount != 0 && this.targets[0].blockEntity instanceof BrewingStandBlockEntity) { // takes what there is a recipe for
-+                return;
++                return false;
 +            }
 +            if (this.targetCount == 0) {
 +                this.frontBox = level.paperConfig().hopper.ignoreOccludingBlocks && this.front.getBukkitMaterial().isOccluding() ? null : new AABB(this.frontPos);
 +                if (this.frontBox != null && isContainerEntityIn(level, this.frontBox)) {
-+                    return;
++                    return false;
 +                }
 +            }
 +        }
 +
-+        this.valid = true;
++        return true;
++    }
++
++    /** Called right after the try, if it failed. */
++    boolean confirm(final Level level, final HopperBlockEntity hopper, final int cooldown) {
++        this.cooldown = cooldown;
++        this.valid = this.stillHolds(level, hopper);
++        return this.valid;
 +    }
 +
 +    /** The number of block entities that make up the container at the position, or -1 if it is not one that can be remembered. */
@@ -592,19 +648,26 @@ index 0000000000000000000000000000000000000000..9e6d7d6401a01900683053b3d040baff
 +            || io.papermc.paper.event.inventory.PrepareHopperTransferEvent.getHandlerList().getRegisteredListeners().length != 0;
 +    }
 +
++    /** The updates of a comparator look at the listeners themselves, not at RegionizedWorldData#hasPhysicsEvent, which is as old as the tick. */
++    private static boolean hasPhysicsListeners() {
++        return org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length != 0;
++    }
++
 +    /** The settings that a failed try depends on; they can be reloaded. */
 +    private static long config(final Level level) {
 +        final io.papermc.paper.configuration.WorldConfiguration.Hopper paper = level.paperConfig().hopper;
 +        return (long)level.spigotConfig.hopperTransfer << 32
 +            | (level.spigotConfig.hopperCheck & 0xFFFFFFL) << 8
 +            | (paper.cooldownWhenFull ? 1L : 0L)
-+            | (paper.ignoreOccludingBlocks ? 2L : 0L);
++            | (paper.ignoreOccludingBlocks ? 2L : 0L)
++            | (level.spigotConfig.hopperAmount > 0 ? 4L : 0L); // with 0, nothing ever moves
 +    }
 +
 +    void check(final Level level, final HopperBlockEntity hopper, final boolean moved, final int cooldown) {
 +        OptCheck.count("hopperMemo." + (this.pulled ? this.sourceCount != 0 ? "container-" : "nothing-" : "full-") + (this.pushed ? this.targetCount != 0 ? "container" : "nothing" : "empty"));
-+        if (moved || cooldown != this.cooldown || !this.stillHolds(level, hopper)) {
-+            this.valid = false;
++        final boolean isUntouched = hasPhysicsListeners() || this.stillHolds(level, hopper); // a listener may change things during the try
++        if (moved || cooldown != this.cooldown || !isUntouched) {
++            this.forget();
 +            OptCheck.fail("hopperMemo", hopper.getBlockPos() + " moved " + moved + " cooldown " + cooldown + " expected " + this.cooldown);
 +        }
 +    }
@@ -617,6 +680,15 @@ index 0000000000000000000000000000000000000000..9e6d7d6401a01900683053b3d040baff
 +        private int maxStackSize;
 +        private @Nullable NonNullList<ItemStack> stacks;
 +        private @Nullable ContentsWatch watch;
++        private int takeableSlots; // of a source
++
++        private void clear() {
++            this.blockEntity = null;
++            this.state = null;
++            this.stacks = null;
++            this.watch = null;
++            this.takeableSlots = 0;
++        }
 +
 +        private boolean set(final @Nullable Container container) {
 +            if (!(container instanceof HopperBlockEntity
