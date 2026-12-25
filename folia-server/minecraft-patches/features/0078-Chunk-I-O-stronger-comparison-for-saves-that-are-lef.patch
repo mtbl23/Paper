@@ -1,0 +1,458 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 15:12:01 -0500
+Subject: [PATCH] Chunk I/O: stronger comparison for saves that are left out
+
+Two faults of "do not write a chunk that the region file has already":
+
+The hash was only as strong as one 64 bit state per part of an array and
+per string, and its constants were public. Two arrays with the same hash
+could be computed, so that a change made on purpose could stay unsaved.
+Now both hashes are polynomials over the field of 2^61 - 1 at secret
+random points, over an encoding of the tag that is different for
+different tags. For a usual chunk the chance that both are the same for
+two different contents is at most 2^-96, however they were chosen.
+
+The repairs of a region file were counted per opened file, and the count
+started again after the file was closed and opened. A repair could be
+missed then, and the chunk was not written although the file had an older
+copy of it. Every repair has its own number now, which is kept for the
+file while the server runs. A file that was only closed and opened again
+does not cause a write.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index e613dcdebcbaf6cd3e3f8e6f0b29f935e187070a..882b0ee7809e4f232e7e9a99f9a91a7b4db43d5d 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -1168,7 +1168,7 @@ public final class MoonriseRegionFileIO {
+ 
+             // Skip same save start
+             if (compoundTag != null && this.regionDataController.storedContents != null) {
+-                this.regionDataController.storedContents.read(this.chunkX, this.chunkZ, compoundTag, readData.recalculateCount());
++                this.regionDataController.storedContents.read(this.chunkX, this.chunkZ, compoundTag, readData.lastRepair());
+             }
+             // Skip same save end
+ 
+@@ -1561,7 +1561,7 @@ public final class MoonriseRegionFileIO {
+ 
+         // recalculateCount is the regionfile's header recalculation count at the time of the read, used to detect
+         // whether the header was recalculated between readData() and finishRead()
+-        public static record ReadData(ReadResult result, DataInputStream input, CompoundTag syncRead, int recalculateCount) {
++        public static record ReadData(ReadResult result, DataInputStream input, CompoundTag syncRead, int recalculateCount, long lastRepair) { // Skip same save - lastRepair
+             public static enum ReadResult {
+                 NO_DATA,
+                 HAS_DATA,
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+index 9be36992466d8a2e8fe83ba8614facfde73b2310..3b168a8b4c569601cff7a8c7e953f14df0201be5 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+@@ -8,6 +8,7 @@ import java.io.IOException;
+ import java.lang.invoke.MethodHandles;
+ import java.lang.invoke.VarHandle;
+ import java.nio.ByteOrder;
++import java.util.Arrays;
+ import java.util.Iterator;
+ import java.util.Map;
+ import net.minecraft.nbt.ByteArrayTag;
+@@ -22,7 +23,7 @@ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.chunk.storage.RegionFile;
+ 
+ /**
+- * Remembers a 128 bit hash of what the region file has for the chunks that were read from it, until the first save.
++ * Remembers two independent hashes of what the region file has for the chunks that were read from it, until the first save.
+  * Every loaded chunk is marked as unsaved by the loading itself, and so it is compressed and written again even when
+  * nobody changed it. When the first save after a read from disk has the same contents as the disk, the write is left out.
+  *
+@@ -40,18 +41,18 @@ final class StoredContents {
+     /** Reads that are never followed by a save must not fill the memory. */
+     private static final int MAX_ENTRIES = 1 << 16;
+ 
+-    private record Entry(long first, long second, long inhabitedTime, int recalculateCount) {}
++    private record Entry(long first, long second, long inhabitedTime, long lastRepair) {}
+ 
+     private final ConcurrentChainedLong2ReferenceHashTable<Entry> entries = new ConcurrentChainedLong2ReferenceHashTable<>();
+ 
+-    void read(final int chunkX, final int chunkZ, final CompoundTag tag, final int recalculateCount) {
++    void read(final int chunkX, final int chunkZ, final CompoundTag tag, final long lastRepair) {
+         if (this.entries.size() >= MAX_ENTRIES) {
+             this.entries.clear();
+         }
+         final Hash hash = new Hash();
+         hash.root(tag);
+         this.entries.put(
+-            CoordinateUtils.getChunkKey(chunkX, chunkZ), new Entry(hash.first, hash.second, tag.getLongOr("InhabitedTime", 0L), recalculateCount)
++            CoordinateUtils.getChunkKey(chunkX, chunkZ), new Entry(hash.first, hash.second, tag.getLongOr("InhabitedTime", 0L), lastRepair)
+         );
+     }
+ 
+@@ -66,10 +67,13 @@ final class StoredContents {
+         if (entry.first != hash.first || entry.second != hash.second) {
+             return false;
+         }
+-        // the file may have been removed or repaired since
++        // The file may have been removed or repaired since, also while or after it was closed and opened again, and then the chunk must be written
+         final RegionFile regionFile = ((ChunkSystemRegionFileStorage)controller.getCache()).moonrise$getRegionFileIfExists(chunkX, chunkZ);
+         if (regionFile == null || !regionFile.hasChunk(new ChunkPos(chunkX, chunkZ))
+-            || ((ChunkSystemRegionFile)regionFile).moonrise$getRecalculateCount() != entry.recalculateCount) {
++            || ((ChunkSystemRegionFile)regionFile).moonrise$getLastRepair() != entry.lastRepair) {
++            if (CHECK) {
++                OptCheck.count("skipSameSave.repaired");
++            }
+             return false;
+         }
+         if (CHECK) {
+@@ -93,58 +97,111 @@ final class StoredContents {
+         }
+     }
+ 
+-    /** Two hashes of 64 bits of a tag. The order in a compound does not matter, as it does not matter for its contents. */
++    /**
++     * Two hashes of a tag, each a polynomial over the prime field of 2^61 - 1 at a secret random point. The tag is first
++     * written as a sequence of numbers below the prime, in a way that two different tags never have the same sequence:
++     * every value has its type and length before it, and the entries of a compound are sorted by name, as their order is
++     * not part of the contents. The first coefficient is one, so that the length of the sequence counts as well.
++     *
++     * <p>Two different sequences of at most n numbers are different polynomials, which are equal at less than n of the
++     * 2^61 points. As both points are independent and unknown outside of this process, any two contents have the same
++     * pair of hashes with a probability of at most (n / 2^61)^2, however they were chosen. For a chunk with 48 KB of
++     * data n is about 8000 and that is 2^-96.</p>
++     */
+     private static final class Hash {
+ 
+         private static final VarHandle LONGS = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+-        private static final long P1 = 0x9E3779B185EBCA87L, P2 = 0xC2B2AE3D27D4EB4FL, P3 = 0x165667B19E3779F9L, P4 = 0x85EBCA77C2B2AE63L;
++        private static final long PRIME = (1L << 61) - 1L;
++        private static final long LOW_BITS = (1L << 60) - 1L;
++        private static final long FIRST_KEY, SECOND_KEY;
++
++        static {
++            final java.security.SecureRandom random = new java.security.SecureRandom();
++            FIRST_KEY = randomKey(random);
++            SECOND_KEY = randomKey(random);
++        }
++
++        private static long randomKey(final java.security.SecureRandom random) {
++            for (;;) {
++                final long ret = random.nextLong() & PRIME;
++                if (ret != PRIME) {
++                    return ret;
++                }
++            }
++        }
+ 
+         private long first;
+         private long second;
+ 
+-        private static long mix(final long value) {
+-            long ret = (value ^ value >>> 33) * 0xFF51AFD7ED558CCDL;
+-            ret = (ret ^ ret >>> 33) * 0xC4CEB9FE1A85EC53L;
+-            return ret ^ ret >>> 33;
+-        }
++        // names and values of the compounds which are being hashed, for sorting
++        private String[] names = new String[32];
++        private Tag[] values = new Tag[32];
++        private int used;
+ 
+-        private static long round(final long state, final long value) {
+-            return Long.rotateLeft(state + value * P2, 31) * P1;
++        /** state * key + value, value must be below the prime. The result is the prime + 2 or less, which is fine as the next state. */
++        private static long next(final long state, final long key, final long value) {
++            final long high = Math.multiplyHigh(state, key), low = state * key;
++            final long sum = (low & PRIME) + (low >>> 61 | high << 3) + value;
++            return (sum & PRIME) + (sum >>> 61);
+         }
+ 
+         private void add(final long value) {
+-            this.first = Long.rotateLeft(this.first ^ mix(value + P1), 27) * P1 + P4;
+-            this.second = Long.rotateLeft(this.second ^ mix(value ^ P3), 23) * P2 + P3;
++            this.first = next(this.first, FIRST_KEY, value);
++            this.second = next(this.second, SECOND_KEY, value);
+         }
+ 
+         void root(final CompoundTag tag) {
+-            this.first = P1;
+-            this.second = P2;
++            this.first = 1L;
++            this.second = 1L;
+             this.compound(tag, true);
++            this.first = this.first >= PRIME ? this.first - PRIME : this.first;
++            this.second = this.second >= PRIME ? this.second - PRIME : this.second;
+         }
+ 
+         private void compound(final CompoundTag tag, final boolean root) {
+-            final long first = this.first, second = this.second;
+-            long firstSum = 0L, secondSum = 0L;
+-            int size = 0;
++            final int from = this.used;
++            int to = from;
+             for (final Iterator<? extends Map.Entry<String, Tag>> iterator = entries(tag); iterator.hasNext();) {
+                 final Map.Entry<String, Tag> entry = iterator.next();
+                 if (root && entry.getKey().equals("LastUpdate")) {
+                     continue;
+                 }
+-                this.first = P3;
+-                this.second = P4;
+-                this.string(entry.getKey());
+-                this.tag(entry.getValue());
+-                firstSum += mix(this.first);
+-                secondSum += mix(this.second);
+-                ++size;
++                if (to == this.names.length) {
++                    this.names = Arrays.copyOf(this.names, to * 2);
++                    this.values = Arrays.copyOf(this.values, to * 2);
++                }
++                this.names[to] = entry.getKey();
++                this.values[to++] = entry.getValue();
++            }
++            this.sort(tag, from, to);
++            this.used = to;
++            this.add(to - from);
++            for (int i = from; i < to; ++i) {
++                this.string(this.names[i]);
++                this.tag(this.values[i]);
++            }
++            this.used = from;
++        }
++
++        private void sort(final CompoundTag tag, final int from, final int to) {
++            if (to - from > 32) {
++                Arrays.sort(this.names, from, to);
++                for (int i = from; i < to; ++i) {
++                    this.values[i] = tag.get(this.names[i]);
++                }
++                return;
++            }
++            for (int i = from + 1; i < to; ++i) {
++                final String name = this.names[i];
++                final Tag value = this.values[i];
++                int k = i;
++                for (; k > from && this.names[k - 1].compareTo(name) > 0; --k) {
++                    this.names[k] = this.names[k - 1];
++                    this.values[k] = this.values[k - 1];
++                }
++                this.names[k] = name;
++                this.values[k] = value;
+             }
+-            this.first = first;
+-            this.second = second;
+-            this.add(size);
+-            this.add(firstSum);
+-            this.add(secondSum);
+         }
+ 
+         @SuppressWarnings({"unchecked", "rawtypes"})
+@@ -171,63 +228,74 @@ final class StoredContents {
+                     final int[] values = array.getAsIntArray();
+                     this.add(values.length);
+                     for (final int value : values) {
+-                        this.add(value);
++                        this.add(value & 0xFFFFFFFFL);
+                     }
+                 }
+-                case net.minecraft.nbt.DoubleTag number -> this.add(Double.doubleToRawLongBits(number.doubleValue()));
+-                case net.minecraft.nbt.FloatTag number -> this.add(Float.floatToRawIntBits(number.floatValue()));
+-                case NumericTag number -> this.add(number.longValue());
++                case net.minecraft.nbt.DoubleTag number -> this.number(Double.doubleToRawLongBits(number.doubleValue()));
++                case net.minecraft.nbt.FloatTag number -> this.add(Float.floatToRawIntBits(number.floatValue()) & 0xFFFFFFFFL);
++                case net.minecraft.nbt.LongTag number -> this.number(number.longValue());
++                case NumericTag number -> this.add(number.intValue() & 0xFFFFFFFFL);
+                 default -> {}
+             }
+         }
+ 
++        private void number(final long value) {
++            this.add(value >>> 32);
++            this.add(value & 0xFFFFFFFFL);
++        }
++
+         private void string(final String string) {
+             final int length = string.length();
+-            long state = length;
+-            for (int i = 0; i < length; ++i) {
+-                state = (state + string.charAt(i)) * P1;
+-                state ^= state >>> 29;
++            this.add(length);
++            int i = 0;
++            for (final int end = length - 2; i < end; i += 3) {
++                this.add((long)string.charAt(i) << 32 | (long)string.charAt(i + 1) << 16 | string.charAt(i + 2));
++            }
++            for (; i < length; ++i) {
++                this.add(string.charAt(i));
+             }
+-            this.add(state);
+         }
+ 
++        // a long does not fit into one number: the low 60 bits are one, and the high 4 bits of up to 15 longs are another one
++
+         private void longs(final long[] values) {
+-            long a = P1, b = P2, c = P3, d = P4;
+-            int i = 0;
+-            for (final int end = values.length & ~3; i < end; i += 4) {
+-                a = round(a, values[i]);
+-                b = round(b, values[i + 1]);
+-                c = round(c, values[i + 2]);
+-                d = round(d, values[i + 3]);
+-            }
+             this.add(values.length);
+-            for (; i < values.length; ++i) {
+-                this.add(values[i]);
++            long first = this.first, second = this.second;
++            for (int i = 0; i < values.length;) {
++                long high = 0L;
++                for (final int end = Math.min(i + 15, values.length); i < end; ++i) {
++                    final long value = values[i];
++                    high = high << 4 | value >>> 60;
++                    first = next(first, FIRST_KEY, value & LOW_BITS);
++                    second = next(second, SECOND_KEY, value & LOW_BITS);
++                }
++                first = next(first, FIRST_KEY, high);
++                second = next(second, SECOND_KEY, high);
+             }
+-            this.addAll(a, b, c, d);
++            this.first = first;
++            this.second = second;
+         }
+ 
+         private void bytes(final byte[] values) {
+-            long a = P1, b = P2, c = P3, d = P4;
+-            int i = 0;
+-            for (final int end = values.length & ~31; i < end; i += 32) {
+-                a = round(a, (long)LONGS.get(values, i));
+-                b = round(b, (long)LONGS.get(values, i + 8));
+-                c = round(c, (long)LONGS.get(values, i + 16));
+-                d = round(d, (long)LONGS.get(values, i + 24));
+-            }
+             this.add(values.length);
+-            for (; i < values.length; ++i) {
+-                this.add(values[i]);
++            long first = this.first, second = this.second;
++            final int longs = values.length >> 3;
++            for (int i = 0; i < longs;) {
++                long high = 0L;
++                for (final int end = Math.min(i + 15, longs); i < end; ++i) {
++                    final long value = (long)LONGS.get(values, i << 3);
++                    high = high << 4 | value >>> 60;
++                    first = next(first, FIRST_KEY, value & LOW_BITS);
++                    second = next(second, SECOND_KEY, value & LOW_BITS);
++                }
++                first = next(first, FIRST_KEY, high);
++                second = next(second, SECOND_KEY, high);
++            }
++            this.first = first;
++            this.second = second;
++            for (int i = longs << 3; i < values.length; ++i) {
++                this.add(values[i] & 0xFFL);
+             }
+-            this.addAll(a, b, c, d);
+-        }
+-
+-        private void addAll(final long a, final long b, final long c, final long d) {
+-            this.add(a);
+-            this.add(b);
+-            this.add(c);
+-            this.add(d);
+         }
+     }
+ }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/storage/ChunkSystemRegionFile.java b/ca/spottedleaf/moonrise/patches/chunk_system/storage/ChunkSystemRegionFile.java
+index 4e46c4fb9b6febca019d09d31234bbbad0089c31..f0ee8012288c3656c7c128a0d6cbb23295343edf 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/storage/ChunkSystemRegionFile.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/storage/ChunkSystemRegionFile.java
+@@ -11,6 +11,11 @@ public interface ChunkSystemRegionFile {
+ 
+     public int moonrise$getRecalculateCount();
+ 
++    // Skip same save start
++    // another number after every recalculation of the header, never used twice in a process. It stays when the file is closed and opened again
++    public long moonrise$getLastRepair();
++    // Skip same save end
++
+     // returns false if the header cannot be recalculated for this regionfile
+     public boolean moonrise$recalculateHeader() throws IOException;
+ 
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFile.java b/net/minecraft/world/level/chunk/storage/RegionFile.java
+index bd4b488cdf7a386bc458fad2ae659b77e60962ad..28520d865d3c5c40789443d1a1f332780d55c775 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFile.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFile.java
+@@ -53,6 +53,18 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+     private static final net.minecraft.nbt.CompoundTag EXTERNAL_STUB_COMPOUND = new net.minecraft.nbt.CompoundTag();
+ 
+     private final java.util.concurrent.atomic.AtomicInteger recalculateCount = new java.util.concurrent.atomic.AtomicInteger();
++    // Skip same save start
++    // The count above starts again when the file is closed and opened again, which happens all the time when more files are in use
++    // than the cache holds. These numbers stay, and are never used twice. Only files that were recalculated have one.
++    private static final java.util.concurrent.atomic.AtomicLong LAST_REPAIR = new java.util.concurrent.atomic.AtomicLong();
++    private static final java.util.concurrent.ConcurrentHashMap<Path, Long> REPAIRS = new java.util.concurrent.ConcurrentHashMap<>();
++    private volatile long lastRepair;
++
++    @Override
++    public final long moonrise$getLastRepair() {
++        return this.lastRepair;
++    }
++    // Skip same save end
+ 
+     private static long roundToSectors(final long bytes) {
+         return (bytes + 4095L) >>> 12;
+@@ -215,6 +227,10 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+ 
+         synchronized (this) {
+             this.recalculateCount.getAndIncrement();
++            // Skip same save start
++            this.lastRepair = LAST_REPAIR.incrementAndGet();
++            REPAIRS.put(this.path.toAbsolutePath().normalize(), this.lastRepair);
++            // Skip same save end
+ 
+             LOGGER.warn("Corrupt regionfile header detected! Attempting to re-calculate header offsets for regionfile {}", this.path.toAbsolutePath(), new Throwable());
+ 
+@@ -438,6 +454,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+     public RegionFile(final RegionStorageInfo info, final Path path, final Path externalFileDir, final RegionFileVersion version, final boolean sync) throws IOException {
+         this.info = info;
+         this.path = path;
++        this.lastRepair = REPAIRS.getOrDefault(path.toAbsolutePath().normalize(), 0L); // Skip same save
+         this.version = version;
+         if (!Files.isDirectory(externalFileDir)) {
+             throw new IllegalArgumentException("Expected directory, got " + externalFileDir.toAbsolutePath());
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+index 7e815fee19ab2c283bf1fdc3d6a530d4101de3de..ac125ad2237f0672caad2ee073c90c260bbf6a9a 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+@@ -142,25 +142,28 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+ 
+         // retrieve the count after reading under the regionfile lock, so that it matches the header the data was read with
+         final int recalculateCount;
++        final long lastRepair; // Skip same save
+         final DataInputStream input;
+         if (regionFile == null) {
+             recalculateCount = 0;
++            lastRepair = 0L; // Skip same save
+             input = null;
+         } else {
+             synchronized (regionFile) {
+                 input = regionFile.getChunkDataInputStream(new ChunkPos(chunkX, chunkZ));
+                 recalculateCount = ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemRegionFile)regionFile).moonrise$getRecalculateCount();
++                lastRepair = ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemRegionFile)regionFile).moonrise$getLastRepair(); // Skip same save
+             }
+         }
+ 
+         if (input == null) {
+             return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData(
+-                ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.NO_DATA, null, null, recalculateCount
++                ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.NO_DATA, null, null, recalculateCount, lastRepair // Skip same save
+             );
+         }
+ 
+         final ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData ret = new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData(
+-            ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA, input, null, recalculateCount
++            ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA, input, null, recalculateCount, lastRepair // Skip same save
+         );
+ 
+         if (!(input instanceof ca.spottedleaf.moonrise.patches.chunk_system.util.stream.ExternalChunkStreamMarker)) {
+@@ -176,7 +179,7 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+         }
+ 
+         return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData(
+-            ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.SYNC_READ, null, syncRead, recalculateCount
++            ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.SYNC_READ, null, syncRead, recalculateCount, lastRepair // Skip same save
+         );
+     }
+ 
