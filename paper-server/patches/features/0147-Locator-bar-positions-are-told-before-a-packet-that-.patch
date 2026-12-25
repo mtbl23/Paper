@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:09:42 -0500
+Subject: [PATCH] Locator bar: positions are told before a packet that has to
+ wait
+
+Positions are sent once, at the end of the tick. If a packet that is not
+ready yet, such as a chunk that asynchronous anti-xray still works on, was
+queued for the receiver earlier in the tick, they waited behind it and the
+receiver saw the old positions until it was ready. Now the receiver is told
+what has happened so far right before such a packet is queued, as if every
+movement had been sent at once.
+
+Nothing changes for packets that are ready. For the others all near sources
+of the receiver are looked at, once per receiver until a source moves again.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 2f4a072dc0c57e6751a938c7a7cc7ddadd3a6e08..782b44918e044be196b473aa88ff525378506d2c 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -422,6 +422,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             && (packet.getExtraPackets() == null || packet.getExtraPackets().isEmpty())))) {
+             this.sendPacket(packet, listener, flush);
+         } else {
++            // waypoint once start - the positions that are sent at the end of the tick must not have to wait for this packet
++            if (!packet.isReady() && io.papermc.paper.util.MCUtil.isMainThread() && this.getPlayer() != null) {
++                this.getPlayer().level().getWaypointManager().tellReceiver(this.getPlayer());
++            }
++            // waypoint once end
+             // Write the packets to the queue, then flush - antixray hooks there already
+             final java.util.List<Packet<?>> extraPackets = InnerUtil.buildExtraPackets(packet);
+             final boolean hasExtraPackets = extraPackets != null && !extraPackets.isEmpty();
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index 0f716271aca2abc6125ad9bcc21c822315c87446..024ca62a8559c47d05340b27498046d59d3aaf55 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -62,6 +62,13 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         }
+     }
+ 
++    /** Has to be called before a packet that is not ready is queued for the player. Server thread only. */
++    public void tellReceiver(final ServerPlayer player) {
++        if (this.pairs != null) {
++            this.pairs.tellReceiver(player);
++        }
++    }
++
+     /** Has to be called in every tick, before the players are flushed. */
+     public void endTick() {
+         if (this.pairs != null) {
+diff --git a/net/minecraft/server/waypoints/WaypointPairs.java b/net/minecraft/server/waypoints/WaypointPairs.java
+index e2b33492ff6a5fe18ddbbeeeda013c77dc31f2bf..4f8923f48d3e6aae2922d81156ad43716d5fc45d 100644
+--- a/net/minecraft/server/waypoints/WaypointPairs.java
++++ b/net/minecraft/server/waypoints/WaypointPairs.java
+@@ -117,6 +117,7 @@ final class WaypointPairs {
+         private boolean mixed; // while moved: some near receivers know something else
+         private Waypoint.@Nullable Icon restartIcon; // while moved: for the links with restart
+         private int mark;
++        private long toldAt; // as a receiver: the movement up to which tellReceiver has told it everything
+ 
+         private Node(final WaypointTransmitter waypoint) {
+             this.waypoint = waypoint;
+@@ -139,6 +140,7 @@ final class WaypointPairs {
+     private final List<Node> movedNodes = new ArrayList<>();
+     private boolean linked; // there are links; not while the locator bar is off
+     private int lastMark;
++    private long movements; // of sources into another block
+     private final ServerWaypointManager manager;
+     private final @Nullable ServerWaypointManager reference; // only for the check
+ 
+@@ -278,6 +280,25 @@ final class WaypointPairs {
+         }
+     }
+ 
++    /**
++     * Before a packet that is not ready is queued for the player. What is told at the end of the tick would have to wait behind it, but what has
++     * happened so far would have been sent by now.
++     */
++    void tellReceiver(final ServerPlayer player) {
++        final Node node = this.nodes.get(player);
++        if (node == null || node.toldAt == this.movements) {
++            return;
++        }
++        node.toldAt = this.movements;
++        for (int i = 0; i < node.inNear.size; i++) {
++            final Link link = node.inNear.links[i];
++            if (link.source.moved) {
++                tell(link);
++                link.source.mixed = true; // this one has to be told again even if the source goes back to where the others know it
++            }
++        }
++    }
++
+     /** Before the players are flushed at the end of the tick. */
+     void endTick() {
+         // Changes from other threads count as made now
+@@ -395,6 +416,7 @@ final class WaypointPairs {
+         if (distance == 0) {
+             return;
+         }
++        ++this.movements;
+         if (!node.moved) {
+             node.moved = true;
+             node.toldPosition = previous;
