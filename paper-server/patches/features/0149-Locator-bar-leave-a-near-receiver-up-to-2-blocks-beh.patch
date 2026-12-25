@@ -1,0 +1,688 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:53:55 -0500
+Subject: [PATCH] Locator bar: leave a near receiver up to 2 blocks behind
+
+Every block that a player walks was told to everybody near it. The client
+draws the dot of a player whose entity it has at that entity, as long as it
+is within 3 blocks (manhattan) of the place it was told, so most of these
+updates change nothing on the screen.
+
+A receiver now keeps the place it has while all of this holds: it tracks the
+entity of the source; the place is at most 2 blocks from the source, and at
+most 3 from everywhere the source was for its entity tracker in the last 6
+ticks, which is where the interpolation of the client can have it; the source
+rides nothing, and did not in these 6 ticks; the icon has the default style;
+and the two are within 64 blocks,
+looked at again when the receiver got 16 blocks further, so the dot stays
+below the 128 blocks where its size changes first. The exact place is
+sent before the entity is taken from the client, before a packet that is not
+ready is queued for the receiver, and before the pair stops being near for
+any other reason.
+
+A pair is still only visited when the source gets to another block. Besides
+that, a source with receivers that are behind is looked at once per tick
+without its pairs.
+
+NOT EXACT, but it looks the same: the client sorts the dots by the distance
+to the place it was told, so where dots overlap and are about equally far
+away, another one can be on top.
+
+Needs opt.waypointOnce. -Dopt.waypointLazy.off=true tells every block again,
+.check=true compares the place that every client has, and tests the
+conditions at every point between the last positions, once per tick.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 8ab3e10304bcd2daa700f738733fbd84d9f1e7b0..967c3054f1c4a4b29d0725b91fe5df204f3afbde 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1354,6 +1354,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         private final Entity entity;
+         private final int range;
+         private SectionPos lastSectionPos;
++        public boolean pairingRefused; // waypoint lazy - a plugin kept the entity from a player that is in seenBy
+         public final Set<ServerPlayerConnection> seenBy = new ViewerSet(ChunkMap.this.crowdViewers); // Paper - Perf: optimise map impl // crowd viewers
+         private final boolean plainBroadcast; // crowd viewers
+ 
+@@ -1763,6 +1764,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+                         ChunkMap.this.level.debugSynchronizers().startTrackingEntity(player, this.entity);
+                         }
++                        else this.pairingRefused = true; // waypoint lazy
+                         // Paper end - entity tracking events
+                         this.serverEntity.onPlayerAdd(); // Paper - fix desync when a player is added to the tracker
+                     }
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 1aa0f769d831edfb3023dbb8abd1d4e50702ed29..2c4096664cc642343a5221b890732356b370d264 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -151,6 +151,7 @@ public class ServerEntity {
+ 
+         Vec3 currentPosition = this.entity.trackingPosition();
+         this.interpolationTracker.updateTracking(currentPosition);
++        if (this.entity instanceof ServerPlayer player) player.waypointTrail.add(currentPosition); // waypoint lazy
+         if (this.entity.syncPosition) {
+             this.tickCount = this.updateInterval.nextInterval(this.tickCount);
+             this.entity.syncPosition = false;
+@@ -346,6 +347,7 @@ public class ServerEntity {
+ 
+     public void removePairing(final ServerPlayer player) {
+         this.entity.stopSeenByPlayer(player);
++        if (this.entity instanceof ServerPlayer source) this.level.getWaypointManager().beforeUntracked(source, player); // waypoint lazy
+         player.connection.send(new ClientboundRemoveEntitiesPacket(this.entity.getId()));
+     }
+ 
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 96d76389aaadb77bf0d62436258824897db028c5..e9e3780ee4e01a50f46a4d60d90c9fc63d0ecfc3 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -509,6 +509,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     /** Such a change came from another thread; see WaypointPairs#endTick. A plugin that hides a player there gets an exception, but only after the change. */
+     public volatile boolean waypointTraitsMissed;
++    public final net.minecraft.server.waypoints.WaypointTrail waypointTrail = new net.minecraft.server.waypoints.WaypointTrail(); // waypoint lazy
+     // waypoint once end
+ 
+     @Override
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index b4c8d5f24997245cb9277ebc9d4e166b3c03fb0d..e8c13c157495b222f52900917eb705b77671a779 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -69,6 +69,15 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         }
+     }
+ 
++    // waypoint lazy start
++    /** Has to be called before a client is told to remove the entity of a player. */
++    public void beforeUntracked(final ServerPlayer source, final ServerPlayer receiver) {
++        if (this.pairs != null) {
++            this.pairs.beforeUntracked(source, receiver);
++        }
++    }
++    // waypoint lazy end
++
+     /** Has to be called in every tick, before the players are flushed. */
+     public void endTick() {
+         if (this.pairs != null) {
+diff --git a/net/minecraft/server/waypoints/WaypointPairs.java b/net/minecraft/server/waypoints/WaypointPairs.java
+index 00108f9dd32394c9268eeaf3b85ecd55f7ad91d1..cd24cba2d04b7c92a55c14ce3452a13c67679d0a 100644
+--- a/net/minecraft/server/waypoints/WaypointPairs.java
++++ b/net/minecraft/server/waypoints/WaypointPairs.java
+@@ -31,6 +31,9 @@ import org.jspecify.annotations.Nullable;
+  * All other pairs (chunk positions, directions, no connection, special cases) depend on every single movement of both sides and are looked at
+  * whenever one of the two moves, as before.
+  * <p>
++ * With LAZY, a near receiver may be behind: it has a place up to 2 blocks from where the source is. The client draws the dot at the entity itself as long
++ * as that is within 3 blocks of the place it was told, so it draws the same; see mayWait. Any pair that stops being near is up to date first.
++ * <p>
+  * What makes a player a special case can change without a movement. Everything that changes it calls traitsChanged, which first tells what is
+  * still to be told and then takes the pairs of the player out of the near ones.
+  */
+@@ -38,6 +41,17 @@ final class WaypointPairs {
+     static final boolean ENABLED = !Boolean.getBoolean("opt.waypointOnce.off");
+     static final boolean CHECK = Boolean.getBoolean("opt.waypointOnce.check");
+ 
++    // waypoint lazy start
++    static final boolean LAZY = !Boolean.getBoolean("opt.waypointLazy.off");
++    static final boolean LAZY_CHECK = Boolean.getBoolean("opt.waypointLazy.check");
++    private static final int MAX_BEHIND = 2; // blocks between what a receiver has and where the source is, manhattan
++    private static final int CLIENT_LIMIT = 3; // TrackedWaypoint.Vec3iWaypoint#position: further away from the entity than this, the client uses the place itself
++    // The client picks the size of the dot by the distance to the place it was told; the first change is at 128 blocks. A pair waits only within WAIT_RANGE,
++    // and is looked at again when the receiver is RECHECK_DISTANCE away from where it was; so it is never further apart than 64 + 2 * 16, and 2 for the place.
++    private static final double WAIT_RANGE = 64.0;
++    private static final double RECHECK_DISTANCE = 16.0;
++    // waypoint lazy end
++
+     // Within these bounds two players are never further apart than the default ranges
+     private static final double DEFAULT_RANGE = 6.0E7;
+     private static final double MAX_HORIZONTAL = 1.5E7;
+@@ -52,6 +66,7 @@ final class WaypointPairs {
+         private boolean restart; // near, and the source got further than one block at once since the receiver was told
+         private int outIndex = -1; // in the list of the source, -1: in no list
+         private int inIndex = -1; // in the list of the receiver
++        private boolean behind; // waypoint lazy - near, and the receiver has another place than the current one
+ 
+         private Link(final Node source, final Node receiver) {
+             this.source = source;
+@@ -118,6 +133,12 @@ final class WaypointPairs {
+         private Waypoint.@Nullable Icon restartIcon; // while moved: for the links with restart
+         private int mark;
+         private long toldAt; // as a receiver: the movement up to which tellReceiver has told it everything
++        // waypoint lazy start
++        private int outBehind; // links in outNear that are behind
++        private int inBehind; // links in inNear that are behind
++        private net.minecraft.world.phys.@Nullable Vec3 lookedFrom; // as a receiver with links that are behind: where it was when all of them were looked at, or the first one appeared
++        private boolean mayWait; // as a source, whether any receiver may wait; only valid while its receivers are told
++        // waypoint lazy end
+ 
+         private Node(final WaypointTransmitter waypoint) {
+             this.waypoint = waypoint;
+@@ -287,6 +308,7 @@ final class WaypointPairs {
+     void tellReceiver(final ServerPlayer player) {
+         final Node node = this.nodes.get(player);
+         if (node == null || node.toldAt == this.movements) {
++            if (LAZY_CHECK && node != null) this.checkTold(node); // waypoint lazy
+             return;
+         }
+         node.toldAt = this.movements;
+@@ -296,7 +318,9 @@ final class WaypointPairs {
+                 tell(link);
+                 link.source.mixed = true; // this one has to be told again even if the source goes back to where the others know it
+             }
++            catchUp(link); // waypoint lazy - nobody can say what the client will show while the packet waits, so it is not left behind
+         }
++        if (LAZY_CHECK) this.checkTold(node); // waypoint lazy
+     }
+ 
+     /** Before the players are flushed at the end of the tick. */
+@@ -314,6 +338,7 @@ final class WaypointPairs {
+             this.tellNearReceivers(node);
+         }
+         this.movedNodes.clear();
++        if (LAZY) this.lookAtWaiting(); // waypoint lazy
+ 
+         // Whoever became a special case without telling is treated as one from here on
+         for (int i = 0; i < this.receivers.size(); i++) {
+@@ -327,6 +352,7 @@ final class WaypointPairs {
+         }
+ 
+         if (CHECK) this.compare();
++        if (LAZY_CHECK) this.checkWaiting(); // waypoint lazy
+     }
+ 
+     private void handleMissed(final Node node) {
+@@ -447,6 +473,7 @@ final class WaypointPairs {
+         }
+         // A player that is back where the tick started has nothing to tell; gravity on the server does this to standing players in every tick
+         if (node.mixed || node.restartIcon != null || !node.position.equals(node.toldPosition)) {
++            if (LAZY) this.prepareWaiting(node); // waypoint lazy
+             final Links near = node.outNear;
+             for (int i = 0; i < near.size; i++) {
+                 tell(near.links[i]);
+@@ -461,17 +488,132 @@ final class WaypointPairs {
+     private static void tell(final Link link) {
+         final Node source = link.source;
+         if (source.moved) {
+-            ((WaypointTransmitter.EntityBlockConnection)link.connection).moveTo(source.position, link.restart ? source.restartIcon : null);
++            // waypoint lazy start
++            final WaypointTransmitter.EntityBlockConnection connection = (WaypointTransmitter.EntityBlockConnection)link.connection;
++            connection.moveTo(source.position, link.restart ? source.restartIcon : null);
+             link.restart = false;
++            tellPlace(link, connection);
++            // waypoint lazy end
++        }
++    }
++
++    // waypoint lazy start
++    private static void tellPlace(final Link link, final WaypointTransmitter.EntityBlockConnection connection) {
++        if (!connection.isBehind()) {
++            setBehind(link, false);
++        } else if (LAZY && mayWait(link, connection)) {
++            setBehind(link, true);
++        } else {
++            connection.catchUp();
++            setBehind(link, false);
++        }
++    }
++
++    private static void setBehind(final Link link, final boolean behind) {
++        if (link.behind != behind) {
++            link.behind = behind;
++            link.source.outBehind += behind ? 1 : -1;
++            link.receiver.inBehind += behind ? 1 : -1;
++            if (behind && link.receiver.inBehind == 1) {
++                link.receiver.lookedFrom = link.receiver.player.position();
++            }
++        }
++    }
++
++    /** What is the same for all receivers of a source; before they are told. True if one that may wait so far may have to be told now. */
++    private boolean prepareWaiting(final Node source) {
++        final ServerPlayer player = source.player;
++        final boolean further = player != null && player.waypointTrail.spread(player.position());
++        // Where a passenger is depends on its vehicle, which goes its own way on the client
++        final boolean mayWait = player != null && !player.isPassenger() && player.waypointTrail.isComplete();
++        final boolean changed = further || !mayWait;
++        source.mayWait = mayWait;
++        return changed;
++    }
++
++    /**
++     * Whether the client draws the same with the place it has as with the current one: it has the entity and will have it within 3 blocks of that place,
++     * whichever of the last positions it shows, and it is too near for another size of the dot. Only the order of drawing can differ, which goes by
++     * the distance to the place.
++     */
++    private static boolean mayWait(final Link link, final WaypointTransmitter.EntityBlockConnection connection) {
++        final Node source = link.source;
++        if (!source.mayWait) {
++            return false;
+         }
++        final BlockPos sent = connection.sentPosition();
++        final ServerPlayer player = source.player;
++        final ServerPlayer receiver = link.receiver.player;
++        return sent.distManhattan(source.position) <= MAX_BEHIND
++            && player.waypointTrail.distanceManhattan(sent) <= CLIENT_LIMIT
++            && connection.hasDefaultStyle() // others may change with the distance at any place
++            && player.distanceToSqr(receiver) <= WAIT_RANGE * WAIT_RANGE
++            && isTracked(player, receiver);
+     }
+ 
++    private static boolean isTracked(final ServerPlayer source, final ServerPlayer receiver) {
++        final net.minecraft.server.level.ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)source).moonrise$getTrackedEntity();
++        return tracker != null && !tracker.pairingRefused && tracker.seenBy.contains(receiver.connection);
++    }
++
++    /** Looks at those that are behind again when something else than a new block of the source may have changed the answer. */
++    private void lookAtWaiting() {
++        for (int i = 0; i < this.sources.size(); i++) {
++            final Node source = this.sources.get(i);
++            if (source.outBehind != 0 && this.prepareWaiting(source)) {
++                lookAtWaiting(source.outNear);
++            }
++        }
++        for (int i = 0; i < this.receivers.size(); i++) {
++            final Node receiver = this.receivers.get(i);
++            if (receiver.inBehind != 0 && receiver.player.distanceToSqr(receiver.lookedFrom) > RECHECK_DISTANCE * RECHECK_DISTANCE) {
++                receiver.lookedFrom = receiver.player.position();
++                lookAtWaiting(receiver.inNear); // all of these sources are prepared
++            }
++        }
++    }
++
++    private static void lookAtWaiting(final Links near) {
++        for (int i = 0; i < near.size; i++) {
++            final Link link = near.links[i];
++            if (link.behind) {
++                tellPlace(link, (WaypointTransmitter.EntityBlockConnection)link.connection);
++            }
++        }
++    }
++
++    private static void catchUp(final Link link) {
++        if (link.behind) {
++            ((WaypointTransmitter.EntityBlockConnection)link.connection).catchUp();
++            setBehind(link, false);
++        }
++    }
++
++    /** The receiver is about to lose the entity of the source. */
++    void beforeUntracked(final ServerPlayer sourcePlayer, final ServerPlayer receiverPlayer) {
++        final Node source = this.nodes.get(sourcePlayer);
++        final Node receiver = source == null || source.outBehind == 0 ? null : this.nodes.get(receiverPlayer);
++        if (receiver == null || receiver.inBehind == 0) {
++            return;
++        }
++        final Links near = source.outNear.size <= receiver.inNear.size ? source.outNear : receiver.inNear;
++        for (int i = 0; i < near.size; i++) {
++            final Link link = near.links[i];
++            if (link.source == source && link.receiver == receiver) {
++                catchUp(link);
++                return;
++            }
++        }
++    }
++    // waypoint lazy end
++
+     // ---- all pairs
+ 
+     /** What ServerWaypointManager#createConnection does, and ServerWaypointManager#updateConnection when the connection is broken. */
+     private void connect(final Link link, final boolean afterPrevious) { // waypoint slim - whether the client has the previous connection for certain
+         final WaypointTransmitter.Connection connection = link.source.waypoint.makeWaypointConnectionWith(link.receiver.player).orElse(null);
+         final WaypointTransmitter.Connection previous = link.connection;
++        setBehind(link, false); // waypoint lazy - the new one is told in any case
+         link.connection = connection;
+         link.restart = false;
+         if (connection != null) {
+@@ -509,6 +651,11 @@ final class WaypointPairs {
+             this.connect(link, true);
+         } else {
+             link.connection.update();
++            // waypoint lazy start
++            if (link.behind && !((WaypointTransmitter.EntityBlockConnection)link.connection).isBehind()) {
++                setBehind(link, false);
++            }
++            // waypoint lazy end
+         }
+         this.sort(link);
+     }
+@@ -533,6 +680,7 @@ final class WaypointPairs {
+     }
+ 
+     private void setNear(final Link link, final boolean near) {
++        if (!near) catchUp(link); // waypoint lazy
+         if (link.outIndex >= 0) {
+             this.unlink(link);
+         }
+@@ -553,6 +701,7 @@ final class WaypointPairs {
+     private void disconnectAll(final Links links) {
+         for (int i = links.size - 1; i >= 0; i--) {
+             final Link link = links.links[i];
++            setBehind(link, false); // waypoint lazy
+             if (link.connection != null) {
+                 link.connection.disconnect();
+                 link.connection = null;
+@@ -674,4 +823,89 @@ final class WaypointPairs {
+             OptCheck.fail("waypointOnce", connections + " connections instead of " + this.reference.connectionCount());
+         }
+     }
++
++    // waypoint lazy start
++    /** Whoever has to wait for a packet knows where all near sources are. */
++    private void checkTold(final Node receiver) {
++        for (int i = 0; i < receiver.inNear.size; i++) {
++            final Link link = receiver.inNear.links[i];
++            final WaypointTransmitter.EntityBlockConnection connection = (WaypointTransmitter.EntityBlockConnection)link.connection;
++            OptCheck.count("waypointLazy before a packet that waits");
++            if (link.behind || connection.isBehind() || !connection.sentPosition().equals(link.source.position)) {
++                OptCheck.fail("waypointLazy", receiver.player + " waits with " + connection.sentPosition() + " of " + link.source.player + " instead of " + link.source.position);
++            }
++            connection.checkSent();
++        }
++    }
++
++    /** Every place that the client may have the source at, and all other conditions, without any of the shortcuts. */
++    private void checkWaiting() {
++        for (final Node source : this.nodes.values()) {
++            int out = 0;
++            for (final Link link : linksOf(source.outNear, source.outRest)) {
++                if (!(link.connection instanceof WaypointTransmitter.EntityBlockConnection connection)) {
++                    if (link.behind) OptCheck.fail("waypointLazy", "behind without a block position");
++                    continue;
++                }
++                connection.checkSent();
++                if (link.behind != connection.isBehind()) {
++                    OptCheck.fail("waypointLazy", source.waypoint + " for " + link.receiver.player + " behind: " + connection.isBehind() + " instead of " + link.behind);
++                }
++                OptCheck.count(link.behind ? "waypointLazy behind" : "waypointLazy exact");
++                if (link.behind) {
++                    out++;
++                    this.checkBehind(link, connection);
++                }
++            }
++            int in = 0;
++            for (final Link link : linksOf(source.inNear, source.inRest)) {
++                in += link.behind ? 1 : 0;
++            }
++            if (out != source.outBehind || in != source.inBehind) {
++                OptCheck.fail("waypointLazy", source.waypoint + ": " + out + " and " + in + " behind instead of " + source.outBehind + " and " + source.inBehind);
++            }
++        }
++    }
++
++    private void checkBehind(final Link link, final WaypointTransmitter.EntityBlockConnection connection) {
++        final BlockPos sent = connection.sentPosition();
++        final ServerPlayer source = link.source.player;
++        final ServerPlayer receiver = link.receiver.player;
++        String wrong = null;
++        if (!link.near || source.isPassenger() || receiver.isSpectator() || receiver.isPassenger()) {
++            wrong = "a special case";
++        }
++        if (!connection.hasDefaultStyle()) {
++            wrong = "a style that may change nearer";
++        }
++        boolean seen = false;
++        for (final var viewer : source.moonrise$getTrackedEntity() == null ? Set.<net.minecraft.server.network.ServerPlayerConnection>of() : source.moonrise$getTrackedEntity().seenBy) {
++            seen |= viewer == receiver.connection;
++        }
++        if (!seen) {
++            wrong = "the entity is not there";
++        }
++        final net.minecraft.world.phys.Vec3 place = net.minecraft.world.phys.Vec3.atCenterOf(sent);
++        if (Math.sqrt(receiver.distanceToSqr(place)) > 100.0 || Math.sqrt(receiver.distanceToSqr(source)) > 100.0) {
++            wrong = "too far away";
++        }
++        if (sent.distManhattan(source.blockPosition()) > MAX_BEHIND) {
++            wrong = "too far behind";
++        }
++        // every 16th of the way between the last positions, the current one included
++        net.minecraft.world.phys.Vec3 from = source.position();
++        for (int i = 0; i < source.waypointTrail.count(); i++) {
++            final net.minecraft.world.phys.Vec3 to = source.waypointTrail.last(i);
++            for (int step = 0; step <= 16; step++) {
++                if (BlockPos.containing(from.lerp(to, step / 16.0)).distManhattan(sent) > CLIENT_LIMIT) {
++                    wrong = "further away than the client allows, " + i + " positions ago";
++                }
++            }
++            from = to;
++        }
++        if (wrong != null) {
++            OptCheck.fail("waypointLazy", receiver + " has " + sent + " of " + source + ": " + wrong);
++        }
++    }
++    // waypoint lazy end
+ }
+diff --git a/net/minecraft/server/waypoints/WaypointTrail.java b/net/minecraft/server/waypoints/WaypointTrail.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e9a59199638670775daa590b2214906bdc2986e
+--- /dev/null
++++ b/net/minecraft/server/waypoints/WaypointTrail.java
+@@ -0,0 +1,85 @@
++package net.minecraft.server.waypoints;
++
++import net.minecraft.core.BlockPos;
++import net.minecraft.util.Mth;
++import net.minecraft.world.phys.Vec3;
++
++/**
++ * Where a player may be for the clients that see it: between the positions that its entity tracker looked at in the last ticks. The tracker sends one
++ * position every 2 ticks and the client takes 2 more ticks to get there, so the client is on the way between two of the last 5; one more to spare.
++ */
++public final class WaypointTrail {
++    static final int LENGTH = 6;
++    private static final double MARGIN = 0.01; // a position is sent in steps of 1/4096, and not at all if it is less than 0.0028 away from the last one
++
++    private final double[] positions = new double[3 * LENGTH];
++    private int count;
++    private int next;
++
++    /** The blocks between which the client has the player, as set by spread. */
++    int minX, minY, minZ, maxX, maxY, maxZ;
++
++    /** Has to be called whenever the entity tracker of the player has read its position. */
++    public void add(final Vec3 position) {
++        final int at = this.next;
++        this.positions[at] = position.x;
++        this.positions[at + 1] = position.y;
++        this.positions[at + 2] = position.z;
++        this.next = at + 3 == this.positions.length ? 0 : at + 3;
++        if (this.count < LENGTH) {
++            this.count++;
++        }
++    }
++
++    /** The clients had the player somewhere else until now: at its vehicle. Nobody may rely on the positions before there are enough new ones. */
++    public void restart() {
++        this.count = 0;
++        this.next = 0;
++    }
++
++    boolean isComplete() {
++        return this.count == LENGTH;
++    }
++
++    /** Reads the last positions and the current one; true if the blocks reach further than before anywhere. */
++    boolean spread(final Vec3 current) {
++        double minX = current.x, minY = current.y, minZ = current.z, maxX = minX, maxY = minY, maxZ = minZ;
++        for (int i = 0, end = this.count * 3; i < end; i += 3) {
++            minX = Math.min(minX, this.positions[i]);
++            maxX = Math.max(maxX, this.positions[i]);
++            minY = Math.min(minY, this.positions[i + 1]);
++            maxY = Math.max(maxY, this.positions[i + 1]);
++            minZ = Math.min(minZ, this.positions[i + 2]);
++            maxZ = Math.max(maxZ, this.positions[i + 2]);
++        }
++        final int x0 = Mth.floor(minX - MARGIN), y0 = Mth.floor(minY - MARGIN), z0 = Mth.floor(minZ - MARGIN);
++        final int x1 = Mth.floor(maxX + MARGIN), y1 = Mth.floor(maxY + MARGIN), z1 = Mth.floor(maxZ + MARGIN);
++        final boolean further = x0 < this.minX || y0 < this.minY || z0 < this.minZ || x1 > this.maxX || y1 > this.maxY || z1 > this.maxZ;
++        this.minX = x0;
++        this.minY = y0;
++        this.minZ = z0;
++        this.maxX = x1;
++        this.maxY = y1;
++        this.maxZ = z1;
++        return further;
++    }
++
++    /** Nowhere there is the player more than this many blocks (manhattan) away from the position. */
++    int distanceManhattan(final BlockPos position) {
++        return Math.max(Math.abs(this.minX - position.getX()), Math.abs(this.maxX - position.getX()))
++            + Math.max(Math.abs(this.minY - position.getY()), Math.abs(this.maxY - position.getY()))
++            + Math.max(Math.abs(this.minZ - position.getZ()), Math.abs(this.maxZ - position.getZ()));
++    }
++
++    // ---- for the check
++
++    int count() {
++        return this.count;
++    }
++
++    /** The i-th last position. */
++    Vec3 last(final int i) {
++        final int at = Math.floorMod(this.next - 3 * (i + 1), this.positions.length);
++        return new Vec3(this.positions[at], this.positions[at + 1], this.positions[at + 2]);
++    }
++}
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 6be53938cbb09227114ccfccb1d059edb18db97e..ab871fbc8d5fdee1e0b1d36849206f6ef807126a 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -3600,6 +3600,7 @@ public abstract class Entity
+             this.setPose(Pose.STANDING);
+             this.vehicle = entityToRide;
+             if (this instanceof ServerPlayer player) player.waypointTraitsChanged(); // waypoint once
++            if (this instanceof ServerPlayer player) player.waypointTrail.restart(); // waypoint lazy
+             this.vehicle.addPassenger(this);
+             if (sendEventAndTriggers) {
+                 this.level().gameEvent(this, GameEvent.ENTITY_MOUNT, this.vehicle.position);
+@@ -3642,6 +3643,7 @@ public abstract class Entity
+             this.vehicle = null;
+             if (this instanceof ServerPlayer player) player.waypointTraitsChanged(); // waypoint once
+             if (!oldVehicle.removePassenger(this, suppressCancellation)) this.vehicle = oldVehicle; // CraftBukkit // Paper - Force entity dismount during teleportation
++            if (this instanceof ServerPlayer player) player.waypointTrail.restart(); // waypoint lazy
+             if (this instanceof ServerPlayer player) player.waypointTraitsChanged(); // waypoint once - an event may have moved the player, or kept the vehicle
+             Entity.RemovalReason removalReason = this.getRemovalReason();
+             if (removalReason == null || removalReason.shouldDestroy()) {
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 50cf2ad708108a7523a2f50b297f82aed70e94a5..f411a3ff9107cb25ad1a6ba98f0983ed1d8ecf63 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -244,12 +244,14 @@ public interface WaypointTransmitter extends Waypoint {
+         private Waypoint.@org.jspecify.annotations.Nullable Icon sentIcon; // waypoint slim - what the receiver has, whatever happens to the icon later; never written to
+         private final ServerPlayer receiver;
+         private BlockPos lastPosition;
++        private BlockPos sentPosition; // waypoint lazy - what the receiver has; only a near pair can be behind, see WaypointPairs
+ 
+         public EntityBlockConnection(final LivingEntity source, final Waypoint.Icon icon, final ServerPlayer receiver) {
+             this.source = source;
+             this.receiver = receiver;
+             this.icon = icon;
+             this.lastPosition = source.blockPosition();
++            this.sentPosition = this.lastPosition; // waypoint lazy
+         }
+ 
+         @Override
+@@ -258,6 +260,7 @@ public interface WaypointTransmitter extends Waypoint {
+             final ClientboundTrackedWaypointPacket packet = packet(true, this.source, this.icon, this.lastPosition);
+             this.sentIcon = LastPacket.ENABLED ? packet.waypoint().icon() : this.icon.copy();
+             send(this.receiver, packet);
++            this.sentPosition = this.lastPosition; // waypoint lazy
+             this.connected();
+         }
+ 
+@@ -266,13 +269,14 @@ public interface WaypointTransmitter extends Waypoint {
+         private void connected() {
+             if (WaypointMirror.ENABLED) {
+                 this.expectedIcon = this.icon.copy();
+-                this.check();
++                this.checkSent();
+             }
+         }
+ 
+-        private void check() {
++        /** Only does something in the check modes: the receiver has what this connection says that it has. */
++        public void checkSent() {
+             if (WaypointMirror.ENABLED && !(Check.ENABLED && Check.silent)) {
+-                WaypointMirror.expect("waypointSlim", this.receiver, this.source, this.expectedIcon, this.lastPosition);
++                WaypointMirror.expect("waypointSlim", this.receiver, this.source, this.expectedIcon, this.sentPosition); // waypoint lazy - and WaypointPairs looks at those that are behind
+             }
+         }
+ 
+@@ -280,10 +284,11 @@ public interface WaypointTransmitter extends Waypoint {
+         public void connectAfter(final @org.jspecify.annotations.Nullable Connection previous) {
+             if (SLIM && previous instanceof EntityBlockConnection block && block.source == this.source && block.receiver == this.receiver && block.sentIcon.sameAs(this.icon)) {
+                 this.sentIcon = block.sentIcon;
+-                if (!this.lastPosition.equals(block.lastPosition)) {
+-                    send(this.receiver, packet(false, this.source, this.icon, this.lastPosition));
+-                }
++                // waypoint lazy start
++                this.sentPosition = block.sentPosition;
+                 this.connected();
++                this.catchUp();
++                // waypoint lazy end
+             } else {
+                 this.connect();
+             }
+@@ -301,32 +306,56 @@ public interface WaypointTransmitter extends Waypoint {
+             if (currentPosition.distManhattan(this.lastPosition) > 0) {
+                 send(this.receiver, packet(false, this.source, this.icon, currentPosition));
+                 this.lastPosition = currentPosition;
+-                this.check(); // waypoint slim
++                this.sentPosition = currentPosition; // waypoint lazy
++                this.checkSent(); // waypoint slim
+             }
+         }
+ 
+         // waypoint once start
+         /** The source got here by steps that would not have broken this connection or, with an icon, by one that would have made the same kind again. */
++        // waypoint lazy - tells a new icon only, a new position waits for catchUp
+         public void moveTo(final BlockPos position, final Waypoint.@org.jspecify.annotations.Nullable Icon newIcon) {
+             if (newIcon != null) {
+                 // waypoint slim start
+                 this.icon = newIcon;
+                 if (SLIM && this.sentIcon.sameAs(newIcon)) {
+-                    this.moveTo(position, null);
+-                    this.connected();
++                    this.lastPosition = position; // waypoint lazy
++                    if (WaypointMirror.ENABLED) this.expectedIcon = newIcon.copy();
+                     return;
+                 }
+                 // waypoint slim end
+                 this.lastPosition = position;
+                 this.connect();
+-            } else if (!position.equals(this.lastPosition)) {
+-                this.lastPosition = position;
+-                send(this.receiver, packet(false, this.source, this.icon, position));
+-                this.check(); // waypoint slim
++            } else {
++                this.lastPosition = position; // waypoint lazy
+             }
+         }
+         // waypoint once end
+ 
++        // waypoint lazy start
++        public BlockPos sentPosition() {
++            return this.sentPosition;
++        }
++
++        public boolean isBehind() {
++            return !this.sentPosition.equals(this.lastPosition);
++        }
++
++        public boolean hasDefaultStyle() {
++            return this.sentIcon.style == net.minecraft.world.waypoints.WaypointStyleAssets.DEFAULT;
++        }
++
++        /** Tells the receiver where the source is, if it does not have that already. */
++        public void catchUp() {
++            if (this.isBehind()) {
++                send(this.receiver, packet(false, this.source, this.icon, this.lastPosition));
++                this.sentPosition = this.lastPosition;
++                this.checkSent(); // waypoint slim
++            }
++        }
++
++        // waypoint lazy end
++
+         @Override
+         public int distanceManhattan() {
+             return this.lastPosition.distManhattan(this.source.blockPosition());
