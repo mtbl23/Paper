@@ -772,6 +772,7 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
             }
 
             this.getHandle().visibleByDefault = visible;
+            if (this.getHandle() instanceof net.minecraft.server.level.ServerPlayer player) player.waypointTraitsChanged(); // waypoint once
         }
     }
 

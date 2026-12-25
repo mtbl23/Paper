@@ -1873,6 +1873,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
         invertedPlugins = new HashSet<>();
         invertedPlugins.add(CraftPlayer.getPluginWeakReference(plugin));
         this.invertedVisibilityEntities.put(entity.getUniqueId(), invertedPlugins);
+        this.getHandle().waypointTraitsChanged(); // waypoint once
 
         return true;
     }
@@ -1910,6 +1911,8 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
 
         if (this.invertedVisibilityEntities.remove(entity.getUniqueId()) == null) {
             this.untrackAndHideEntity(entity);
+        } else {
+            this.getHandle().waypointTraitsChanged(); // waypoint once
         }
     }
 
@@ -1954,6 +1957,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
             return false; // Some other plugins still want the entity inverted
         }
         this.invertedVisibilityEntities.remove(entity.getUniqueId());
+        this.getHandle().waypointTraitsChanged(); // waypoint once
 
         return true;
     }
@@ -2026,6 +2030,8 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
 
         if (this.invertedVisibilityEntities.remove(entity.getUniqueId()) == null) {
             this.trackAndShowEntity(entity);
+        } else {
+            this.getHandle().waypointTraitsChanged(); // waypoint once
         }
     }
     // Paper start
@@ -2058,7 +2064,9 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
     // Paper end
 
     public void onEntityRemove(Entity entity) {
-        this.invertedVisibilityEntities.remove(entity.getUUID());
+        if (this.invertedVisibilityEntities.remove(entity.getUUID()) != null) {
+            this.getHandle().waypointTraitsChanged(); // waypoint once
+        }
     }
 
     @Override
