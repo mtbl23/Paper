@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:08:05 -0500
+Subject: [PATCH] Entity tracker: a packet that has to wait is not overtaken by
+ the log
+
+A connection that queues a packet, such as a chunk that is not ready yet,
+while it takes part in the packet log now tells the log. The next packet
+for the crowd takes such players out first: what was logged before goes
+into their batch, ahead of the queue, and the rest is sent to them
+directly, behind the queue, until the players are read again. A player
+whose queue filled after the players were read does not take part at all.
+
+It costs one field read per packet for the crowd when nothing waits.
+-Dopt.crowdLog.check=true also reports a logged packet that would overtake
+one the server thread had to queue.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index dc0829d208830addd49616a7cf648c37b98e28eb..2f4a072dc0c57e6751a938c7a7cc7ddadd3a6e08 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -426,7 +426,9 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             final java.util.List<Packet<?>> extraPackets = InnerUtil.buildExtraPackets(packet);
+             final boolean hasExtraPackets = extraPackets != null && !extraPackets.isEmpty();
+             if (!hasExtraPackets) {
+-                this.pendingActions.add(new PacketSendAction(packet, listener, flush));
++                final PacketSendAction action = new PacketSendAction(packet, listener, flush); // packet log - for the check
++                this.pendingActions.add(action);
++                this.tellLog(action); // packet log
+             } else {
+                 final java.util.List<PacketSendAction> actions = new java.util.ArrayList<>(1 + extraPackets.size());
+                 actions.add(new PacketSendAction(packet, null, false)); // Delay the future listener until the end of the extra packets
+@@ -438,6 +440,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                 }
+ 
+                 this.pendingActions.addAll(actions);
++                this.tellLog(actions.getLast()); // packet log
+             }
+ 
+             this.flushQueue();
+@@ -474,6 +477,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             this.channel.eventLoop().execute(task);
+         } else {
+             this.pendingActions.add(new WrappedConsumer(connection -> connection.channel.eventLoop().execute(task)));
++            this.tellLog(null); // packet log
+             this.flushQueue();
+         }
+     }
+@@ -556,18 +560,39 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     private final java.util.concurrent.atomic.AtomicInteger loggedPackets = new java.util.concurrent.atomic.AtomicInteger(); // sent, not in sentPackets yet
+     private java.util.@Nullable ArrayList<Packet<?>> expectedPackets; // under batchLock, only with opt.crowdLog.check
+     private java.util.@Nullable ArrayList<Integer> expectedIndices;
++    private @Nullable PacketSendAction lastQueued; // server thread only, only with opt.crowdLog.check: the last one it had to queue
+ 
+     /** True if #send without a listener or a flush would only add to the batch. Server thread only. */
+     public boolean canUsePacketLog() {
+         return batchOpen && (this.getClass() == Connection.class || this.getClass() == RateKickingConnection.class) && this.isConnected() && this.pendingActions.isEmpty();
+     }
+ 
+-    /** From here on this connection gets the packets of the log that have its number among their viewers. Server thread only. */
+-    public void attachPacketLog(final PacketLog log, final int slot) {
++    /**
++     * From here on this connection gets the packets of the log that have its number among their viewers. False, and nothing changes, if something
++     * waits in the queue, which these would overtake. Server thread only.
++     */
++    public boolean attachPacketLog(final PacketLog log, final int slot) {
+         synchronized (this.batchLock) {
+             this.logSlot = slot;
+             this.logRead = log.size();
+             this.log = log;
++            // After the log is set: another thread that queues something either is seen here, or sees the log (tellLog)
++            if (!this.pendingActions.isEmpty()) {
++                this.log = null;
++                return false;
++            }
++        }
++        return true;
++    }
++
++    /** After something was queued, by any thread: what is logged from now on would overtake it. What is in the log already is sent before it. */
++    private void tellLog(final @Nullable PacketSendAction action) {
++        final PacketLog log = this.log;
++        if (log != null) {
++            log.overtaking = true;
++        }
++        if (PacketLog.CHECK && action != null && io.papermc.paper.util.MCUtil.isMainThread()) {
++            this.lastQueued = action;
+         }
+     }
+ 
+@@ -618,6 +643,9 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             if (this.log != log) {
+                 io.papermc.paper.optcheck.OptCheck.fail("crowdLog", "not attached: " + this.getPlayer());
+             }
++            if (this.lastQueued != null && !this.lastQueued.isConsumed() && !this.pendingActions.isEmpty()) {
++                io.papermc.paper.optcheck.OptCheck.fail("crowdLog", packet + " overtakes " + this.lastQueued.packet + " in the queue of " + this.getPlayer());
++            }
+             if (this.expectedPackets == null) {
+                 this.expectedPackets = new java.util.ArrayList<>();
+                 this.expectedIndices = new java.util.ArrayList<>();
+diff --git a/net/minecraft/network/PacketLog.java b/net/minecraft/network/PacketLog.java
+index 2205535bbec8351e8d17816a0454bf73e2d49439..6395c85ca21d5773e931964c000675e3daaea4dc 100644
+--- a/net/minecraft/network/PacketLog.java
++++ b/net/minecraft/network/PacketLog.java
+@@ -29,6 +29,16 @@ public final class PacketLog {
+     private volatile SharedPacket[] packets = new SharedPacket[64];
+     private volatile long[][] viewers = new long[64][];
+     private volatile int size;
++    volatile boolean overtaking; // a connection that takes part has something in its queue, which what is added from now on must not overtake
++
++    /** True once after a connection that takes part had to queue something (see Connection#tellLog): find it, and send to it directly. */
++    public boolean takeOvertaking() {
++        if (!this.overtaking) {
++            return false;
++        }
++        this.overtaking = false; // before the queues are looked at, so that the next one is not lost
++        return true;
++    }
+ 
+     /** False for a packet that needs something done for each player when it is sent. */
+     public static boolean accepts(final Packet<?> packet) {
+diff --git a/net/minecraft/server/level/CrowdViewers.java b/net/minecraft/server/level/CrowdViewers.java
+index f33aa92ab26010b892dcbf331fec5332b7a30c68..6843464aa13c22ab25ba85227918dc4eed8f5f4f 100644
+--- a/net/minecraft/server/level/CrowdViewers.java
++++ b/net/minecraft/server/level/CrowdViewers.java
+@@ -86,6 +86,7 @@ public final class CrowdViewers {
+     private boolean hasIndividual;
+     private long[] loggable = NOBODY;
+     private boolean allLoggable;
++    private long loggableRun; // counts the changes of the two above
+     private final Map<UUID, long[]> invertedBy = new HashMap<>(); // entity to the players whose hide or show changed what they see of it
+     private long invertedEpoch = -1L;
+ 
+@@ -199,6 +200,7 @@ public final class CrowdViewers {
+         this.changed = new long[words];
+         this.hasIndividual = false;
+         this.allLoggable = true;
++        ++this.loggableRun;
+         this.groupIds.clear();
+         this.groupCount = 0;
+         boolean sameInverted = this.invertedEpoch == this.epoch;
+@@ -596,33 +598,32 @@ public final class CrowdViewers {
+      * nothing and the usual loop has to.
+      */
+     boolean broadcast(final ViewerSet seenBy, final Packet<?> packet, final @Nullable ServerPlayer self) {
+-        if (!LOG || !this.open || seenBy.size() < MIN_PLAYERS || !io.papermc.paper.util.MCUtil.isMainThread() || !PacketLog.accepts(packet) || !this.isReady()) {
++        if (!LOG || !this.open || seenBy.size() < MIN_PLAYERS || !io.papermc.paper.util.MCUtil.isMainThread() || !PacketLog.accepts(packet)) {
+             return false;
+         }
+-        long[] recipients = seenBy.recipients(this.loggable, this.allLoggable, this.run);
+-        final long[] viewers = recipients;
+-        boolean selfLogged = false;
+-        if (self != null) {
+-            final int slot = this.slotOf(self.connection);
+-            if (slot >= 0 && (this.loggable[slot >> 6] & ~seenBy.bits()[slot >> 6] & 1L << slot) != 0L) {
+-                recipients = recipients.clone();
+-                recipients[slot >> 6] |= 1L << slot;
+-                selfLogged = true;
+-            }
++        if (this.log != null && this.log.takeOvertaking()) {
++            this.dropQueued();
+         }
+-
+-        PacketLog log = this.log;
+-        if (log == null) {
+-            this.log = log = new PacketLog();
+-            this.logAttached = new long[this.words];
++        if (!this.isReady()) {
++            return false;
+         }
+-        for (int word = 0; word < recipients.length; ++word) {
+-            for (long left = recipients[word] & ~this.logAttached[word]; left != 0L; left &= left - 1L) {
+-                final int slot = (word << 6) + Long.numberOfTrailingZeros(left);
+-                this.players[slot].connection.connection.attachPacketLog(log, slot);
++        long[] recipients;
++        long[] viewers;
++        boolean selfLogged;
++        do { // again, once, if one of them can not take part after all
++            recipients = seenBy.recipients(this.loggable, this.allLoggable, this.loggableRun);
++            viewers = recipients;
++            selfLogged = false;
++            if (self != null) {
++                final int slot = this.slotOf(self.connection);
++                if (slot >= 0 && (this.loggable[slot >> 6] & ~seenBy.bits()[slot >> 6] & 1L << slot) != 0L) {
++                    recipients = recipients.clone();
++                    recipients[slot >> 6] |= 1L << slot;
++                    selfLogged = true;
++                }
+             }
+-            this.logAttached[word] |= recipients[word];
+-        }
++        } while (!this.attach(recipients));
++        final PacketLog log = this.log;
+         if (PacketLog.CHECK) {
+             for (final ServerPlayerConnection connection : seenBy) {
+                 if (this.isIn(viewers, connection)) {
+@@ -648,6 +649,49 @@ public final class CrowdViewers {
+         return true;
+     }
+ 
++    /** False if some of them have something in their queue: these are not loggable any more, all others take part. */
++    private boolean attach(final long[] recipients) {
++        if (this.log == null) {
++            this.log = new PacketLog();
++            this.logAttached = new long[this.words];
++        }
++        boolean all = true;
++        for (int word = 0; word < recipients.length; ++word) {
++            for (long left = recipients[word] & ~this.logAttached[word]; left != 0L; left &= left - 1L) {
++                final int slot = (word << 6) + Long.numberOfTrailingZeros(left);
++                if (this.players[slot].connection.connection.attachPacketLog(this.log, slot)) {
++                    this.logAttached[word] |= 1L << slot;
++                } else {
++                    this.setDirect(slot);
++                    all = false;
++                }
++            }
++        }
++        return all;
++    }
++
++    /** From here on the player is sent to directly, until the players are read again. */
++    private void setDirect(final int slot) {
++        this.loggable[slot >> 6] &= ~(1L << slot);
++        this.allLoggable = false;
++        ++this.loggableRun;
++    }
++
++    /** A connection queued something while it took part. What was logged for it goes into its batch, ahead of the queue. */
++    private void dropQueued() {
++        for (int word = 0; word < this.logAttached.length; ++word) {
++            for (long left = this.logAttached[word]; left != 0L; left &= left - 1L) {
++                final int slot = (word << 6) + Long.numberOfTrailingZeros(left);
++                final ServerGamePacketListenerImpl listener = (ServerGamePacketListenerImpl)this.connections[slot];
++                if (!listener.canUsePacketLog()) {
++                    this.logAttached[word] &= ~(1L << slot);
++                    this.setDirect(slot);
++                    listener.connection.detachPacketLog();
++                }
++            }
++        }
++    }
++
+     private boolean isIn(final long[] bits, final ServerPlayerConnection connection) {
+         final int slot = this.slotOf(connection);
+         return slot >= 0 && (bits[slot >> 6] & 1L << slot) != 0L;
+diff --git a/net/minecraft/server/level/ViewerSet.java b/net/minecraft/server/level/ViewerSet.java
+index 450cf7eca8655af71d0ebf4e29acb3de81d05d8e..4f6668a9cb317979a7b7608be079924c3503e23a 100644
+--- a/net/minecraft/server/level/ViewerSet.java
++++ b/net/minecraft/server/level/ViewerSet.java
+@@ -87,7 +87,7 @@ final class ViewerSet extends ReferenceOpenHashSet<ServerPlayerConnection> {
+     }
+ 
+     /** The members the packet log can serve; the array is never changed. */
+-    long[] recipients(final long[] loggable, final boolean allLoggable, final long run) {
++    long[] recipients(final long[] loggable, final boolean allLoggable, final long run) { // run changes with the other two
+         final long[] bits = this.bits();
+         // without a player that has to be served directly the copy holds until the set changes
+         if (this.recipients == null || !(allLoggable && this.direct == this.unnumbered) && this.recipientsRun != run) {
