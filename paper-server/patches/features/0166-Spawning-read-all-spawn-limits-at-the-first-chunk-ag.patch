@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:46:30 -0500
+Subject: [PATCH] Spawning: read all spawn limits at the first chunk again
+
+With the mob caps of a crowd a limit was read when its category was first needed.
+A listener of a spawn event that sets a limit could then change the same tick for
+the categories that came later. All limits are read at once again, at the first
+chunk with players near it, as before.
+
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 706e831cf6bda95e73a50e3a768af8b4aa0d0d72..05fe10968c2225f247f9ea53a4d4e84e65bbe920 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -293,6 +293,9 @@ public final class NaturalSpawner {
+         if (PlayerMobCaps.ENABLED && inRangeList != null && inRangeCount > 0) {
+             if (state.playerCaps == null) {
+                 state.playerCaps = new PlayerMobCaps(level.moonrise$getNearbyPlayers());
++                for (int c = 0, len = spawningCategories.size(); c < len; c++) {
++                    state.spawnLimit(level, spawningCategories.get(c)); // all at once: a listener of a spawn event may set other limits, for the next tick
++                }
+             }
+             for (int c = 0, len = spawningCategories.size(); c < len; c++) {
+                 final MobCategory category = spawningCategories.get(c);
