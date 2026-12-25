@@ -42,8 +42,9 @@ class PaperEventManager {
 
         HandlerList handlers = event.getHandlers();
         RegisteredListener[] listeners = handlers.getRegisteredListeners();
-        if (net.minecraft.server.level.TrackerPrecompute.WORKERS > 0 && listeners.length != 0 && !event.isAsynchronous()) {
-            ++net.minecraft.server.level.TrackerPrecompute.pluginCalls; // opt-tracker - parallel prototype, off by default
+        final boolean countCalls = (net.minecraft.server.level.CrowdViewers.ENABLED || net.minecraft.server.level.TrackerPrecompute.WORKERS > 0) && listeners.length != 0 && !event.isAsynchronous(); // opt-tracker
+        if (countCalls) {
+            ++net.minecraft.server.level.TrackerPrecompute.pluginCalls; // opt-tracker - what the entity tracker read before may be old
         }
 
         for (RegisteredListener registration : listeners) {
@@ -73,6 +74,9 @@ class PaperEventManager {
                     this.callEvent(new ServerExceptionEvent(new ServerEventException(msg, ex, registration.getPlugin(), registration.getListener(), event)));
                 }
             }
+        }
+        if (countCalls) {
+            ++net.minecraft.server.level.TrackerPrecompute.pluginCalls; // opt-tracker - as may be what it read while they ran
         }
     }
 

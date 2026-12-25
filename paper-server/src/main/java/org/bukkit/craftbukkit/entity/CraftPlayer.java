@@ -1873,6 +1873,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
         invertedPlugins = new HashSet<>();
         invertedPlugins.add(CraftPlayer.getPluginWeakReference(plugin));
         this.invertedVisibilityEntities.put(entity.getUniqueId(), invertedPlugins);
+        ++this.visibilityVersion;
 
         return true;
     }
@@ -1908,6 +1909,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
             return;
         }
 
+        ++this.visibilityVersion;
         if (this.invertedVisibilityEntities.remove(entity.getUniqueId()) == null) {
             this.untrackAndHideEntity(entity);
         }
@@ -1954,6 +1956,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
             return false; // Some other plugins still want the entity inverted
         }
         this.invertedVisibilityEntities.remove(entity.getUniqueId());
+        ++this.visibilityVersion;
 
         return true;
     }
@@ -2024,6 +2027,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
             return;
         }
 
+        ++this.visibilityVersion;
         if (this.invertedVisibilityEntities.remove(entity.getUniqueId()) == null) {
             this.trackAndShowEntity(entity);
         }
@@ -2058,7 +2062,9 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
     // Paper end
 
     public void onEntityRemove(Entity entity) {
-        this.invertedVisibilityEntities.remove(entity.getUUID());
+        if (this.invertedVisibilityEntities.remove(entity.getUUID()) != null) {
+            ++this.visibilityVersion;
+        }
     }
 
     @Override
@@ -2080,6 +2086,18 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
     /** True if {@link #canSee(org.bukkit.entity.Entity)} is the same as {@link org.bukkit.entity.Entity#isVisibleByDefault()} for every entity but this one. */
     public final boolean hasPlainVisibility() {
         return this.invertedVisibilityEntities.isEmpty() && this.getClass() == CraftPlayer.class; // a subclass of a plugin may override canSee
+    }
+
+    private int visibilityVersion;
+
+    /** Changes whenever {@link #invertedVisibility} does. */
+    public final int visibilityVersion() {
+        return this.visibilityVersion;
+    }
+
+    /** The entities {@link #canSee(org.bukkit.entity.Entity)} answers the opposite of {@link org.bukkit.entity.Entity#isVisibleByDefault()} for. */
+    public final Set<UUID> invertedVisibility() {
+        return this.invertedVisibilityEntities.keySet();
     }
 
     public boolean canSeePlayer(UUID uuid) {
