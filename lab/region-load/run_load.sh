@@ -3,7 +3,7 @@
 # run_load.sh <server.jar> <world dir> <run dir> [load properties: players=24 warm=120 secs=180 seed=1 slots=0.3.6.8.9 farm=true label=folia-2t ...]
 # env: JAVA (java), HEAP (8G), JVM (extra flags), THREADS (region threads, Folia family only, default 2), GRID (grid exponent, default 4),
 #      KEEP (move the world here after the run; it must not exist; not with OVERLAY),
-#      YML (more lines for config/paper-global.yml), PORT (25871), LIMIT (seconds before the server is killed, default warm + secs + 900), OVERLAY=1 (root on Linux: overlay mount instead of a copy)
+#      CONFIG (a file to put into config/, Leaf needs its leaf-loader.yml), YML (more lines for config/paper-global.yml), PORT (25871), LIMIT (seconds before the server is killed, default warm + secs + 900), OVERLAY=1 (root on Linux: overlay mount instead of a copy)
 set -euo pipefail
 JAR=$(realpath "$1"); WORLD=$(realpath "$2"); mkdir -p "$3"; RUN=$(realpath "$3"); shift 3
 HERE=$(cd "$(dirname "$0")" && pwd); PLUGIN=${PLUGIN:-$HERE/RegionLoad.jar}; [ -f "$PLUGIN" ] || PLUGIN=$HERE/build/RegionLoad.jar
@@ -22,6 +22,7 @@ trap cleanup EXIT
 rm -f "$S/world/session.lock"
 cp "$PLUGIN" "$S/plugins/"
 echo "eula=true" > "$S/eula.txt"
+[ -n "${CONFIG:-}" ] && cp "$CONFIG" "$S/config/"
 cat > "$S/server.properties" <<P
 server-ip=127.0.0.1
 server-port=${PORT:-25871}
