@@ -1,0 +1,1040 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:51:08 -0500
+Subject: [PATCH] Entity tracker: decide who sees an entity by groups of
+ players
+
+In a crowd nearly every entity is seen by the same players as in the
+tick before. The players of a region get numbers, sets of players are
+bits, and players are grouped by the chunk they stand in: a group whose
+bounding box is inside or outside the tracking range is decided as a
+whole. Only players for whom something changes are updated, in the order
+of the usual loop. After plugin code everything is read again.
+
+Everything belongs to one region and is dropped by a merge or split.
+Epochs are unique among all regions, because an entity takes the set of
+its viewers to another region.
+
+Used from 24 players near an entity (-Dopt.crowd.minPlayers).
+-Dopt.crowdGroups.off=true restores the old path,
+-Dopt.crowdGroups.check=true compares with the original test.
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 1b7ec1683fc18890f8a1ba71a4fc9ceb637b2011..82e10483291d576013e05302eafcb735ecfa2ac6 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -199,8 +199,13 @@ public final class NearbyPlayers {
+ 
+         private static final ServerPlayer[] EMPTY_PLAYERS_ARRAY = new ServerPlayer[0];
+ 
+-        private final long chunkKey;
++        public final long chunkKey; // crowd viewers - private -> public
+         private final NearbyPlayers nearbyPlayers;
++        // crowd viewers start
++        public int viewDistanceVersion; // counts changes of the VIEW_DISTANCE list
++        public int sentVersion; // counts how often a player got or lost this chunk
++        public net.minecraft.server.level.CrowdViewers.ChunkViewers crowdViewers;
++        // crowd viewers end
+         private final ReferenceList<ServerPlayer>[] players = new ReferenceList[TOTAL_MAP_TYPES];
+         private int nonEmptyLists;
+         private long updateCount;
+@@ -224,6 +229,7 @@ public final class NearbyPlayers {
+ 
+         public void addPlayer(final ServerPlayer player, final NearbyMapType type) {
+             ++this.updateCount;
++            if (type == NearbyMapType.VIEW_DISTANCE) ++this.viewDistanceVersion; // crowd viewers
+ 
+             final int idx = type.ordinal();
+             final ReferenceList<ServerPlayer> list = this.players[idx];
+@@ -242,6 +248,7 @@ public final class NearbyPlayers {
+ 
+         public void removePlayer(final ServerPlayer player, final NearbyMapType type) {
+             ++this.updateCount;
++            if (type == NearbyMapType.VIEW_DISTANCE) ++this.viewDistanceVersion; // crowd viewers
+ 
+             final int idx = type.ordinal();
+             final ReferenceList<ServerPlayer> list = this.players[idx];
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 8dc428c5508ef6ebea772638db1a607fc914c7eb..368fe94d60ab2496fc3621d00bb7b2cdd5f990ec 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -431,8 +431,26 @@ public final class RegionizedPlayerChunkLoader {
+             this.delayedTicketOps.addLast(op);
+         }
+ 
++        // crowd viewers start
++        /**
++         * Call after every change of sentChunks. The thread owns the player, so it is the player's region that has to know. When the player comes to
++         * another region, or two regions merge, the player lists of the chunks change, which is enough for them.
++         */
++        private void onSentChunksChange(final int chunkX, final int chunkZ) {
++            final io.papermc.paper.threadedregions.RegionizedWorldData region = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionizedWorldData();
++            if (region == null || region.world != this.world) {
++                return;
++            }
++            final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk chunk = region.getNearbyPlayers().getChunk(chunkX, chunkZ);
++            if (chunk != null) {
++                ++chunk.sentVersion;
++            }
++        }
++        // crowd viewers end
++
+         private void sendChunk(final int chunkX, final int chunkZ) {
+             if (this.sentChunks.add(CoordinateUtils.getChunkKey(chunkX, chunkZ))) {
++                this.onSentChunksChange(chunkX, chunkZ); // crowd viewers
+                 ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                         .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$addReceivedChunk(this.player);
+ 
+@@ -449,6 +467,7 @@ public final class RegionizedPlayerChunkLoader {
+             if (!this.sentChunks.remove(CoordinateUtils.getChunkKey(chunkX, chunkZ))) {
+                 return;
+             }
++            this.onSentChunksChange(chunkX, chunkZ); // crowd viewers
+             this.sendUnloadChunkRaw(chunkX, chunkZ);
+         }
+ 
+@@ -1016,6 +1035,7 @@ public final class RegionizedPlayerChunkLoader {
+                 if (!sendChunk && sentChunk) {
+                     // have sent the chunk, but don't want it anymore
+                     // unload it now
++                    this.onSentChunksChange(chunkX, chunkZ); // crowd viewers
+                     this.sendUnloadChunkRaw(chunkX, chunkZ);
+                 }
+ 
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index d7b8632b28ffe30266979796a2df444d76bef488..b14ede9cf311996754088551a8f3b5beedbcd344 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -82,6 +82,8 @@ public final class RegionizedWorldData {
+             // time
+             final long fromRedstoneTimeOffset = into.redstoneTime - from.redstoneTime;
+             // entities
++            into.crowdViewers.drop(); // Crowd viewers
++            from.crowdViewers.drop(); // Crowd viewers
+             for (final ServerPlayer player : from.localPlayers) {
+                 into.localPlayers.add(player);
+                 into.onPlayerAdd(player); // Player positions
+@@ -171,6 +173,7 @@ public final class RegionizedWorldData {
+                     .connections.add(conn);
+             }
+             // entities
++            from.crowdViewers.drop(); // Crowd viewers - those of the new regions are empty
+             for (final ServerPlayer player : from.localPlayers) {
+                 final ChunkPos pos = player.chunkPosition();
+                 // Note: It is impossible for an entity in the world to _not_ be in an entity chunk, which means
+@@ -361,6 +364,7 @@ public final class RegionizedWorldData {
+     public boolean iteratingTrackerEntities;
+     @Nullable
+     public net.minecraft.network.Connection.BatchWindow batchWindow; // Tracker batch - only while the tracker of this region runs, so never during a merge or split
++    public final net.minecraft.server.level.CrowdViewers crowdViewers; // Crowd viewers - made again from localPlayers and nearbyPlayers after a merge or split
+ 
+     // block ticking
+     private final ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new ObjectLinkedOpenHashSet<>();
+@@ -463,6 +467,7 @@ public final class RegionizedWorldData {
+         this.fluidLevelTicks = new LevelTicks<>(world::isPositionTickingWithEntitiesLoaded, world, false);
+         this.neighborUpdater = new CollectingNeighborUpdater(world, world.neighbourUpdateMax);
+         this.nearbyPlayers = new NearbyPlayers(world);
++        this.crowdViewers = new net.minecraft.server.level.CrowdViewers(world, this.localPlayers); // Crowd viewers
+         this.wireHandler = new alternate.current.wire.WireHandler(world);
+         this.turbo = new io.papermc.paper.redstone.RedstoneWireTurbo((RedstoneWireBlock)Blocks.REDSTONE_WIRE);
+         this.regionData = regionData;
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 884105fff4aaf80de6f795423edd28ccfc90f089..89bdb711d2e30884c17063b213d01afceb4cdf58 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1161,6 +1161,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         final net.minecraft.network.Connection.BatchWindow batchWindow = net.minecraft.network.Connection.BatchWindow.open(); // Tracker batch
+         worldData.batchWindow = batchWindow; // Tracker batch
+         worldData.iteratingTrackerEntities = true; // Folia - region threading
++        final CrowdViewers crowdViewers = worldData.crowdViewers; // crowd viewers
++        crowdViewers.begin(); // crowd viewers
+         try {
+             // opt-tracker start - trackers beside the entities
+             final TrackedEntityList trackerEntities = worldData.trackerEntities; // Folia - region threading
+@@ -1185,6 +1187,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 }
+             }
+         } finally {
++            crowdViewers.end(); // crowd viewers
+             // Tracker batch start
+             worldData.batchWindow = null;
+             if (batchWindow != null) {
+@@ -1316,7 +1319,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         private final Entity entity;
+         private final int range;
+         private SectionPos lastSectionPos;
+-        public final Set<ServerPlayerConnection> seenBy = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(); // Paper - Perf: optimise map impl
++        public final Set<ServerPlayerConnection> seenBy = new ViewerSet(); // Paper - Perf: optimise map impl // crowd viewers
++        private final boolean plainBroadcast; // crowd viewers
+ 
+         // Paper start - optimise entity tracker
+         private long lastChunkUpdate = -1L;
+@@ -1343,21 +1347,41 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             this.lastTrackedChunk = chunk;
+ 
+             final ServerPlayer[] playersRaw = players.getRawDataUnchecked();
++            final int playersLen = players.size(); // crowd viewers - goes with playersRaw: a plugin may add a player to the list, which can replace the array
++
++            // crowd viewers start - find the players that start or stop seeing this entity as a set; most of the time there are none
++            int done = 0; // the players of the list that need no further look
++            boolean purge = true;
++            if (playersLen >= CrowdViewers.MIN_PLAYERS && this.plainBroadcast && this.getClass() == TrackedEntity.class) {
++                final CrowdViewers crowd = ChunkMap.this.level.getCurrentWorldData().crowdViewers;
++                final int result = crowd.compare((ViewerSet)this.seenBy, this.entity, chunk, players, this.getEffectiveRange(), this.getRangeY());
++                if (result == CrowdViewers.UNCHANGED) {
++                    return;
++                }
++                if (result != CrowdViewers.UNKNOWN) {
++                    done = this.updateChangedPlayers(crowd, playersRaw, playersLen);
++                    purge = result != CrowdViewers.CHANGED || !crowd.isCurrent();
++                }
++            }
++            // crowd viewers end
+ 
+             // opt-tracker start - per-entity values once per entity
+             // plugins (NPC plugins for example) may install a subclass that overrides updatePlayer: those keep the call per player
+             final boolean fastLoop = TRACKER_LOOP && this.getClass() == TrackedEntity.class;
+-            if (fastLoop) {
+-                this.updateNearbyPlayers(playersRaw, players.size());
++            if (done != 0) { // crowd viewers
++                this.updateNearbyPlayers(playersRaw, done, Math.min(playersLen, players.size())); // who was added has its turn in the next run, as in the usual loop
++            } else if (fastLoop) {
++                this.updateNearbyPlayers(playersRaw, 0, players.size());
+             } else {
+             // opt-tracker end
+             for (int i = 0, len = players.size(); i < len; ++i) {
+                 final ServerPlayer player = playersRaw[i];
+                 this.updatePlayer(player);
+             }
++            ChunkMap.this.level.getCurrentWorldData().crowdViewers.invalidate(); // crowd viewers - a class of a plugin may have changed anything
+             } // opt-tracker
+ 
+-            if ((lastChunkUpdate != currChunkUpdate || lastTrackedChunk != chunk) && !(fastLoop && this.seenBy.isEmpty())) { // opt-tracker - nothing to purge
++            if (purge && (lastChunkUpdate != currChunkUpdate || lastTrackedChunk != chunk) && !(fastLoop && this.seenBy.isEmpty())) { // opt-tracker - nothing to purge
+                 // need to purge any players possible not in the chunk list
+                 for (final ServerPlayerConnection conn : new java.util.ArrayList<>(this.seenBy)) {
+                     final ServerPlayer player = conn.getPlayer();
+@@ -1370,6 +1394,29 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+         private static final boolean PLAIN_VISIBILITY = !Boolean.getBoolean("opt.plainVisibility.off"); // checked by opt.trackerLoop.check
+ 
++        // crowd viewers start
++        /** Updates the players CrowdViewers#compare found, in order. Returns how far in the list its result held: until plugin code ran. */
++        private int updateChangedPlayers(final CrowdViewers crowd, final ServerPlayer[] players, final int len) {
++            for (int i = 0; i < len; ++i) {
++                final ServerPlayer player = players[i];
++                if (crowd.isChanged(player)) {
++                    this.updatePlayer(player);
++                    if (!crowd.isCurrent()) {
++                        return i + 1;
++                    }
++                } else if (CrowdViewers.GROUPS_CHECK && player != this.entity && this.isVisibleReference(player) != this.seenBy.contains(player.connection) && !crowd.isVisibilityChanging(player)) {
++                    io.papermc.paper.optcheck.OptCheck.fail("crowdGroups", this.entity + " leaves out " + player);
++                }
++            }
++            return len;
++        }
++
++        private double getRangeY() {
++            final io.papermc.paper.configuration.WorldConfiguration.Entities.TrackingRangeY trackingRangeY = ChunkMap.this.level.paperConfig().entities.trackingRangeY;
++            return trackingRangeY.enabled ? trackingRangeY.get(this.entity, -1) : -1.0;
++        }
++        // crowd viewers end
++
+         // opt-tracker start - per-entity values once per entity
+         /**
+          * Same result as calling {@link #updatePlayer} for every player in order. Position, tracking range and chunk of the entity are read once
+@@ -1377,7 +1424,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+          * state still goes through updatePlayer; it runs plugin events and pairing code that may move or change the entity, so the values are
+          * read again after it.
+          */
+-        private void updateNearbyPlayers(final ServerPlayer[] players, final int len) {
++        private void updateNearbyPlayers(final ServerPlayer[] players, final int from, final int len) {
+             final Entity entity = this.entity;
+             final Set<ServerPlayerConnection> seenBy = this.seenBy;
+             boolean refresh = true;
+@@ -1388,7 +1435,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             double rangeY = -1.0;
+             boolean visibleByDefault = false; // opt.plainVisibility
+ 
+-            for (int i = 0; i < len; ++i) {
++            for (int i = from; i < len; ++i) { // crowd viewers - from
+                 final ServerPlayer player = players[i];
+                 if (player == entity) {
+                     continue;
+@@ -1447,7 +1494,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         }
+ 
+         // -Dopt.trackerLoop.check=true: a copy of the test in updatePlayer
+-        private boolean isVisibleReference(final ServerPlayer player) {
++        boolean isVisibleReference(final ServerPlayer player) {
+             final double deltaToPlayerX = player.getX() - this.entity.getX();
+             final double deltaToPlayerZ = player.getZ() - this.entity.getZ();
+             final int playerViewDistance = ChunkMap.this.getPlayerViewDistance(player);
+@@ -1515,6 +1562,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         public TrackedEntity(final Entity entity, final int range, final UpdateInterval updateInterval, final boolean trackDelta) {
+             this.serverEntity = new ServerEntity(ChunkMap.this.level, entity, updateInterval, trackDelta, this, this.seenBy); // Paper
+             this.entity = entity;
++            this.plainBroadcast = CrowdViewers.isPlainBroadcast(entity); // crowd viewers
+             this.range = range;
+             this.lastSectionPos = SectionPos.of(entity);
+         }
+diff --git a/net/minecraft/server/level/CrowdViewers.java b/net/minecraft/server/level/CrowdViewers.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8176606e2a0dffacdf3da030f3a7b2803dc35b0
+--- /dev/null
++++ b/net/minecraft/server/level/CrowdViewers.java
+@@ -0,0 +1,617 @@
++package net.minecraft.server.level;
++
++import ca.spottedleaf.moonrise.common.PlatformHooks;
++import ca.spottedleaf.moonrise.common.list.ReferenceList;
++import ca.spottedleaf.moonrise.common.misc.NearbyPlayers;
++import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
++import ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer;
++import ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader;
++import io.papermc.paper.optcheck.OptCheck;
++import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++import java.util.concurrent.atomic.AtomicLong;
++import net.minecraft.server.network.ServerGamePacketListenerImpl;
++import net.minecraft.server.network.ServerPlayerConnection;
++import net.minecraft.util.Mth;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.level.ChunkPos;
++import org.bukkit.craftbukkit.entity.CraftPlayer;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The players of a region as the entity tracker sees them in a crowd. Every player has a number, a set of players is a few words of bits, and the
++ * players are grouped by the chunk they stand in. That tells whether anybody starts or stops seeing an entity without looking at every player near
++ * it ({@link #compare}): a group that is within the tracking range with its farthest corner, or outside with its nearest one, is decided as a whole;
++ * only the players of a group on the edge are tested one by one. Everything else the tracker asks (chunk sent, spectators, hidden entities) is a set
++ * as well. When the result is the set of players that see the entity already, there is nothing to do; otherwise only the players that differ are
++ * updated, in the order of the usual loop, which takes over as soon as plugin code ran.
++ * <p>
++ * All of this is read once per run of the tracker and holds until plugin code runs (an event with a listener, a map renderer, a tracker or entity
++ * class of a plugin); then it is read again.
++ * <p>
++ * Folia: one object per region, in its world data, and only for the thread that ticks the region. Only the players in the list of the region have a
++ * number, and the region owns all of them (TickThread#isTickThreadFor); near anybody else the usual loop decides. Epochs are unique among all regions, so nothing that was made with the numbers
++ * of one region is ever taken for one of another. The tracker never runs during a merge or a split, which drop everything ({@link #drop}).
++ */
++public final class CrowdViewers {
++    private static final boolean GROUPS = !Boolean.getBoolean("opt.crowdGroups.off");
++    static final boolean GROUPS_CHECK = Boolean.getBoolean("opt.crowdGroups.check");
++    /** Below this number of players near an entity the usual loops are cheaper. */
++    static final int MIN_PLAYERS = Math.max(1, Integer.getInteger("opt.crowd.minPlayers", 24));
++    /** Plugin code that runs in the tracker again and again: go on with the usual loops for the rest of the tick. */
++    private static final int MAX_READS = 32;
++    public static final boolean ENABLED = GROUPS;
++    static final long[] NOBODY = new long[0];
++
++    private static final ClassValue<Boolean> PLAIN_BROADCAST = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            try {
++                final Class<?> owner = type.getMethod("broadcastToPlayer", ServerPlayer.class).getDeclaringClass();
++                return owner == Entity.class || owner == ServerPlayer.class;
++            } catch (final ReflectiveOperationException | LinkageError e) {
++                return false;
++            }
++        }
++    };
++
++    private static final AtomicLong EPOCHS = new AtomicLong();
++
++    private final ServerLevel level;
++    private final List<ServerPlayer> localPlayers; // the list of the region
++
++    // the numbers of the players; they hold until the player list changes
++    private long epoch = EPOCHS.incrementAndGet();
++    private int count;
++    private int words;
++    private ServerPlayer[] players = new ServerPlayer[0];
++    private ServerPlayerConnection[] connections = new ServerPlayerConnection[0];
++    private RegionizedPlayerChunkLoader.@Nullable PlayerChunkLoaderData[] loaders = new RegionizedPlayerChunkLoader.PlayerChunkLoaderData[0];
++    private int[] visibilityVersions = new int[0];
++
++    // read once per run
++    private boolean open; // the tracker runs
++    private boolean ready;
++    private int reads; // in this run
++    private int pluginCalls; // events with a listener that this region called; also counted while the tracker does not run
++    private int readPluginCalls; // their number at the last read
++    private long run;
++    private double[] x = new double[0], y = new double[0], z = new double[0];
++    private int[] viewRange = new int[0]; // send view distance in blocks
++    private long[] spectators = NOBODY;
++    private long[] individual = NOBODY; // CraftPlayer classes of plugins, which may answer canSee in their own way
++    private boolean hasIndividual;
++    private final Map<UUID, long[]> invertedBy = new HashMap<>(); // entity to the players whose hide or show changed what they see of it
++    private long invertedEpoch = -1L;
++
++    // groups of players by chunk
++    private static final int GROUP_FIELDS = 6;
++    private final Long2IntOpenHashMap groupIds = new Long2IntOpenHashMap();
++    private int groupCount;
++    private double[] groupBox = new double[0]; // min and max of x, y and z
++    private int[] groupMinRange = new int[0], groupMaxRange = new int[0];
++    private long[][] groupBits = new long[0][];
++
++    private long[] visible = NOBODY; // scratch
++    private long[] changed = NOBODY; // the result of compare, if it is CHANGED
++    private long changedRun; // the run it belongs to
++
++    /** The usual loop has to look at every player. */
++    static final int UNKNOWN = 0;
++    /** The usual loop would change nothing, and nobody who is not near the entity sees it. */
++    static final int UNCHANGED = 1;
++    /** The usual loop would change the players in {@link #isChanged}, and nobody who is not near the entity sees it. */
++    static final int CHANGED = 2;
++    /** As CHANGED, but there may also be somebody who is not near the entity and sees it. */
++    static final int CHANGED_AND_OTHERS = 3;
++
++    public CrowdViewers(final ServerLevel level, final List<ServerPlayer> localPlayers) {
++        this.level = level;
++        this.localPlayers = localPlayers;
++        this.groupIds.defaultReturnValue(-1);
++    }
++
++    long epoch() {
++        return this.epoch;
++    }
++
++    int words() {
++        return this.words;
++    }
++
++    int slotOf(final Object connection) {
++        if (!(connection instanceof final ServerGamePacketListenerImpl listener)) {
++            return -1;
++        }
++        final int slot = listener.crowdSlot;
++        return slot >= 0 && slot < this.count && this.connections[slot] == connection ? slot : -1;
++    }
++
++    static boolean isPlainBroadcast(final Entity entity) {
++        return PLAIN_BROADCAST.get(entity.getClass());
++    }
++
++    /** Before the tracker runs. */
++    void begin() {
++        this.open = true;
++        this.ready = false;
++        this.reads = 0;
++    }
++
++    /** After the tracker ran. */
++    void end() {
++        this.open = false;
++        this.ready = false;
++        if (this.reads == 0) { // no crowd any more: do not keep the players
++            this.drop();
++        }
++    }
++
++    /** Forgets all players. Also when the region merges with another one or splits. */
++    public void drop() {
++        if (this.open) {
++            throw new IllegalStateException("The tracker of this region runs");
++        }
++        this.ready = false;
++        if (this.count == 0) {
++            return;
++        }
++        this.count = 0;
++        this.words = 0;
++        this.epoch = EPOCHS.incrementAndGet();
++        this.players = new ServerPlayer[0];
++        this.connections = new ServerPlayerConnection[0];
++        this.loaders = new RegionizedPlayerChunkLoader.PlayerChunkLoaderData[0];
++        this.invertedBy.clear();
++    }
++
++    /** Plugin code that is not an event listener runs next, or ran. */
++    void invalidate() {
++        this.ready = false;
++    }
++
++    /** Before and after the listeners of an event run on the thread of this region. */
++    public void onPluginCall() {
++        ++this.pluginCalls;
++    }
++
++    private boolean isReady() {
++        if (this.ready && this.readPluginCalls == this.pluginCalls) {
++            return true;
++        }
++        if (!this.open) {
++            return false;
++        }
++        this.invalidate();
++        if (this.reads >= MAX_READS) {
++            return false;
++        }
++        ++this.reads;
++        this.read();
++        this.ready = true;
++        this.readPluginCalls = this.pluginCalls;
++        return true;
++    }
++
++    private void read() {
++        ++this.run;
++        this.number(this.localPlayers.toArray(new ServerPlayer[0]));
++        final int count = this.count;
++
++        final int words = this.words;
++        this.spectators = new long[words];
++        this.individual = new long[words];
++        this.visible = new long[words];
++        this.changed = new long[words];
++        this.hasIndividual = false;
++        this.groupIds.clear();
++        this.groupCount = 0;
++        boolean sameInverted = this.invertedEpoch == this.epoch;
++
++        for (int slot = 0; slot < count; ++slot) {
++            final ServerPlayer player = this.players[slot];
++            final int word = slot >> 6;
++            final long bit = 1L << slot;
++            final double x = this.x[slot] = player.getX();
++            final double y = this.y[slot] = player.getY();
++            final double z = this.z[slot] = player.getZ();
++            final int range = this.viewRange[slot] = PlatformHooks.get().getSendViewDistance(player) * 16;
++            if (player.isSpectator()) {
++                this.spectators[word] |= bit;
++            }
++            final CraftPlayer bukkitPlayer = player.getBukkitEntity();
++            if (bukkitPlayer.getClass() != CraftPlayer.class) {
++                this.individual[word] |= bit;
++                this.hasIndividual = true;
++            } else {
++                // read before the map: another thread changes the map first
++                final int visibilityVersion = bukkitPlayer.visibilityVersion();
++                if (this.visibilityVersions[slot] != visibilityVersion) {
++                    this.visibilityVersions[slot] = visibilityVersion;
++                    sameInverted = false;
++                }
++            }
++
++            final long key = CoordinateUtils.getChunkKey(Mth.floor(x) >> 4, Mth.floor(z) >> 4);
++            int group = this.groupIds.get(key);
++            if (group < 0) {
++                group = this.addGroup(key);
++            }
++            this.groupBits[group][word] |= bit;
++            // Math.min and Math.max pass NaN on, and every comparison with that is false: such a group is always tested one by one
++            final int box = group * GROUP_FIELDS;
++            this.groupBox[box] = Math.min(this.groupBox[box], x);
++            this.groupBox[box + 1] = Math.max(this.groupBox[box + 1], x);
++            this.groupBox[box + 2] = Math.min(this.groupBox[box + 2], y);
++            this.groupBox[box + 3] = Math.max(this.groupBox[box + 3], y);
++            this.groupBox[box + 4] = Math.min(this.groupBox[box + 4], z);
++            this.groupBox[box + 5] = Math.max(this.groupBox[box + 5], z);
++            this.groupMinRange[group] = Math.min(this.groupMinRange[group], range);
++            this.groupMaxRange[group] = Math.max(this.groupMaxRange[group], range);
++        }
++
++        if (!sameInverted) {
++            this.readInverted();
++        }
++    }
++
++    private void number(final ServerPlayer[] list) {
++        final int count = list.length;
++        boolean same = count == this.count;
++        for (int slot = 0; same && slot < count; ++slot) {
++            final ServerPlayer player = list[slot];
++            same = this.players[slot] == player && this.connections[slot] == player.connection && (player.connection == null || player.connection.crowdSlot == slot)
++                && this.loaders[slot] == ((ChunkSystemServerPlayer)player).moonrise$getChunkLoader();
++        }
++        if (same) {
++            return;
++        }
++        this.epoch = EPOCHS.incrementAndGet();
++        this.count = count;
++        this.words = count + 63 >> 6;
++        this.players = list;
++        this.connections = new ServerPlayerConnection[count];
++        this.loaders = new RegionizedPlayerChunkLoader.PlayerChunkLoaderData[count];
++        this.visibilityVersions = new int[count];
++        this.x = new double[count];
++        this.y = new double[count];
++        this.z = new double[count];
++        this.viewRange = new int[count];
++        for (int slot = 0; slot < count; ++slot) {
++            final ServerPlayer player = this.players[slot];
++            this.connections[slot] = player.connection;
++            this.loaders[slot] = ((ChunkSystemServerPlayer)player).moonrise$getChunkLoader();
++            if (player.connection != null) { // a player of a plugin; without a number the usual loops serve those near it
++                player.connection.crowdSlot = slot;
++            }
++        }
++    }
++
++    private int addGroup(final long key) {
++        final int group = this.groupCount++;
++        this.groupIds.put(key, group);
++        if (group == this.groupBits.length) {
++            final int length = Math.max(16, group * 2);
++            this.groupBox = Arrays.copyOf(this.groupBox, length * GROUP_FIELDS);
++            this.groupMinRange = Arrays.copyOf(this.groupMinRange, length);
++            this.groupMaxRange = Arrays.copyOf(this.groupMaxRange, length);
++            this.groupBits = Arrays.copyOf(this.groupBits, length);
++        }
++        final int box = group * GROUP_FIELDS;
++        for (int i = 0; i < GROUP_FIELDS; i += 2) {
++            this.groupBox[box + i] = Double.POSITIVE_INFINITY;
++            this.groupBox[box + i + 1] = Double.NEGATIVE_INFINITY;
++        }
++        this.groupMinRange[group] = Integer.MAX_VALUE;
++        this.groupMaxRange[group] = Integer.MIN_VALUE;
++        final long[] bits = this.groupBits[group];
++        if (bits == null || bits.length != this.words) {
++            this.groupBits[group] = new long[this.words];
++        } else {
++            Arrays.fill(bits, 0L);
++        }
++        return group;
++    }
++
++    private void readInverted() {
++        this.invertedBy.clear();
++        this.invertedEpoch = this.epoch;
++        for (int slot = 0; slot < this.count; ++slot) {
++            final CraftPlayer player = this.players[slot].getBukkitEntity();
++            for (final UUID entity : player.invertedVisibility()) { // a concurrent map: another region may hide or show at the same time
++                this.invertedBy.computeIfAbsent(entity, key -> new long[this.words])[slot >> 6] |= 1L << slot;
++            }
++        }
++    }
++
++    /** What the entities of one chunk have in common. Kept with the players near that chunk. */
++    public static final class ChunkViewers {
++        private long epoch = -1L;
++        private int listVersion;
++        private int sentVersion;
++        private boolean complete; // every player near the chunk has a number
++        private long[] near = NOBODY; // the list of players the tracker looks at
++        private long[] sent = NOBODY; // those of them that have the chunk
++
++        private long run = -1L;
++        private int[] groups = new int[0]; // the groups with a player of the list
++        private int groupCount;
++        // around all these groups
++        private final double[] box = new double[GROUP_FIELDS];
++        private int minRange;
++    }
++
++    private @Nullable ChunkViewers chunkViewers(final NearbyPlayers.TrackedChunk chunk, final ReferenceList<ServerPlayer> near) {
++        ChunkViewers viewers = chunk.crowdViewers;
++        if (viewers == null) {
++            chunk.crowdViewers = viewers = new ChunkViewers();
++        }
++        if (viewers.epoch != this.epoch || viewers.listVersion != chunk.viewDistanceVersion || viewers.sentVersion != chunk.sentVersion) {
++            viewers.epoch = this.epoch;
++            viewers.listVersion = chunk.viewDistanceVersion;
++            viewers.sentVersion = chunk.sentVersion;
++            viewers.complete = true;
++            viewers.near = new long[this.words];
++            viewers.sent = new long[this.words];
++            viewers.run = -1L;
++            final int chunkX = CoordinateUtils.getChunkX(chunk.chunkKey);
++            final int chunkZ = CoordinateUtils.getChunkZ(chunk.chunkKey);
++            final ServerPlayer[] raw = near.getRawDataUnchecked();
++            for (int i = 0, len = near.size(); i < len; ++i) {
++                final ServerPlayer player = raw[i];
++                final int slot = this.slotOf(player.connection);
++                if (slot < 0 || this.players[slot] != player) {
++                    viewers.complete = false;
++                    break;
++                }
++                viewers.near[slot >> 6] |= 1L << slot;
++                if (this.level.getChunkSource().chunkMap.isChunkTracked(player, chunkX, chunkZ)) {
++                    viewers.sent[slot >> 6] |= 1L << slot;
++                }
++            }
++        }
++        if (!viewers.complete) {
++            return null;
++        }
++        if (viewers.run != this.run) {
++            viewers.run = this.run;
++            this.findGroups(viewers);
++        }
++        return viewers;
++    }
++
++    private void findGroups(final ChunkViewers viewers) {
++        if (viewers.groups.length < this.groupCount) {
++            viewers.groups = new int[this.groupCount];
++        }
++        final double[] all = viewers.box;
++        for (int i = 0; i < GROUP_FIELDS; i += 2) {
++            all[i] = Double.POSITIVE_INFINITY;
++            all[i + 1] = Double.NEGATIVE_INFINITY;
++        }
++        viewers.minRange = Integer.MAX_VALUE;
++        int count = 0;
++        for (int group = 0; group < this.groupCount; ++group) {
++            final long[] bits = this.groupBits[group];
++            boolean any = false;
++            for (int i = 0; i < bits.length; ++i) {
++                any |= (bits[i] & viewers.near[i]) != 0L;
++            }
++            if (!any) {
++                continue;
++            }
++            viewers.groups[count++] = group;
++            for (int i = 0, box = group * GROUP_FIELDS; i < GROUP_FIELDS; i += 2) {
++                all[i] = Math.min(all[i], this.groupBox[box + i]);
++                all[i + 1] = Math.max(all[i + 1], this.groupBox[box + i + 1]);
++            }
++            viewers.minRange = Math.min(viewers.minRange, this.groupMinRange[group]);
++        }
++        viewers.groupCount = count;
++    }
++
++    // The tests of a box use the arithmetic of the test of one player. Subtracting, squaring and adding round to the nearest double, which never
++    // turns an order around: what holds for the farthest (nearest) corner holds for every position in the box.
++
++    /** True only if every position in the box passes the distance tests. */
++    private static boolean isInside(final double[] box, final int at, final double x, final double y, final double z, final int range, final double rangeY) {
++        final double dx = Math.max(Math.abs(box[at] - x), Math.abs(box[at + 1] - x));
++        final double dz = Math.max(Math.abs(box[at + 4] - z), Math.abs(box[at + 5] - z));
++        if (!(range >= 0 && dx * dx + dz * dz <= (double)range * (double)range)) {
++            return false;
++        }
++        if (rangeY == -1.0) {
++            return true;
++        }
++        final double dy = Math.max(Math.abs(box[at + 2] - y), Math.abs(box[at + 3] - y));
++        return dy * dy <= rangeY * rangeY;
++    }
++
++    /** True only if no position in the box passes the horizontal distance test. */
++    private static boolean isOutside(final double[] box, final int at, final double x, final double z, final int range) {
++        final double dx = x < box[at] ? box[at] - x : x > box[at + 1] ? box[at + 1] - x : 0.0;
++        final double dz = z < box[at + 4] ? box[at + 4] - z : z > box[at + 5] ? box[at + 5] - z : 0.0;
++        return dx * dx + dz * dz > (double)range * (double)range;
++    }
++
++    /** What the usual loop over the players near the entity would do. Range is the entity's own, rangeY is -1 without a limit. */
++    int compare(
++        final ViewerSet seenBy, final Entity entity, final NearbyPlayers.TrackedChunk chunk, final ReferenceList<ServerPlayer> near,
++        final int range, final double rangeY
++    ) {
++        if (!GROUPS || !this.isReady()) {
++            return UNKNOWN;
++        }
++        final ChunkPos chunkPos = entity.chunkPosition();
++        if (chunk.chunkKey != CoordinateUtils.getChunkKey(chunkPos.x(), chunkPos.z())) {
++            return UNKNOWN;
++        }
++        final ChunkViewers viewers = this.chunkViewers(chunk, near);
++        if (viewers == null) {
++            return UNKNOWN;
++        }
++        final long[] seen = seenBy.bits(this);
++        if (seenBy.hasUnnumbered()) {
++            return UNKNOWN;
++        }
++
++        final int words = this.words;
++        final long[] visible = this.visible;
++        final double x = entity.getX();
++        final double y = entity.getY();
++        final double z = entity.getZ();
++        if (isInside(viewers.box, 0, x, y, z, Math.min(range, viewers.minRange), rangeY)) {
++            System.arraycopy(viewers.sent, 0, visible, 0, words);
++        } else {
++            Arrays.fill(visible, 0L);
++            for (int i = 0; i < viewers.groupCount; ++i) {
++                final int group = viewers.groups[i];
++                final long[] bits = this.groupBits[group];
++                if (isInside(this.groupBox, group * GROUP_FIELDS, x, y, z, Math.min(range, this.groupMinRange[group]), rangeY)) {
++                    for (int word = 0; word < words; ++word) {
++                        visible[word] |= bits[word];
++                    }
++                } else if (!isOutside(this.groupBox, group * GROUP_FIELDS, x, z, Math.min(range, this.groupMaxRange[group]))) {
++                    this.testEdge(bits, x, y, z, range, rangeY);
++                }
++            }
++            for (int word = 0; word < words; ++word) {
++                visible[word] &= viewers.sent[word];
++            }
++        }
++
++        if (entity instanceof final ServerPlayer player) {
++            // ServerPlayer#broadcastToPlayer, and nobody sees a player whose death was told
++            final long forSpectators = !player.broadcastedDeath && player.getCamera() == player ? -1L : 0L;
++            final long forOthers = player.broadcastedDeath || player.isSpectator() ? 0L : -1L;
++            for (int word = 0; word < words; ++word) {
++                visible[word] &= this.spectators[word] & forSpectators | ~this.spectators[word] & forOthers;
++            }
++            final int self = this.slotOf(player.connection);
++            if (self >= 0 && this.players[self] == player) {
++                visible[self >> 6] &= ~(1L << self);
++                if ((seen[self >> 6] & 1L << self) != 0L) {
++                    return UNKNOWN; // only a plugin does this
++                }
++            }
++        }
++        if ((!this.invertedBy.isEmpty() || !entity.visibleByDefault || this.hasIndividual) && !this.applyVisibility(entity, visible)) {
++            return UNKNOWN;
++        }
++
++        long different = 0L;
++        long others = 0L;
++        for (int word = 0; word < words; ++word) {
++            different |= visible[word] ^ seen[word];
++            others |= seen[word] & ~viewers.near[word];
++            this.changed[word] = (visible[word] ^ seen[word]) & viewers.near[word];
++        }
++        this.changedRun = this.run;
++        final int result = different == 0L ? UNCHANGED : others == 0L ? CHANGED : CHANGED_AND_OTHERS;
++        if (GROUPS_CHECK) {
++            this.check(seenBy, entity, near, visible, result);
++        }
++        return result;
++    }
++
++    /** After CHANGED: would the usual loop change this player? */
++    boolean isChanged(final ServerPlayer player) {
++        final int slot = this.slotOf(player.connection);
++        return (this.changed[slot >> 6] & 1L << slot) != 0L;
++    }
++
++    /** False when plugin code ran since the last {@link #compare}: its result may be old, or gone when that code sent something to a crowd. */
++    boolean isCurrent() {
++        return this.ready && this.run == this.changedRun && this.readPluginCalls == this.pluginCalls;
++    }
++
++    private void testEdge(final long[] bits, final double entityX, final double entityY, final double entityZ, final int range, final double rangeY) {
++        for (int word = 0; word < bits.length; ++word) {
++            for (long left = bits[word]; left != 0L; left &= left - 1L) {
++                final int slot = (word << 6) + Long.numberOfTrailingZeros(left);
++                final double dx = this.x[slot] - entityX;
++                final double dz = this.z[slot] - entityZ;
++                final double visibleRange = Math.min(range, this.viewRange[slot]);
++                boolean visible = dx * dx + dz * dz <= (double)range * (double)range && dx * dx + dz * dz <= visibleRange * visibleRange;
++                if (visible && rangeY != -1.0) {
++                    final double dy = this.y[slot] - entityY;
++                    visible = dy * dy <= rangeY * rangeY;
++                }
++                if (visible) {
++                    this.visible[word] |= 1L << slot;
++                }
++            }
++        }
++    }
++
++    /** CraftPlayer#canSee; false if the usual loop has to decide. */
++    private boolean applyVisibility(final Entity entity, final long[] visible) {
++        final long[] inverted = this.invertedBy.get(entity.getUUID());
++        if (inverted != null && entity instanceof ServerPlayer) {
++            final ServerPlayer known = this.level.getServer().getPlayerList().getPlayer(entity.getUUID());
++            if (known != null && known != entity) {
++                return false; // two players with one UUID are the same player to canSee
++            }
++        }
++        final boolean visibleByDefault = entity.visibleByDefault;
++        for (int word = 0; word < visible.length; ++word) {
++            final long shown = inverted == null ? visibleByDefault ? -1L : 0L : visibleByDefault ? ~inverted[word] : inverted[word];
++            for (long left = visible[word] & this.individual[word]; left != 0L; left &= left - 1L) {
++                final int bit = Long.numberOfTrailingZeros(left);
++                if (!this.players[(word << 6) + bit].getBukkitEntity().canSee(entity.getBukkitEntity())) {
++                    visible[word] &= ~(1L << bit);
++                }
++            }
++            visible[word] &= shown | this.individual[word];
++        }
++        return true;
++    }
++
++    // for the checks
++    boolean isVisibilityChanging(final ServerPlayer player) {
++        final int slot = this.slotOf(player.connection);
++        for (int i = 0; i < 20; ++i) {
++            if (player.getBukkitEntity().visibilityVersion() != this.visibilityVersions[slot]) {
++                return true;
++            }
++            java.util.concurrent.locks.LockSupport.parkNanos(100_000L); // the version changes after the map
++        }
++        return false;
++    }
++
++    // -Dopt.crowdGroups.check=true: every player on its own
++    private void check(final ViewerSet seenBy, final Entity entity, final ReferenceList<ServerPlayer> near, final long[] visible, final int result) {
++        final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
++        boolean expectedSame = true;
++        int members = 0;
++        for (int i = 0, len = near.size(); i < len; ++i) {
++            final ServerPlayer player = near.getRawDataUnchecked()[i];
++            final int slot = this.slotOf(player.connection);
++            final boolean seen = seenBy.contains(player.connection);
++            members += seen ? 1 : 0;
++            if (seen != ((seenBy.bits(this)[slot >> 6] & 1L << slot) != 0L)) {
++                OptCheck.fail("crowdGroups", "bits of " + entity + " and " + player + ", seen " + seen);
++            }
++            if (player == entity) {
++                continue;
++            }
++            final boolean expected = tracker.isVisibleReference(player);
++            if (expected != ((visible[slot >> 6] & 1L << slot) != 0L)) {
++                if (this.isVisibilityChanging(player)) {
++                    return; // another region hides or shows something for this player right now; the next run sees it
++                }
++                OptCheck.fail("crowdGroups", entity + " and " + player + ", expected " + expected);
++            }
++            expectedSame &= expected == seen;
++        }
++        expectedSame &= members == seenBy.size();
++        if ((result == UNCHANGED) != expectedSame || (result == CHANGED_AND_OTHERS) != (members != seenBy.size())) {
++            OptCheck.fail("crowdGroups", entity + ": result " + result + ", unchanged " + expectedSame);
++        }
++        OptCheck.count("crowdGroups");
++    }
++}
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 48eaad3bf8093d921812a126a9414b23d1fd5bf8..6ee03b12e288db3ba443f73c837150772fdc7547 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -396,7 +396,12 @@ public class ServerEntity {
+     // Also called at every frame update, which re-adds existing viewers (no-op) and picks up map data that did not exist at pairing
+     private void addFrameMapViewer(final ServerPlayer player, final MapId mapId, final MapItemSavedData data) {
+         data.addFrameViewer(player, this.entity.getId());
++        // crowd viewers start - map renderers are plugin code: what the tracker read before may be old, as may be what they caused to be read
++        final io.papermc.paper.threadedregions.RegionizedWorldData region = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionizedWorldData();
++        if (region != null) region.crowdViewers.invalidate();
+         final Packet<?> packet = data.getUpdatePacket(mapId, player);
++        if (region != null) region.crowdViewers.invalidate();
++        // crowd viewers end
+         if (packet != null) {
+             player.connection.send(packet);
+         }
+diff --git a/net/minecraft/server/level/ViewerSet.java b/net/minecraft/server/level/ViewerSet.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..127e0b6c8fd502af6448860fd27e95e2e159a191
+--- /dev/null
++++ b/net/minecraft/server/level/ViewerSet.java
+@@ -0,0 +1,101 @@
++package net.minecraft.server.level;
++
++import io.papermc.paper.threadedregions.RegionizedWorldData;
++import io.papermc.paper.threadedregions.TickRegionScheduler;
++import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
++import net.minecraft.server.network.ServerPlayerConnection;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The players that see an entity: the same set, with the same iteration order, as the plain one, and beside it the same content as bits, one bit
++ * per player of the region (see {@link CrowdViewers}). The bits are made on first use and follow every add and remove; they are made again when the
++ * numbers of the players change, and when the size shows that something changed the set another way (an iterator of a plugin for example).
++ * <p>
++ * Folia: only for the thread that owns the entity, like the set itself. The entity may come to another region with the bits of the old one. Their
++ * epoch, unique among all regions, tells; the numbers are always those of the region that the current thread ticks, and the set keeps no reference
++ * to a region.
++ */
++final class ViewerSet extends ReferenceOpenHashSet<ServerPlayerConnection> {
++    private long epoch = -1L; // the numbering the bits belong to
++    private int knownSize; // the size the bits belong to
++    private long[] bits = CrowdViewers.NOBODY;
++    private int unnumbered; // members without a number: not in the player list of the region
++
++    /** The numbering the bits belong to, if it is the one of the current region. Otherwise the bits are of no use any more. */
++    private @Nullable CrowdViewers numbering() {
++        if (this.epoch == -1L) {
++            return null;
++        }
++        final RegionizedWorldData region = TickRegionScheduler.getCurrentRegionizedWorldData();
++        if (region != null && region.crowdViewers.epoch() == this.epoch) {
++            return region.crowdViewers;
++        }
++        this.epoch = -1L;
++        return null;
++    }
++
++    @Override
++    public boolean add(final ServerPlayerConnection connection) {
++        final boolean added = super.add(connection);
++        if (added) {
++            final CrowdViewers crowd = this.numbering();
++            if (crowd != null) {
++                ++this.knownSize;
++                this.number(crowd, connection);
++            }
++        }
++        return added;
++    }
++
++    @Override
++    public boolean remove(final Object connection) {
++        final boolean removed = super.remove(connection);
++        if (removed) {
++            final CrowdViewers crowd = this.numbering();
++            if (crowd != null) {
++                --this.knownSize;
++                final int slot = crowd.slotOf(connection);
++                if (slot < 0) {
++                    this.epoch = -1L; // the player may have left the list since it was added: count again
++                } else {
++                    this.bits[slot >> 6] &= ~(1L << slot);
++                }
++            }
++        }
++        return removed;
++    }
++
++    @Override
++    public void clear() {
++        super.clear();
++        this.epoch = -1L;
++    }
++
++    private void number(final CrowdViewers crowd, final ServerPlayerConnection connection) {
++        final int slot = crowd.slotOf(connection);
++        if (slot < 0) {
++            ++this.unnumbered;
++        } else {
++            this.bits[slot >> 6] |= 1L << slot;
++        }
++    }
++
++    /** The members as bits; do not change them. */
++    long[] bits(final CrowdViewers crowd) {
++        if (this.epoch != crowd.epoch() || this.knownSize != this.size) {
++            this.epoch = crowd.epoch();
++            this.knownSize = this.size;
++            this.bits = new long[crowd.words()];
++            this.unnumbered = 0;
++            for (final ServerPlayerConnection connection : this) {
++                this.number(crowd, connection);
++            }
++        }
++        return this.bits;
++    }
++
++    /** Valid after {@link #bits}. */
++    boolean hasUnnumbered() {
++        return this.unnumbered != 0;
++    }
++}
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 2c6430edf2f112e1cfa19e510f640ad590d588c7..5faa46e8708c2bf2e0b4177ce262e470c2f3e751 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -272,6 +272,7 @@ public class ServerGamePacketListenerImpl
+     private static final Component CHAT_VALIDATION_FAILED = Component.translatable("multiplayer.disconnect.chat_validation_failed");
+     private static final Component INVALID_COMMAND_SIGNATURE = Component.translatable("chat.disabled.invalid_command_signature").withStyle(ChatFormatting.RED);
+     public ServerPlayer player;
++    public int crowdSlot = -1; // the number of this player among those of its region, see CrowdViewers; valid only together with the list there
+     public final PlayerChunkSender chunkSender;
+     private int tickCount;
+     private int ackBlockChangesUpTo = -1;

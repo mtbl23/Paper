@@ -1,0 +1,752 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 04:15:26 -0500
+Subject: [PATCH] Entity tracker: one shared packet log instead of a list per
+ viewer
+
+A packet for the viewers of an entity is added once, with the set of its
+viewers, to a log of this run of the tracker of this region. Every
+connection keeps how far it has read; before anything else is sent to
+it, from whatever thread, and at the end of the run, the unread part
+goes into its batch. Its own packets are picked on its event loop. The
+order for each client stays the order of sending.
+
+A connection follows the log of one region at a time. Another region
+that wants to send meanwhile is refused and uses the batch.
+
+-Dopt.crowdLog.off=true restores the old path,
+-Dopt.crowdLog.check=true compares with a list per viewer.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index ff569dbd97e7e028866d105ba29116ad180e1a1d..22d8d7ce4855983a1075abcf47d26103301f1457 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -546,10 +546,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     // prepared; whoever closes it goes on to write the queue.
+     // A window belongs to the tracker run of one region and is known to nobody else: a connection may leave the region, or be closed, while it is
+     // open, and the windows of other regions have nothing to do with it.
+-    private static final boolean TRACKER_BATCH = !Boolean.getBoolean("opt.trackerBatch.off");
++    public static final boolean TRACKER_BATCH = !Boolean.getBoolean("opt.trackerBatch.off");
+     private static final boolean TRACKER_BATCH_CHECK = Boolean.getBoolean("opt.trackerBatch.check");
+     private final Object batchLock = new Object();
+     private volatile @Nullable PacketBatch openBatch; // written under batchLock
++    private final java.util.concurrent.atomic.AtomicInteger batchedPackets = new java.util.concurrent.atomic.AtomicInteger(); // sent, not in sentPackets yet
+     private long batchesOpened; // under batchLock
+     private long batchesWritten; // only by the thread that writes the queue
+ 
+@@ -575,7 +576,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     private static final class PacketBatch extends WrappedConsumer {
+-        private final java.util.ArrayList<SharedPacket> packets = new java.util.ArrayList<>(8); // under batchLock until it is closed, then never changed
++        // under batchLock until it is closed, then never changed; holds SharedPacket and PacketLog.Part
++        private final java.util.ArrayList<Object> packets = new java.util.ArrayList<>(8);
+         private final long number;
+         private volatile boolean closed;
+ 
+@@ -600,13 +602,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             return false;
+         }
+         synchronized (this.batchLock) {
+-            PacketBatch batch = this.openBatch;
+-            if (batch == null) {
+-                batch = new PacketBatch(this.batchesOpened++);
+-                this.openBatch = batch;
+-                this.pendingActions.add(batch);
+-                window.connections.add(this);
+-            }
++            this.takeLogged(window); // packet log
++            final PacketBatch batch = this.openBatch(window); // packet log
+             // shared frames start
+             SharedPacket shared = window.lastShared;
+             if (shared == null || shared.packet != packet) {
+@@ -618,12 +615,111 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         return true;
+     }
+ 
++    /** Under batchLock. The window closes a batch that is made here; without one the caller has to. */
++    private PacketBatch openBatch(final @Nullable BatchWindow window) {
++        PacketBatch batch = this.openBatch;
++        if (batch == null) {
++            batch = new PacketBatch(this.batchesOpened++);
++            this.openBatch = batch;
++            this.pendingActions.add(batch);
++            if (window != null) {
++                window.connections.add(this);
++            }
++        }
++        return batch;
++    }
++
++    // packet log start - the packets a crowd shares, see PacketLog
++    // While a connection takes part, its next packets may be in the log of a region instead of its batch. Everything that sends to the connection,
++    // from whatever thread, takes them into the batch first, under batchLock, so the order is the order of sending as before. The packets then have
++    // their place in the queue. The log is that of the region the player was in when its tracker began to use it, until that run ends; another
++    // region that wants to send meanwhile is refused and uses the batch.
++    private volatile @Nullable PacketLog log; // written under batchLock, only by the thread that adds to this log
++    private int logSlot; // under batchLock
++    private int logRead; // under batchLock
++    private java.util.@Nullable ArrayList<Packet<?>> expectedPackets; // under batchLock, only with opt.crowdLog.check
++    private java.util.@Nullable ArrayList<Integer> expectedIndices;
++
++    /** True if #send without a listener or a flush would only add to the batch, on a thread with an open window. */
++    public boolean canUsePacketLog() {
++        return (this.getClass() == Connection.class || this.getClass() == RateKickingConnection.class) && this.isConnected();
++    }
++
++    /**
++     * From here on this connection gets the packets of the log that have its number among their viewers. False if it follows the log of another
++     * region, where the player was until now.
++     */
++    public boolean attachPacketLog(final PacketLog log, final int slot) {
++        synchronized (this.batchLock) {
++            if (this.log != null) {
++                if (PacketLog.CHECK) io.papermc.paper.optcheck.OptCheck.count("crowdLog.refused");
++                return false;
++            }
++            this.logSlot = slot;
++            this.logRead = log.size();
++            this.log = log;
++            return true;
++        }
++    }
++
++    /** By the thread that attached the log; the window sends what was not sent yet. */
++    public void detachPacketLog(final PacketLog log, final BatchWindow window) {
++        synchronized (this.batchLock) {
++            if (this.log != log) {
++                throw new IllegalStateException("Does not follow this log");
++            }
++            this.takeLogged(window);
++            this.log = null;
++        }
++    }
++
++    /** Under batchLock. */
++    private void takeLogged(final @Nullable BatchWindow window) {
++        final PacketLog log = this.log;
++        if (log == null) {
++            return;
++        }
++        final int size = log.size();
++        if (size == this.logRead) {
++            return;
++        }
++        java.util.ArrayList<Packet<?>> expected = null;
++        if (PacketLog.CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count(window == null ? "crowdLog.beforeAnother" : "crowdLog.part");
++            expected = new java.util.ArrayList<>();
++            while (this.expectedIndices != null && !this.expectedIndices.isEmpty() && this.expectedIndices.getFirst() < size) {
++                this.expectedIndices.removeFirst();
++                expected.add(this.expectedPackets.removeFirst());
++            }
++        }
++        this.openBatch(window).packets.add(new PacketLog.Part(log, this.logSlot, this.logRead, size, expected));
++        this.logRead = size;
++    }
++
++    /** -Dopt.crowdLog.check=true: the next packet of the log is for this connection. */
++    public void expectLogged(final PacketLog log, final Packet<?> packet) {
++        synchronized (this.batchLock) {
++            if (this.log != log) {
++                io.papermc.paper.optcheck.OptCheck.fail("crowdLog", "not attached: " + this.getPlayer());
++            }
++            if (this.expectedPackets == null) {
++                this.expectedPackets = new java.util.ArrayList<>();
++                this.expectedIndices = new java.util.ArrayList<>();
++            }
++            this.expectedPackets.add(packet);
++            this.expectedIndices.add(log.size());
++        }
++    }
++    // packet log end
++
+     /** Before anything is added to the queue; the caller writes the queue afterwards. */
+     private void closeBatch() {
+-        if (this.openBatch == null) {
++        // packet log - the log first: detachPacketLog fills the batch and then forgets the log, so a thread that finds no log finds the batch
++        if (this.log == null && this.openBatch == null) {
+             return;
+         }
+         synchronized (this.batchLock) {
++            this.takeLogged(null); // packet log
+             final PacketBatch batch = this.openBatch;
+             if (batch != null) { // else another thread was faster
+                 this.openBatch = null;
+@@ -633,7 +729,6 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     private void sendBatch(final PacketBatch batch) {
+-        this.sentPackets += batch.packets.size();
+         if (TRACKER_BATCH_CHECK) {
+             io.papermc.paper.optcheck.OptCheck.count("trackerBatch");
+             if (!batch.closed || batch.packets.isEmpty() || batch.number != this.batchesWritten++) {
+@@ -647,10 +742,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+     }
+ 
+-    private void writeBatch(final java.util.ArrayList<SharedPacket> batch) {
++    private void writeBatch(final java.util.ArrayList<Object> batch) {
+         // shared frames start - write runs of packets as one buffer, made of bytes that are encoded once for all viewers; see SharedPacket
+-        final SharedPacket[] packets = batch.toArray(new SharedPacket[0]);
++        final SharedPacket[] packets = PacketLog.unpack(batch); // packet log
+         final int len = packets.length;
++        this.batchedPackets.addAndGet(len); // packet log - only known here
+         for (int i = 0; i < len; ++i) {
+             if (SharedPacket.ENABLED && len > 1 && this.isConnected()) {
+                 try {
+@@ -870,6 +966,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     protected void tickSecond() {
++        this.sentPackets += this.batchedPackets.getAndSet(0); // Tracker batch
+         this.averageSentPackets = Mth.lerp(0.75F, this.sentPackets, this.averageSentPackets);
+         this.averageReceivedPackets = Mth.lerp(0.75F, this.receivedPackets, this.averageReceivedPackets);
+         this.sentPackets = 0;
+@@ -1181,7 +1278,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+                 }
+                 // Tracker batch start
+                 if (consumer instanceof PacketBatch batch) {
+-                    for (final SharedPacket shared : batch.packets) { // shared frames
++                    for (final SharedPacket shared : PacketLog.unpack(batch.packets)) { // shared frames // packet log
+                         queuedPackets.add(new PacketSendAction(shared.packet, null, false)); // shared frames
+                     }
+                 }
+diff --git a/net/minecraft/network/PacketLog.java b/net/minecraft/network/PacketLog.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..db2c9c6292b30059073cfb4eecf157df617e1424
+--- /dev/null
++++ b/net/minecraft/network/PacketLog.java
+@@ -0,0 +1,114 @@
++package net.minecraft.network;
++
++import java.util.Arrays;
++import net.minecraft.network.protocol.Packet;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The packets the entity tracker of a region sends to many players at once, in order, each with the set of its viewers (one bit per player, see
++ * CrowdViewers). The thread of the region adds a packet once instead of once per viewer. A connection that takes part remembers how far it has
++ * read; when the log is closed, or something else is sent to it from whatever thread, the part it has not read yet becomes one entry of its batch
++ * (see Connection#takeLogged), and its own packets are picked from that part on its event loop.
++ * <p>
++ * Folia: a log belongs to one run of the tracker of one region, and only the thread that ticks this region adds. A connection follows one log at a
++ * time. Any thread may read what is before the size it has seen: entries never change.
++ */
++public final class PacketLog {
++    public static final boolean CHECK = Boolean.getBoolean("opt.crowdLog.check");
++
++    private static final ClassValue<Boolean> PLAIN_DISPATCH = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            try {
++                return type.getMethod("onPacketDispatch", net.minecraft.server.level.ServerPlayer.class).getDeclaringClass() == Packet.class;
++            } catch (final ReflectiveOperationException | LinkageError e) {
++                return false;
++            }
++        }
++    };
++
++    private volatile SharedPacket[] packets = new SharedPacket[64];
++    private volatile long[][] viewers = new long[64][];
++    private volatile int size;
++
++    /** False for a packet that needs something done for each player when it is sent. */
++    public static boolean accepts(final Packet<?> packet) {
++        if (!PLAIN_DISPATCH.get(packet.getClass()) || packet.isTerminal() || !packet.isReady()) {
++            return false; // a packet that is not ready keeps its own place in the queue
++        }
++        final java.util.List<Packet<?>> extraPackets = packet.getExtraPackets();
++        return extraPackets == null || extraPackets.isEmpty();
++    }
++
++    /** The viewers must not change afterwards. */
++    public void add(final Packet<?> packet, final long[] viewers) {
++        final int index = this.size;
++        SharedPacket[] packets = this.packets;
++        long[][] allViewers = this.viewers;
++        if (index == packets.length) {
++            this.packets = packets = Arrays.copyOf(packets, index * 2);
++            this.viewers = allViewers = Arrays.copyOf(allViewers, index * 2);
++        }
++        packets[index] = new SharedPacket(packet);
++        allViewers[index] = viewers;
++        this.size = index + 1; // makes the entry visible to other threads
++    }
++
++    int size() {
++        return this.size;
++    }
++
++    /** The packets from one index to another, for the player with this number. Expected (opt.crowdLog.check) is what a list of its own would hold. */
++    record Part(PacketLog log, int slot, int from, int to, java.util.@Nullable List<Packet<?>> expected) {
++    }
++
++    /** The packets of a closed batch, which holds SharedPacket and Part, in order. */
++    static SharedPacket[] unpack(final java.util.ArrayList<Object> batch) {
++        SharedPacket[] ret = new SharedPacket[Math.max(16, batch.size())];
++        int count = 0;
++        for (int i = 0, len = batch.size(); i < len; ++i) {
++            if (batch.get(i) instanceof final SharedPacket packet) {
++                if (count == ret.length) {
++                    ret = Arrays.copyOf(ret, count * 2);
++                }
++                ret[count++] = packet;
++                continue;
++            }
++            final Part part = (Part)batch.get(i);
++            final SharedPacket[] packets = part.log.packets;
++            final long[][] viewers = part.log.viewers;
++            final int word = part.slot >> 6;
++            final long bit = 1L << part.slot;
++            final int first = count;
++            long[] last = null; // packets of one entity follow each other and have the same viewers
++            boolean addressed = false;
++            for (int index = part.from; index < part.to; ++index) {
++                if (viewers[index] != last) {
++                    last = viewers[index];
++                    addressed = (last[word] & bit) != 0L;
++                }
++                if (addressed) {
++                    if (count == ret.length) {
++                        ret = Arrays.copyOf(ret, count * 2);
++                    }
++                    ret[count++] = packets[index];
++                }
++            }
++            if (part.expected != null) {
++                check(part, ret, first, count);
++            }
++        }
++        return count == ret.length ? ret : Arrays.copyOf(ret, count);
++    }
++
++    private static void check(final Part part, final SharedPacket[] packets, final int from, final int to) {
++        boolean same = part.expected.size() == to - from;
++        for (int i = from; same && i < to; ++i) {
++            same = packets[i].packet == part.expected.get(i - from);
++        }
++        io.papermc.paper.optcheck.OptCheck.count("crowdLog");
++        if (!same) {
++            io.papermc.paper.optcheck.OptCheck.fail("crowdLog", "player " + part.slot + ": " + (to - from) + " packets, expected " + part.expected.size());
++        }
++    }
++}
+diff --git a/net/minecraft/network/SharedPacket.java b/net/minecraft/network/SharedPacket.java
+index 026db99aa7889504f0278923cc1a80b139a5ecfc..dd570529d74cf74864c53c8f38fd44249ba612df 100644
+--- a/net/minecraft/network/SharedPacket.java
++++ b/net/minecraft/network/SharedPacket.java
+@@ -48,12 +48,19 @@ final class SharedPacket {
+     );
+ 
+     final Packet<?> packet;
+-    private final boolean hasLocale;
++    private byte locale; // 0 not looked up yet, 1 the same bytes for every locale, 2 not; always the same answer, so it does not matter who writes it
+     private volatile @Nullable Frame frames;
+ 
+     SharedPacket(final Packet<?> packet) {
+         this.packet = packet;
+-        this.hasLocale = !WITHOUT_LOCALE.contains(packet.getClass());
++    }
++
++    private boolean hasLocale() {
++        byte locale = this.locale;
++        if (locale == 0) {
++            this.locale = locale = WITHOUT_LOCALE.contains(this.packet.getClass()) ? (byte)1 : (byte)2;
++        }
++        return locale == 2;
+     }
+ 
+     /** Without bytes: the packet has to be written the usual way (it does not encode, is too large, or changes the pipeline). */
+@@ -71,7 +78,7 @@ final class SharedPacket {
+     }
+ 
+     private byte @Nullable [] frame(final Pipeline pipeline) {
+-        final Locale locale = this.hasLocale ? pipeline.locale : null;
++        final Locale locale = this.hasLocale() ? pipeline.locale : null;
+         Frame frame = find(this.frames, locale, pipeline.threshold);
+         if (frame == null) {
+             synchronized (this) {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 89bdb711d2e30884c17063b213d01afceb4cdf58..7045466b84437f632c30221dab7e3965dfd2b5bf 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1162,7 +1162,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         worldData.batchWindow = batchWindow; // Tracker batch
+         worldData.iteratingTrackerEntities = true; // Folia - region threading
+         final CrowdViewers crowdViewers = worldData.crowdViewers; // crowd viewers
+-        crowdViewers.begin(); // crowd viewers
++        crowdViewers.begin(batchWindow); // crowd viewers
+         try {
+             // opt-tracker start - trackers beside the entities
+             final TrackedEntityList trackerEntities = worldData.trackerEntities; // Folia - region threading
+@@ -1183,11 +1183,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$tick(nearbyPlayers.getChunk(entity.chunkPosition())); // Folia - region threading
+                 if (((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$hasPlayers()
+                     || ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)entity).moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING)) {
++                    crowdViewers.sending = tracker; // crowd viewers
+                     tracker.serverEntity.sendChanges();
++                    crowdViewers.sending = null; // crowd viewers
+                 }
+             }
+         } finally {
+-            crowdViewers.end(); // crowd viewers
++            crowdViewers.end(); // crowd viewers - before the window closes, which sends what the connections had in the log
+             // Tracker batch start
+             worldData.batchWindow = null;
+             if (batchWindow != null) {
+@@ -1579,6 +1581,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+         @Override
+         public void sendToTrackingPlayers(final Packet<? super ClientGamePacketListener> packet) {
++            if (this.seenBy.size() >= CrowdViewers.MIN_PLAYERS && CrowdViewers.broadcast(this, (ViewerSet)this.seenBy, packet, null)) { // crowd viewers
++                return;
++            }
+             for (ServerPlayerConnection connection : this.seenBy) {
+                 connection.send(packet);
+             }
+@@ -1586,6 +1591,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+         @Override
+         public void sendToTrackingPlayersAndSelf(final Packet<? super ClientGamePacketListener> packet) {
++            // crowd viewers start - a tracker class of a plugin may send its own way
++            if (this.seenBy.size() >= CrowdViewers.MIN_PLAYERS && this.getClass() == TrackedEntity.class && this.entity instanceof ServerPlayer self
++                && CrowdViewers.broadcast(this, (ViewerSet)this.seenBy, packet, self)) {
++                return;
++            }
++            // crowd viewers end
+             this.sendToTrackingPlayers(packet);
+             if (this.entity instanceof ServerPlayer player) {
+                 player.connection.send(packet);
+diff --git a/net/minecraft/server/level/CrowdViewers.java b/net/minecraft/server/level/CrowdViewers.java
+index b8176606e2a0dffacdf3da030f3a7b2803dc35b0..d67bf1b43465c7b13fce04321ea91dc8d9cad4eb 100644
+--- a/net/minecraft/server/level/CrowdViewers.java
++++ b/net/minecraft/server/level/CrowdViewers.java
+@@ -7,6 +7,8 @@ import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
+ import ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer;
+ import ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader;
+ import io.papermc.paper.optcheck.OptCheck;
++import io.papermc.paper.threadedregions.RegionizedWorldData;
++import io.papermc.paper.threadedregions.TickRegionScheduler;
+ import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+ import java.util.Arrays;
+ import java.util.HashMap;
+@@ -14,6 +16,9 @@ import java.util.List;
+ import java.util.Map;
+ import java.util.UUID;
+ import java.util.concurrent.atomic.AtomicLong;
++import net.minecraft.network.Connection;
++import net.minecraft.network.PacketLog;
++import net.minecraft.network.protocol.Packet;
+ import net.minecraft.server.network.ServerGamePacketListenerImpl;
+ import net.minecraft.server.network.ServerPlayerConnection;
+ import net.minecraft.util.Mth;
+@@ -24,11 +29,15 @@ import org.jspecify.annotations.Nullable;
+ 
+ /**
+  * The players of a region as the entity tracker sees them in a crowd. Every player has a number, a set of players is a few words of bits, and the
+- * players are grouped by the chunk they stand in. That tells whether anybody starts or stops seeing an entity without looking at every player near
+- * it ({@link #compare}): a group that is within the tracking range with its farthest corner, or outside with its nearest one, is decided as a whole;
+- * only the players of a group on the edge are tested one by one. Everything else the tracker asks (chunk sent, spectators, hidden entities) is a set
+- * as well. When the result is the set of players that see the entity already, there is nothing to do; otherwise only the players that differ are
+- * updated, in the order of the usual loop, which takes over as soon as plugin code ran.
++ * players are grouped by the chunk they stand in. That answers two questions for an entity without looking at every player near it:
++ * <p>
++ * Does anybody start or stop seeing it? ({@link #compare}) A group that is within the tracking range with its farthest corner, or outside with
++ * its nearest one, is decided as a whole; only the players of a group on the edge are tested one by one. Everything else the tracker asks (chunk
++ * sent, spectators, hidden entities) is a set as well. When the result is the set of players that see the entity already, there is nothing to do;
++ * otherwise only the players that differ are updated, in the order of the usual loop, which takes over as soon as plugin code ran.
++ * <p>
++ * Who gets this packet? ({@link #broadcast}) The packet is written once, with the set of its viewers, to a log that all connections share; each
++ * connection picks its packets on its own event loop. See {@link PacketLog}.
+  * <p>
+  * All of this is read once per run of the tracker and holds until plugin code runs (an event with a listener, a map renderer, a tracker or entity
+  * class of a plugin); then it is read again.
+@@ -40,11 +49,12 @@ import org.jspecify.annotations.Nullable;
+ public final class CrowdViewers {
+     private static final boolean GROUPS = !Boolean.getBoolean("opt.crowdGroups.off");
+     static final boolean GROUPS_CHECK = Boolean.getBoolean("opt.crowdGroups.check");
++    private static final boolean LOG = !Boolean.getBoolean("opt.crowdLog.off") && Connection.TRACKER_BATCH;
+     /** Below this number of players near an entity the usual loops are cheaper. */
+     static final int MIN_PLAYERS = Math.max(1, Integer.getInteger("opt.crowd.minPlayers", 24));
+     /** Plugin code that runs in the tracker again and again: go on with the usual loops for the rest of the tick. */
+     private static final int MAX_READS = 32;
+-    public static final boolean ENABLED = GROUPS;
++    public static final boolean ENABLED = GROUPS || LOG;
+     static final long[] NOBODY = new long[0];
+ 
+     private static final ClassValue<Boolean> PLAIN_BROADCAST = new ClassValue<>() {
+@@ -85,6 +95,8 @@ public final class CrowdViewers {
+     private long[] spectators = NOBODY;
+     private long[] individual = NOBODY; // CraftPlayer classes of plugins, which may answer canSee in their own way
+     private boolean hasIndividual;
++    private long[] loggable = NOBODY; // the players the packet log can serve
++    private boolean allLoggable;
+     private final Map<UUID, long[]> invertedBy = new HashMap<>(); // entity to the players whose hide or show changed what they see of it
+     private long invertedEpoch = -1L;
+ 
+@@ -109,6 +121,11 @@ public final class CrowdViewers {
+     /** As CHANGED, but there may also be somebody who is not near the entity and sees it. */
+     static final int CHANGED_AND_OTHERS = 3;
+ 
++    ChunkMap.@Nullable TrackedEntity sending; // whose changes the tracker sends now
++    private Connection.@Nullable BatchWindow window; // of this run
++    private @Nullable PacketLog log;
++    private long[] logAttached = NOBODY;
++
+     public CrowdViewers(final ServerLevel level, final List<ServerPlayer> localPlayers) {
+         this.level = level;
+         this.localPlayers = localPlayers;
+@@ -135,15 +152,19 @@ public final class CrowdViewers {
+         return PLAIN_BROADCAST.get(entity.getClass());
+     }
+ 
+-    /** Before the tracker runs. */
+-    void begin() {
++    /** Before the tracker runs; the window for the packet batches is open, or null without batches. */
++    void begin(final Connection.@Nullable BatchWindow window) {
+         this.open = true;
++        this.window = window;
+         this.ready = false;
+         this.reads = 0;
+     }
+ 
+-    /** After the tracker ran. */
++    /** After the tracker ran, before the window closes. */
+     void end() {
++        this.closeLog();
++        this.sending = null;
++        this.window = null;
+         this.open = false;
+         this.ready = false;
+         if (this.reads == 0) { // no crowd any more: do not keep the players
+@@ -171,6 +192,7 @@ public final class CrowdViewers {
+ 
+     /** Plugin code that is not an event listener runs next, or ran. */
+     void invalidate() {
++        this.closeLog();
+         this.ready = false;
+     }
+ 
+@@ -205,9 +227,11 @@ public final class CrowdViewers {
+         final int words = this.words;
+         this.spectators = new long[words];
+         this.individual = new long[words];
++        this.loggable = new long[words];
+         this.visible = new long[words];
+         this.changed = new long[words];
+         this.hasIndividual = false;
++        this.allLoggable = true;
+         this.groupIds.clear();
+         this.groupCount = 0;
+         boolean sameInverted = this.invertedEpoch == this.epoch;
+@@ -223,6 +247,11 @@ public final class CrowdViewers {
+             if (player.isSpectator()) {
+                 this.spectators[word] |= bit;
+             }
++            if (player.connection != null && player.connection.canUsePacketLog()) {
++                this.loggable[word] |= bit;
++            } else {
++                this.allLoggable = false;
++            }
+             final CraftPlayer bukkitPlayer = player.getBukkitEntity();
+             if (bukkitPlayer.getClass() != CraftPlayer.class) {
+                 this.individual[word] |= bit;
+@@ -614,4 +643,108 @@ public final class CrowdViewers {
+         }
+         OptCheck.count("crowdGroups");
+     }
++
++    /**
++     * Sends a packet to everybody who sees an entity, and then to self, as ServerPlayerConnection#send for each of them does. False if it did
++     * nothing and the usual loop has to.
++     */
++    static boolean broadcast(final ChunkMap.TrackedEntity tracker, final ViewerSet seenBy, final Packet<?> packet, final @Nullable ServerPlayer self) {
++        if (!LOG) {
++            return false;
++        }
++        // only what the tracker of the region of this thread sends for the entity it is at: every other call, from whatever thread, goes the usual way
++        final RegionizedWorldData region = TickRegionScheduler.getCurrentRegionizedWorldData();
++        return region != null && region.crowdViewers.sending == tracker && region.crowdViewers.log(seenBy, packet, self);
++    }
++
++    private boolean log(final ViewerSet seenBy, final Packet<?> packet, final @Nullable ServerPlayer self) {
++        if (this.window == null || !PacketLog.accepts(packet) || !this.isReady()) {
++            return false;
++        }
++        long[] recipients = seenBy.recipients(this, this.loggable, this.allLoggable, this.run);
++        if (!this.attach(recipients)) {
++            seenBy.forgetRecipients();
++            recipients = seenBy.recipients(this, this.loggable, this.allLoggable, this.run);
++        }
++        final long[] viewers = recipients;
++        boolean selfLogged = false;
++        if (self != null) {
++            final int slot = this.slotOf(self.connection);
++            if (slot >= 0 && (this.loggable[slot >> 6] & ~seenBy.bits(this)[slot >> 6] & 1L << slot) != 0L) {
++                final long[] withSelf = recipients.clone();
++                withSelf[slot >> 6] |= 1L << slot;
++                if (this.attach(withSelf)) {
++                    recipients = withSelf;
++                    selfLogged = true;
++                }
++            }
++        }
++
++        final PacketLog log = this.log;
++        if (PacketLog.CHECK) {
++            for (final ServerPlayerConnection connection : seenBy) {
++                if (this.isIn(viewers, connection)) {
++                    ((ServerGamePacketListenerImpl)connection).connection.expectLogged(log, packet);
++                }
++            }
++            if (selfLogged) {
++                self.connection.connection.expectLogged(log, packet);
++            }
++        }
++        log.add(packet, recipients);
++
++        if (seenBy.direct() != 0) {
++            for (final ServerPlayerConnection connection : seenBy) {
++                if (!this.isIn(viewers, connection)) {
++                    connection.send(packet);
++                }
++            }
++        }
++        if (self != null && !selfLogged) {
++            self.connection.send(packet);
++        }
++        return true;
++    }
++
++    /** False if some of the players can not take part; they are not loggable any more. */
++    private boolean attach(final long[] recipients) {
++        PacketLog log = this.log;
++        if (log == null) {
++            this.log = log = new PacketLog();
++            this.logAttached = new long[this.words];
++        }
++        boolean all = true;
++        for (int word = 0; word < recipients.length; ++word) {
++            for (long left = recipients[word] & ~this.logAttached[word]; left != 0L; left &= left - 1L) {
++                final int slot = (word << 6) + Long.numberOfTrailingZeros(left);
++                if (((ServerGamePacketListenerImpl)this.connections[slot]).connection.attachPacketLog(log, slot)) {
++                    this.logAttached[word] |= 1L << slot;
++                } else {
++                    this.loggable[word] &= ~(1L << slot);
++                    this.allLoggable = false;
++                    all = false;
++                }
++            }
++        }
++        return all;
++    }
++
++    private boolean isIn(final long[] bits, final ServerPlayerConnection connection) {
++        final int slot = this.slotOf(connection);
++        return slot >= 0 && (bits[slot >> 6] & 1L << slot) != 0L;
++    }
++
++    /** Every connection that takes part gets its part of the log into its batch, which is sent as usual. */
++    private void closeLog() {
++        final PacketLog log = this.log;
++        if (log == null) {
++            return;
++        }
++        this.log = null;
++        for (int word = 0; word < this.logAttached.length; ++word) {
++            for (long left = this.logAttached[word]; left != 0L; left &= left - 1L) {
++                ((ServerGamePacketListenerImpl)this.connections[(word << 6) + Long.numberOfTrailingZeros(left)]).connection.detachPacketLog(log, this.window);
++            }
++        }
++    }
+ }
+diff --git a/net/minecraft/server/level/ViewerSet.java b/net/minecraft/server/level/ViewerSet.java
+index 127e0b6c8fd502af6448860fd27e95e2e159a191..312b546600f31bde77d6e789dcab03997aee2875 100644
+--- a/net/minecraft/server/level/ViewerSet.java
++++ b/net/minecraft/server/level/ViewerSet.java
+@@ -20,6 +20,9 @@ final class ViewerSet extends ReferenceOpenHashSet<ServerPlayerConnection> {
+     private int knownSize; // the size the bits belong to
+     private long[] bits = CrowdViewers.NOBODY;
+     private int unnumbered; // members without a number: not in the player list of the region
++    private long @Nullable [] recipients; // a copy that never changes, for the packet log; null when the set changed
++    private long recipientsRun; // compared only while the epoch is the same, so never with a run of another region
++    private int direct;
+ 
+     /** The numbering the bits belong to, if it is the one of the current region. Otherwise the bits are of no use any more. */
+     private @Nullable CrowdViewers numbering() {
+@@ -40,6 +43,7 @@ final class ViewerSet extends ReferenceOpenHashSet<ServerPlayerConnection> {
+         if (added) {
+             final CrowdViewers crowd = this.numbering();
+             if (crowd != null) {
++                this.recipients = null;
+                 ++this.knownSize;
+                 this.number(crowd, connection);
+             }
+@@ -53,6 +57,7 @@ final class ViewerSet extends ReferenceOpenHashSet<ServerPlayerConnection> {
+         if (removed) {
+             final CrowdViewers crowd = this.numbering();
+             if (crowd != null) {
++                this.recipients = null;
+                 --this.knownSize;
+                 final int slot = crowd.slotOf(connection);
+                 if (slot < 0) {
+@@ -87,6 +92,7 @@ final class ViewerSet extends ReferenceOpenHashSet<ServerPlayerConnection> {
+             this.knownSize = this.size;
+             this.bits = new long[crowd.words()];
+             this.unnumbered = 0;
++            this.recipients = null;
+             for (final ServerPlayerConnection connection : this) {
+                 this.number(crowd, connection);
+             }
+@@ -98,4 +104,32 @@ final class ViewerSet extends ReferenceOpenHashSet<ServerPlayerConnection> {
+     boolean hasUnnumbered() {
+         return this.unnumbered != 0;
+     }
++
++    /** The members the packet log can serve; the array is never changed. */
++    long[] recipients(final CrowdViewers crowd, final long[] loggable, final boolean allLoggable, final long run) {
++        final long[] bits = this.bits(crowd);
++        // without a player that has to be served directly the copy holds until the set changes
++        if (this.recipients == null || !(allLoggable && this.direct == this.unnumbered) && this.recipientsRun != run) {
++            final long[] recipients = new long[bits.length];
++            int count = 0;
++            for (int i = 0; i < bits.length; ++i) {
++                recipients[i] = bits[i] & loggable[i];
++                count += Long.bitCount(recipients[i]);
++            }
++            this.recipients = recipients;
++            this.recipientsRun = run;
++            this.direct = this.size - count;
++        }
++        return this.recipients;
++    }
++
++    /** A player among them can not take part in the packet log after all. */
++    void forgetRecipients() {
++        this.recipients = null;
++    }
++
++    /** The number of members that are not among {@link #recipients}. */
++    int direct() {
++        return this.direct;
++    }
+ }
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 010180899d69d0457dcc9feee4f1c062c5354995..721ecbe01c8735a4d9157b31f4ad54e0c1b4a52a 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -291,6 +291,13 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         }
+     }
+ 
++    // packet log start
++    /** True if #send of a usual packet, on a thread with an open window, would only add it to the batch of the connection. */
++    public boolean canUsePacketLog() {
++        return this.getClass() == ServerGamePacketListenerImpl.class && this.suspendFlushingOnServerThread && this.connection.canUsePacketLog();
++    }
++    // packet log end
++
+     public void suspendFlushing() {
+         this.suspendFlushingOnServerThread = true;
+     }
