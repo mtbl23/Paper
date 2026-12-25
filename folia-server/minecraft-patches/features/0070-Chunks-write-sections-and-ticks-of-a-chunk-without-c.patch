@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:49:33 -0500
+Subject: [PATCH] Chunks: write sections and ticks of a chunk without codecs
+
+The same as for reading. In addition a palette container is packed as it is
+when its palette has the smallest size and every entry is in use, which
+holds for nearly all sections that come from a file. Before, all 4096
+values were read out, counted and put together again to the same longs.
+
+-Dopt.directChunkWrite.off=true restores the old path,
+-Dopt.directChunkWrite.check=true compares with the codecs and with the
+full packing.
+
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index a18e14fdc8edc7c4620de110905f8bd24dd0b178..882bdfbcd94708332fed8ce8c4a177e68fd49f6b 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -355,8 +355,78 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+     // Paper end - optimise PalettedContainer packing
+ 
++    // Direct chunk write start
++    private static final boolean DIRECT_WRITE = !Boolean.getBoolean("opt.directChunkWrite.off");
++    private static final boolean DIRECT_WRITE_CHECK = Boolean.getBoolean("opt.directChunkWrite.check");
++
++    /** The palette and the data of a packed container, null for data without bits. The array belongs to the caller. */
++    public record RawPacked<T>(List<T> palette, long @Nullable [] data, int bits) {}
++
+     @Override
+-    public synchronized PalettedContainerRO.PackedData<T> pack(final Strategy<T> strategy) { // Paper - synchronize
++    public PalettedContainerRO.PackedData<T> pack(final Strategy<T> strategy) {
++        final RawPacked<T> packed = this.packRaw(strategy);
++        return new PalettedContainerRO.PackedData<>(packed.palette(), packed.data() == null ? Optional.empty() : Optional.of(Arrays.stream(packed.data())), packed.bits());
++    }
++
++    /** Whether every entry of the palette is used by at least one value, and no value is outside of the palette. For at most 6 bits. */
++    private static boolean usesWholePalette(final long[] data, final int bits, final int size, final int paletteSize) {
++        final int valuesPerLong = Long.SIZE / bits;
++        final long mask = (1L << bits) - 1L;
++        final long wanted = -1L >>> Long.SIZE - paletteSize;
++        long seen = 0L;
++        long previous = ~data[0];
++        for (int index = 0, length = data.length; index < length; ++index) {
++            long value = data[index];
++            if (value == previous) {
++                continue; // most of the terrain
++            }
++            previous = value;
++            for (int i = index == length - 1 ? size - index * valuesPerLong : valuesPerLong; i > 0; --i) {
++                seen |= 1L << (value & mask);
++                value >>>= bits;
++            }
++        }
++        return seen == wanted;
++    }
++
++    public synchronized RawPacked<T> packRaw(final Strategy<T> strategy) {
++        final RawPacked<T> ret = DIRECT_WRITE ? this.packUnchanged(strategy) : null;
++        if (ret == null) {
++            return this.packReadout(strategy);
++        }
++        if (DIRECT_WRITE_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("directChunkWrite.unchanged");
++            final RawPacked<T> expected = this.packReadout(strategy);
++            if (!expected.palette().equals(ret.palette()) || !Arrays.equals(expected.data(), ret.data()) || expected.bits() != ret.bits()) {
++                io.papermc.paper.optcheck.OptCheck.fail("directChunkWrite", "expected " + expected + ", got " + ret);
++            }
++        }
++        return ret;
++    }
++
++    /** The palette and data as they are, if that is what packing gives, which is so for most sections. */
++    private @Nullable RawPacked<T> packUnchanged(final Strategy<T> strategy) {
++        final PalettedContainer.Data<T> data = this.data;
++        final BitStorage storage = data.storage();
++        final Palette<T> palette = data.palette();
++        final int bits = storage.getBits();
++        final int paletteSize = palette.getSize();
++        if (!(storage instanceof SimpleBitStorage) || bits > 6 || paletteSize <= 1 || strategy.getConfigurationForPaletteSize(paletteSize).bitsInStorage() != bits) {
++            return null;
++        }
++        final long[] raw = storage.getRaw().clone(); // looked at after copying, as in packReadout
++        if (!usesWholePalette(raw, bits, storage.getSize(), paletteSize)) {
++            return null;
++        }
++        final List<T> values = new java.util.ArrayList<>(paletteSize);
++        for (int i = 0; i < paletteSize; ++i) {
++            values.add(palette.valueFor(i));
++        }
++        return new RawPacked<>(values, raw, bits);
++    }
++
++    private RawPacked<T> packReadout(final Strategy<T> strategy) {
++    // Direct chunk write end
+         // Paper start - optimise PalettedContainer packing
+         this.acquire();
+ 
+@@ -403,7 +473,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+                         validate(oldPalette, cpy, bitsToUse, storage, palette);
+                     }
+ 
+-                    return new PalettedContainerRO.PackedData<>(oldPalette, Optional.of(Arrays.stream(cpy)), bitsToUse);
++                    return new RawPacked<>(oldPalette, cpy, bitsToUse); // Direct chunk write
+                 } else {
+                     final Object[] newPaletteRaw = readoutCache.newPalette;
+                     java.util.Objects.checkFromToIndex(0, readoutCache.newPaletteCount, newPaletteRaw.length);
+@@ -426,8 +496,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+                 validate(newPalette, dataArray, bitsToUse, storage, palette);
+             }
+ 
+-            // why does this trash use streams...?
+-            return new PalettedContainerRO.PackedData<>(newPalette, dataArray == null ? Optional.empty() : Optional.of(Arrays.stream(dataArray)), bitsToUse);
++            return new RawPacked<>(newPalette, dataArray, bitsToUse); // Direct chunk write
+         } finally {
+             this.release();
+         }
+diff --git a/net/minecraft/world/level/chunk/storage/DirectChunkWriter.java b/net/minecraft/world/level/chunk/storage/DirectChunkWriter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eec415623c3459604ba9e8a8661695704947fda9
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/storage/DirectChunkWriter.java
+@@ -0,0 +1,111 @@
++package net.minecraft.world.level.chunk.storage;
++
++import com.mojang.serialization.Codec;
++import io.papermc.paper.optcheck.OptCheck;
++import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
++import java.util.ArrayList;
++import java.util.List;
++import net.minecraft.core.Holder;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.IntTag;
++import net.minecraft.nbt.ListTag;
++import net.minecraft.nbt.LongArrayTag;
++import net.minecraft.nbt.NbtOps;
++import net.minecraft.nbt.Tag;
++import net.minecraft.world.level.biome.Biome;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.PalettedContainer;
++import net.minecraft.world.level.chunk.PalettedContainerFactory;
++import net.minecraft.world.level.chunk.PalettedContainerRO;
++import net.minecraft.world.level.chunk.Strategy;
++import net.minecraft.world.level.material.Fluid;
++import net.minecraft.world.ticks.SavedTick;
++
++/**
++ * Makes the tags of the sections and scheduled ticks of a chunk without going through codecs. The tags of single palette entries are
++ * shared by all chunks. What a codec refuses is left to the codec.
++ */
++final class DirectChunkWriter {
++    static final boolean ENABLED = !Boolean.getBoolean("opt.directChunkWrite.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.directChunkWrite.check");
++
++    private DirectChunkWriter() {}
++
++    static Tag blockStates(final PalettedContainer<BlockState> states, final PalettedContainerFactory factory) {
++        return container(states, factory.blockStatesStrategy(), KnownTags.BLOCK_STATES, factory.blockStatesContainerCodec());
++    }
++
++    static Tag biomes(final PalettedContainerRO<Holder<Biome>> biomes, final PalettedContainerFactory factory) {
++        return container(biomes, factory.biomeStrategy(), factory.biomeTags(), factory.biomeContainerCodec());
++    }
++
++    static Tag blockTicks(final List<SavedTick<Block>> ticks, final Codec<List<SavedTick<Block>>> codec) {
++        return ticks(ticks, KnownTags.BLOCKS, codec);
++    }
++
++    static Tag fluidTicks(final List<SavedTick<Fluid>> ticks, final Codec<List<SavedTick<Fluid>>> codec) {
++        return ticks(ticks, KnownTags.FLUIDS, codec);
++    }
++
++    private static <T, C extends PalettedContainerRO<T>> Tag container(final C container, final Strategy<T> strategy, final KnownTags<T> known, final Codec<C> codec) {
++        if (!(container instanceof PalettedContainer<?>)) {
++            return codec.encodeStart(NbtOps.INSTANCE, container).getOrThrow();
++        }
++        final PalettedContainer.RawPacked<T> packed = ((PalettedContainer<T>)(PalettedContainerRO<T>)container).packRaw(strategy);
++        final List<T> values = packed.palette();
++        final List<Tag> palette = new ArrayList<>(values.size());
++        for (int i = 0, len = values.size(); i < len; ++i) {
++            final Tag tag = known.encode(values.get(i));
++            if (tag == null) {
++                return codec.encodeStart(NbtOps.INSTANCE, container).getOrThrow();
++            }
++            palette.add(tag);
++        }
++        final CompoundTag ret = smallCompound();
++        ret.put("palette", new ListTag(palette));
++        if (packed.data() != null) {
++            ret.put("data", new LongArrayTag(packed.data()));
++        }
++        if (CHECK) {
++            check("container", codec.encodeStart(NbtOps.INSTANCE, container).getOrThrow(), ret);
++        }
++        return ret;
++    }
++
++    private static <T> Tag ticks(final List<SavedTick<T>> ticks, final KnownTags<T> known, final Codec<List<SavedTick<T>>> codec) {
++        final int size = ticks.size();
++        final List<Tag> list = new ArrayList<>(size);
++        for (int i = 0; i < size; ++i) {
++            final SavedTick<T> tick = ticks.get(i);
++            final Tag type = known.encode(tick.type());
++            if (type == null) {
++                return codec.encodeStart(NbtOps.INSTANCE, ticks).getOrThrow();
++            }
++            final CompoundTag tag = new CompoundTag();
++            tag.put("i", type);
++            tag.put("x", IntTag.valueOf(tick.pos().getX()));
++            tag.put("y", IntTag.valueOf(tick.pos().getY()));
++            tag.put("z", IntTag.valueOf(tick.pos().getZ()));
++            tag.put("t", IntTag.valueOf(tick.delay()));
++            tag.put("p", IntTag.valueOf(tick.priority().getValue()));
++            list.add(tag);
++        }
++        final ListTag ret = new ListTag(list);
++        if (CHECK) {
++            check("ticks", codec.encodeStart(NbtOps.INSTANCE, ticks).getOrThrow(), ret);
++        }
++        return ret;
++    }
++
++    private static CompoundTag smallCompound() {
++        return new CompoundTag(new Object2ObjectOpenHashMap<>(2, 0.8f));
++    }
++
++    private static void check(final String what, final Tag expected, final Tag got) {
++        OptCheck.count("directChunkWrite." + what);
++        if (!expected.equals(got)) {
++            OptCheck.fail("directChunkWrite", what + ": expected " + expected + ", got " + got);
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index fcf77d09ef5d86490d795e74574b4e2e3fa99a9a..1ed941480f90ca57545c060f9b47b47ee030099c 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -563,8 +563,13 @@ public record SerializableChunkData(
+             CompoundTag sectionTag = new CompoundTag();
+             LevelChunkSection chunkSection = section.chunkSection;
+             if (chunkSection != null) {
++                if (DirectChunkWriter.ENABLED) { // Direct chunk write start
++                    sectionTag.put("block_states", DirectChunkWriter.blockStates(chunkSection.getStates(), this.containerFactory));
++                    sectionTag.put("biomes", DirectChunkWriter.biomes(chunkSection.getBiomes(), this.containerFactory));
++                } else { // Direct chunk write end
+                 sectionTag.store("block_states", blockStatesCodec, chunkSection.getStates());
+                 sectionTag.store("biomes", biomeCodec, chunkSection.getBiomes());
++                } // Direct chunk write
+             }
+ 
+             if (section.blockLight != null) {
+@@ -631,6 +636,13 @@ public record SerializableChunkData(
+     }
+ 
+     private static void saveTicks(final CompoundTag levelData, final ChunkAccess.PackedTicks ticksForSerialization) {
++        // Direct chunk write start
++        if (DirectChunkWriter.ENABLED) {
++            levelData.put("block_ticks", DirectChunkWriter.blockTicks(ticksForSerialization.blocks(), BLOCK_TICKS_CODEC));
++            levelData.put("fluid_ticks", DirectChunkWriter.fluidTicks(ticksForSerialization.fluids(), FLUID_TICKS_CODEC));
++            return;
++        }
++        // Direct chunk write end
+         levelData.store("block_ticks", BLOCK_TICKS_CODEC, ticksForSerialization.blocks());
+         levelData.store("fluid_ticks", FLUID_TICKS_CODEC, ticksForSerialization.fluids());
+     }

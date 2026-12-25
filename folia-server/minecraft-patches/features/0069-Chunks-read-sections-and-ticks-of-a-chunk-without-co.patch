@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:49:33 -0500
+Subject: [PATCH] Chunks: read sections and ticks of a chunk without codecs
+
+Reading a saved chunk went through the codecs for every palette entry and
+every saved tick: a map lookup, a result object and a few wrappers for
+each, always for the same few block states and biomes. What a palette entry
+decodes to is now remembered, and sections and ticks are built from the tag
+directly. The results are immutable registry objects. Everything that is
+not as the game writes it (missing or other types, wrong lengths, unknown
+names, errors of any kind) goes to the codecs as before, with the same
+messages and repairs.
+
+-Dopt.directChunkRead.off=true restores the old path,
+-Dopt.directChunkRead.check=true compares with the codecs.
+
+diff --git a/net/minecraft/world/level/chunk/PalettedContainerFactory.java b/net/minecraft/world/level/chunk/PalettedContainerFactory.java
+index 8b27a39f80096d6b757a7e5b8a0c11a24f404071..2e7c5d4ab125d713712c1f8b6df7c029d50d1f42 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainerFactory.java
++++ b/net/minecraft/world/level/chunk/PalettedContainerFactory.java
+@@ -19,6 +19,7 @@ public record PalettedContainerFactory(
+     Holder<Biome> defaultBiome,
+     Codec<PalettedContainerRO<Holder<Biome>>> biomeContainerCodec
+     , Codec<PalettedContainer<Holder<Biome>>> biomeContainerRWCodec // Paper
++    , net.minecraft.world.level.chunk.storage.KnownTags<Holder<Biome>> biomeTags // Direct chunk read
+ ) {
+     public static PalettedContainerFactory create(final RegistryAccess registries) {
+         Strategy<BlockState> blockStateStrategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+@@ -34,6 +35,7 @@ public record PalettedContainerFactory(
+             defaultBiome,
+             PalettedContainer.codecRO(biomes.holderByNameCodec(), biomeStrategy, defaultBiome)
+             , PalettedContainer.codecRW(biomes.holderByNameCodec(), biomeStrategy, defaultBiome, null) // Paper // Paper - Anti-Xray
++            , new net.minecraft.world.level.chunk.storage.KnownTags<>(biomes.holderByNameCodec()) // Direct chunk read
+         );
+     }
+ 
+diff --git a/net/minecraft/world/level/chunk/storage/DirectChunkReader.java b/net/minecraft/world/level/chunk/storage/DirectChunkReader.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4992762007ca9b8d685c8050959ea9fb42929418
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/storage/DirectChunkReader.java
+@@ -0,0 +1,134 @@
++package net.minecraft.world.level.chunk.storage;
++
++import com.mojang.serialization.Codec;
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.Optional;
++import java.util.stream.LongStream;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.Holder;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.IntTag;
++import net.minecraft.nbt.ListTag;
++import net.minecraft.nbt.LongArrayTag;
++import net.minecraft.nbt.NbtOps;
++import net.minecraft.nbt.StringTag;
++import net.minecraft.nbt.Tag;
++import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.biome.Biome;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.PalettedContainer;
++import net.minecraft.world.level.chunk.PalettedContainerFactory;
++import net.minecraft.world.level.chunk.PalettedContainerRO;
++import net.minecraft.world.level.chunk.Strategy;
++import net.minecraft.world.level.material.Fluid;
++import net.minecraft.world.ticks.SavedTick;
++import net.minecraft.world.ticks.TickPriority;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Reads the sections and scheduled ticks of a chunk from their tags without going through codecs. Whatever does not look exactly like
++ * something this server writes gives null, and the caller uses the codec, which knows about errors and repairs.
++ */
++final class DirectChunkReader {
++    private static final boolean ENABLED = !Boolean.getBoolean("opt.directChunkRead.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.directChunkRead.check");
++
++    private DirectChunkReader() {}
++
++    static @Nullable PalettedContainer<BlockState> blockStates(
++        final CompoundTag tag, final PalettedContainerFactory factory, final BlockState @Nullable [] presetValues, final Codec<PalettedContainer<BlockState>> codec
++    ) {
++        return ENABLED ? container(tag, factory.blockStatesStrategy(), KnownTags.BLOCK_STATES, factory.defaultBlockState(), presetValues, codec) : null;
++    }
++
++    static @Nullable PalettedContainer<Holder<Biome>> biomes(final CompoundTag tag, final PalettedContainerFactory factory) {
++        return ENABLED ? container(tag, factory.biomeStrategy(), factory.biomeTags(), factory.defaultBiome(), null, factory.biomeContainerRWCodec()) : null;
++    }
++
++    private static <T> @Nullable PalettedContainer<T> container(
++        final CompoundTag tag, final Strategy<T> strategy, final KnownTags<T> known, final T defaultValue, final T @Nullable [] presetValues,
++        final Codec<PalettedContainer<T>> codec
++    ) {
++        if (!(tag.get("palette") instanceof ListTag palette) || palette.isEmpty()) {
++            return null;
++        }
++        final Tag data = tag.get("data");
++        if (data != null && !(data instanceof LongArrayTag)) {
++            return null;
++        }
++        final int size = palette.size();
++        final List<T> values = new ArrayList<>(size);
++        for (int i = 0; i < size; ++i) {
++            final T value = known.decode(palette.get(i));
++            if (value == null) {
++                return null;
++            }
++            values.add(value);
++        }
++        final Optional<LongStream> longs = data == null ? Optional.empty() : Optional.of(Arrays.stream(((LongArrayTag)data).getAsLongArray())); // is copied
++        final PalettedContainer<T> ret = PalettedContainer.unpack(strategy, new PalettedContainerRO.PackedData<>(values, longs), defaultValue, presetValues)
++            .result().orElse(null);
++        if (CHECK && ret != null) {
++            OptCheck.count("directChunkRead.container");
++            final PalettedContainer<T> expected = codec.parse(NbtOps.INSTANCE, tag).getOrThrow();
++            boolean same = expected.data.configuration().equals(ret.data.configuration()) && expected.data.palette().getSize() == ret.data.palette().getSize()
++                && Arrays.equals(expected.data.storage().getRaw(), ret.data.storage().getRaw()) && expected.data.palette().getClass() == ret.data.palette().getClass();
++            for (int i = 0, len = same ? ret.data.palette().getSize() : 0; i < len; ++i) {
++                same &= expected.data.palette().valueFor(i) == ret.data.palette().valueFor(i);
++            }
++            if (!same) {
++                OptCheck.fail("directChunkRead", "container of " + tag);
++            }
++        }
++        return ret;
++    }
++
++    static @Nullable List<SavedTick<Block>> blockTicks(final @Nullable Tag tag, final ChunkPos pos, final Codec<List<SavedTick<Block>>> codec) {
++        return ENABLED ? ticks(tag, pos, KnownTags.BLOCKS, codec) : null;
++    }
++
++    static @Nullable List<SavedTick<Fluid>> fluidTicks(final @Nullable Tag tag, final ChunkPos pos, final Codec<List<SavedTick<Fluid>>> codec) {
++        return ENABLED ? ticks(tag, pos, KnownTags.FLUIDS, codec) : null;
++    }
++
++    /** Only the ticks inside the chunk, as {@link SavedTick#filterTickListForChunk(List, ChunkPos)}. */
++    private static <T> @Nullable List<SavedTick<T>> ticks(final @Nullable Tag tag, final ChunkPos pos, final KnownTags<T> known, final Codec<List<SavedTick<T>>> codec) {
++        if (tag == null) {
++            return List.of();
++        }
++        if (!(tag instanceof ListTag list)) {
++            return null;
++        }
++        final int size = list.size();
++        if (size == 0) {
++            return List.of();
++        }
++        final List<SavedTick<T>> ret = new ArrayList<>(size);
++        for (int i = 0; i < size; ++i) {
++            if (!(list.get(i) instanceof CompoundTag entry) || !(entry.get("i") instanceof StringTag name)
++                || !(entry.get("x") instanceof IntTag x) || !(entry.get("y") instanceof IntTag y) || !(entry.get("z") instanceof IntTag z)
++                || !(entry.get("t") instanceof IntTag delay) || !(entry.get("p") instanceof IntTag priority)) {
++                return null;
++            }
++            final T type = known.decode(name);
++            if (type == null) {
++                return null;
++            }
++            if (x.intValue() >> 4 == pos.x() && z.intValue() >> 4 == pos.z()) {
++                ret.add(new SavedTick<>(type, new BlockPos(x.intValue(), y.intValue(), z.intValue()), delay.intValue(), TickPriority.byValue(priority.intValue())));
++            }
++        }
++        if (CHECK) {
++            OptCheck.count("directChunkRead.ticks");
++            final List<SavedTick<T>> expected = SavedTick.filterTickListForChunk(codec.parse(NbtOps.INSTANCE, tag).getOrThrow(), pos);
++            if (!expected.equals(ret)) {
++                OptCheck.fail("directChunkRead", "ticks of " + pos + ": expected " + expected + ", got " + ret);
++            }
++        }
++        return ret;
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/storage/KnownTags.java b/net/minecraft/world/level/chunk/storage/KnownTags.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2066a5479f4883b6ec21c48ac86c9f381505c013
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/storage/KnownTags.java
+@@ -0,0 +1,64 @@
++package net.minecraft.world.level.chunk.storage;
++
++import com.mojang.serialization.Codec;
++import com.mojang.serialization.DataResult;
++import java.util.concurrent.ConcurrentHashMap;
++import net.minecraft.core.registries.BuiltInRegistries;
++import net.minecraft.nbt.NbtOps;
++import net.minecraft.nbt.Tag;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.material.Fluid;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The results of a codec for things which never change while their registry exists, such as blocks, block states and biomes.
++ * Only results without any error are kept, so whoever gets null has to use the codec and its handling of errors.
++ */
++public final class KnownTags<T> {
++    static final KnownTags<BlockState> BLOCK_STATES = new KnownTags<>(BlockState.CODEC);
++    static final KnownTags<Block> BLOCKS = new KnownTags<>(BuiltInRegistries.BLOCK.byNameCodec());
++    static final KnownTags<Fluid> FLUIDS = new KnownTags<>(BuiltInRegistries.FLUID.byNameCodec());
++
++    /** There can be many tags for the same thing, for example block states with properties which do not exist. */
++    private static final int MAX_DECODED = 1 << 16;
++
++    private final Codec<T> codec;
++    private final ConcurrentHashMap<Tag, T> decoded = new ConcurrentHashMap<>();
++    private final ConcurrentHashMap<T, Tag> encoded = new ConcurrentHashMap<>();
++
++    public KnownTags(final Codec<T> codec) {
++        this.codec = codec;
++    }
++
++    @Nullable T decode(final Tag tag) {
++        final T known = this.decoded.get(tag);
++        if (known != null) {
++            return known;
++        }
++        final DataResult<T> result = this.codec.parse(NbtOps.INSTANCE, tag);
++        if (!result.isSuccess()) {
++            return null;
++        }
++        final T ret = result.getOrThrow();
++        if (this.decoded.size() < MAX_DECODED) {
++            this.decoded.put(tag.copy(), ret); // the tag is not ours
++        }
++        return ret;
++    }
++
++    /** The tag is shared: nobody may change it. */
++    @Nullable Tag encode(final T value) {
++        final Tag known = this.encoded.get(value);
++        if (known != null) {
++            return known;
++        }
++        final DataResult<Tag> result = this.codec.encodeStart(NbtOps.INSTANCE, value);
++        if (!result.isSuccess()) {
++            return null;
++        }
++        final Tag ret = result.getOrThrow();
++        this.encoded.put(value, ret);
++        return ret;
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index 866f264771e592488269fc11811a985aad6b53ab..fcf77d09ef5d86490d795e74574b4e2e3fa99a9a 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -155,8 +155,16 @@ public record SerializableChunkData(
+                 heightmapsTag.getLongArray(type.getSerializationKey()).ifPresent(longs -> heightmaps.put(type, longs));
+             }
+         });
+-        List<SavedTick<Block>> blockTicks = SavedTick.filterTickListForChunk(chunkData.read("block_ticks", BLOCK_TICKS_CODEC).orElse(List.of()), chunkPos);
+-        List<SavedTick<Fluid>> fluidTicks = SavedTick.filterTickListForChunk(chunkData.read("fluid_ticks", FLUID_TICKS_CODEC).orElse(List.of()), chunkPos);
++        // Direct chunk read start
++        List<SavedTick<Block>> blockTicks = DirectChunkReader.blockTicks(chunkData.get("block_ticks"), chunkPos, BLOCK_TICKS_CODEC);
++        if (blockTicks == null) {
++            blockTicks = SavedTick.filterTickListForChunk(chunkData.read("block_ticks", BLOCK_TICKS_CODEC).orElse(List.of()), chunkPos);
++        }
++        List<SavedTick<Fluid>> fluidTicks = DirectChunkReader.fluidTicks(chunkData.get("fluid_ticks"), chunkPos, FLUID_TICKS_CODEC);
++        if (fluidTicks == null) {
++            fluidTicks = SavedTick.filterTickListForChunk(chunkData.read("fluid_ticks", FLUID_TICKS_CODEC).orElse(List.of()), chunkPos);
++        }
++        // Direct chunk read end
+         ChunkAccess.PackedTicks packedTicks = new ChunkAccess.PackedTicks(blockTicks, fluidTicks);
+         ListTag postProcessTags = chunkData.getListOrEmpty("PostProcessing");
+         ShortList[] postProcessingSections = new ShortList[postProcessTags.size()];
+@@ -193,16 +201,26 @@ public record SerializableChunkData(
+                     final Codec<PalettedContainer<BlockState>> antiXrayBlockStateCodec = presetBlockStates == null ? blockStatesCodec : PalettedContainer.codecRW(net.minecraft.world.level.block.state.PaletteStateCodec.INSTANCE, containerFactory.blockStatesStrategy(), net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), presetBlockStates); // Paper - Anti-Xray
+                     PalettedContainer<BlockState> blocks = sectionTag.getCompound("block_states")
+                         .map(
+-                            container -> antiXrayBlockStateCodec.parse(NbtOps.INSTANCE, container) // Paper - Anti-Xray
++                            container -> {
++                                // Direct chunk read start
++                                final PalettedContainer<BlockState> direct = DirectChunkReader.blockStates(container, containerFactory, presetBlockStates, antiXrayBlockStateCodec);
++                                return direct != null ? direct :
++                                // Direct chunk read end
++                                antiXrayBlockStateCodec.parse(NbtOps.INSTANCE, container) // Paper - Anti-Xray
+                                 .promotePartial(msg -> logErrors(chunkPos, y, msg))
+-                                .getOrThrow(SerializableChunkData.ChunkReadException::new)
++                                .getOrThrow(SerializableChunkData.ChunkReadException::new); }
+                         )
+                         .orElseGet(containerFactory::createForBlockStates);
+                     PalettedContainer<Holder<Biome>> biomes = sectionTag.getCompound("biomes") // CraftBukkit - read/write
+                         .map(
+-                            container -> biomesCodec.parse(NbtOps.INSTANCE, container)
++                            container -> {
++                                // Direct chunk read start
++                                final PalettedContainer<Holder<Biome>> direct = DirectChunkReader.biomes(container, containerFactory);
++                                return direct != null ? direct :
++                                // Direct chunk read end
++                                biomesCodec.parse(NbtOps.INSTANCE, container)
+                                 .promotePartial(msg -> logErrors(chunkPos, y, msg))
+-                                .getOrThrow(SerializableChunkData.ChunkReadException::new)
++                                .getOrThrow(SerializableChunkData.ChunkReadException::new); }
+                         )
+                         .orElseGet(containerFactory::createForBiomes);
+                     section = new LevelChunkSection(blocks, biomes);

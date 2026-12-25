@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:49:34 -0500
+Subject: [PATCH] Starlight: find the sections near blocks with bit masks
+
+For every light section of a chunk and its 8 neighbours up to 27 sections
+were looked up to know whether there are blocks near it. One mask for each
+of the 25 chunks gives the same. Worlds with more than 64 light sections
+use the old loop.
+
+-Dopt.lightSectionMasks.off=true restores the loop,
+-Dopt.lightSectionMasks.check=true compares with it.
+
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+index 38674afcefd7721814b6b76459288a7f7c202dae..25a0810082e3aa009691f2d6321c12fd461ec394 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+@@ -971,6 +971,47 @@ public abstract class StarLightEngine {
+         }
+     }
+ 
++    // Light section masks start
++    private static final boolean SECTION_MASKS = !Boolean.getBoolean("opt.lightSectionMasks.off");
++    private static final boolean SECTION_MASKS_CHECK = Boolean.getBoolean("opt.lightSectionMasks.check");
++
++    /** One bit for every section with blocks, the lowest for the lowest light section. index = x + (z * 5) */
++    private final long[] sectionMasks = new long[5 * 5];
++
++    private void readSectionMasks(final int centerX, final int centerZ) {
++        for (int dz = -2; dz <= 2; ++dz) {
++            for (int dx = -2; dx <= 2; ++dx) {
++                final boolean[] emptinessMap = this.getEmptinessMap(centerX + dx, centerZ + dz);
++                long mask = 0L;
++                for (int sectionY = this.minSection; sectionY <= this.maxSection; ++sectionY) {
++                    final boolean empty;
++                    if (emptinessMap != null) {
++                        empty = emptinessMap[sectionY - this.minSection];
++                    } else {
++                        final LevelChunkSection section = this.getChunkSection(centerX + dx, sectionY, centerZ + dz);
++                        empty = section == null || section.hasOnlyAir();
++                    }
++                    if (!empty) {
++                        mask |= 1L << (sectionY - this.minLightSection);
++                    }
++                }
++                this.sectionMasks[(dx + 2) + 5 * (dz + 2)] = mask;
++            }
++        }
++    }
++
++    /** The light sections of a chunk with blocks in themselves or in one of the 26 sections around them. */
++    private long getSectionsNearBlocks(final int dx, final int dz) {
++        long ret = 0L;
++        for (int dz2 = -1; dz2 <= 1; ++dz2) {
++            for (int dx2 = -1; dx2 <= 1; ++dx2) {
++                ret |= this.sectionMasks[(dx + dx2 + 2) + 5 * (dz + dz2 + 2)];
++            }
++        }
++        return ret | ret << 1 | ret >>> 1;
++    }
++    // Light section masks end
++
+     protected abstract void initNibble(final int chunkX, final int chunkY, final int chunkZ, final boolean extrude, final boolean initRemovedNibbles);
+ 
+     protected abstract void setNibbleNull(final int chunkX, final int chunkY, final int chunkZ);
+@@ -1032,6 +1073,12 @@ public abstract class StarLightEngine {
+             }
+         }
+ 
++        // Light section masks start
++        final boolean useSectionMasks = SECTION_MASKS && this.maxLightSection - this.minLightSection < Long.SIZE; // worlds can be higher
++        if (useSectionMasks) {
++            this.readSectionMasks(chunkX, chunkZ);
++        }
++        // Light section masks end
+         // check for de-init and lazy-init
+         // lazy init is when chunks are being lit, so at the time they weren't loaded when their neighbours were running
+         // init checks.
+@@ -1049,9 +1096,19 @@ public abstract class StarLightEngine {
+                     }
+                 }
+ 
++                // Light section masks start
++                final long sectionsWithBlocks = useSectionMasks ? this.getSectionsNearBlocks(dx, dz) : 0L;
++                // Light section masks end
+                 for (int sectionY = this.maxLightSection; sectionY >= this.minLightSection; --sectionY) {
+                     // check neighbours to see if we need to de-init this one
+                     boolean allEmpty = true;
++                    // Light section masks start
++                    if (useSectionMasks) {
++                        allEmpty = (sectionsWithBlocks >>> (sectionY - this.minLightSection) & 1L) == 0L;
++                    }
++                    if (!useSectionMasks || SECTION_MASKS_CHECK) {
++                    allEmpty = true;
++                    // Light section masks end
+                     neighbour_search:
+                     for (int dy2 = -1; dy2 <= 1; ++dy2) {
+                         for (int dz2 = -1; dz2 <= 1; ++dz2) {
+@@ -1078,6 +1135,16 @@ public abstract class StarLightEngine {
+                         }
+                     }
+ 
++                    // Light section masks start
++                    }
++                    if (SECTION_MASKS_CHECK && useSectionMasks) {
++                        io.papermc.paper.optcheck.OptCheck.count("lightSectionMasks");
++                        if (allEmpty != ((sectionsWithBlocks >>> (sectionY - this.minLightSection) & 1L) == 0L)) {
++                            io.papermc.paper.optcheck.OptCheck.fail("lightSectionMasks", "section " + (dx + chunkX) + ", " + sectionY + ", " + (dz + chunkZ) + ": expected empty " + allEmpty);
++                        }
++                    }
++                    // Light section masks end
++
+                     if (allEmpty & neighboursLoaded) {
+                         // can only de-init when neighbours are loaded
+                         // de-init is fine to delay, as de-init is just an optimisation - it's not required for lighting

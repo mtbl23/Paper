@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:49:34 -0500
+Subject: [PATCH] NBT: write a compound with one entry object
+
+-Dopt.nbtReusedEntry.off=true restores one object for every entry,
+-Dopt.nbtReusedEntry.check=true compares the entries and their order.
+
+diff --git a/net/minecraft/nbt/CompoundTag.java b/net/minecraft/nbt/CompoundTag.java
+index f9eb0c985fe67df8acb5a933ed7a66f3af40b5f2..f721bd0a403ec36f0f65c1a09f9661d99de7d6ba 100644
+--- a/net/minecraft/nbt/CompoundTag.java
++++ b/net/minecraft/nbt/CompoundTag.java
+@@ -49,10 +49,41 @@ public final class CompoundTag implements Tag {
+         this.moonrise$writeWithoutId(out, stringFallback);
+     }
+ 
++    // Reused entry start
++    private static final boolean REUSE_ENTRY = !Boolean.getBoolean("opt.nbtReusedEntry.off");
++    private static final boolean REUSE_ENTRY_CHECK = Boolean.getBoolean("opt.nbtReusedEntry.check");
++
++    private void checkReusedEntry(final it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<String, Tag> map) {
++        io.papermc.paper.optcheck.OptCheck.count("nbtReusedEntry");
++        final java.util.Iterator<it.unimi.dsi.fastutil.objects.Object2ObjectMap.Entry<String, Tag>> actual = map.object2ObjectEntrySet().fastIterator();
++        for (final Map.Entry<String, Tag> expected : this.tags.entrySet()) {
++            final Map.Entry<String, Tag> entry = actual.hasNext() ? actual.next() : null;
++            if (entry == null || entry.getKey() != expected.getKey() || entry.getValue() != expected.getValue()) {
++                io.papermc.paper.optcheck.OptCheck.fail("nbtReusedEntry", "expected " + expected.getKey() + ", got " + entry);
++                return;
++            }
++        }
++        if (actual.hasNext()) {
++            io.papermc.paper.optcheck.OptCheck.fail("nbtReusedEntry", "too many entries");
++        }
++    }
++    // Reused entry end
++
+     // note: on change, check ListTag#writeWrapped
+     @Override
+     public final void moonrise$writeWithoutId(final ca.spottedleaf.ioutil.stream.AbstractBufferOutputStream out, final boolean stringFallback) throws IOException {
+         if (!this.tags.isEmpty()) {
++            // Reused entry start - one entry object for the whole map
++            if (REUSE_ENTRY && this.tags instanceof it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<String, Tag> map) {
++                for (final java.util.Iterator<it.unimi.dsi.fastutil.objects.Object2ObjectMap.Entry<String, Tag>> iterator = map.object2ObjectEntrySet().fastIterator(); iterator.hasNext();) {
++                    final it.unimi.dsi.fastutil.objects.Object2ObjectMap.Entry<String, Tag> entry = iterator.next();
++                    ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTSerialiser.writeNamedTag(entry.getValue(), entry.getKey(), out, stringFallback);
++                }
++                if (REUSE_ENTRY_CHECK) {
++                    this.checkReusedEntry(map);
++                }
++            } else
++            // Reused entry end
+             for (final Map.Entry<String, Tag> entry : this.tags.entrySet()) {
+                 ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTSerialiser.writeNamedTag(entry.getValue(), entry.getKey(), out, stringFallback);
+             }

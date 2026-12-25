@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:49:34 -0500
+Subject: [PATCH] Chunks: count the blocks of a section with four counters for
+ each
+
+Neighbouring blocks are mostly the same, and adding to one counter has to
+wait for the last addition to it. Four counters used in turn do not, and
+longs that repeat are counted at once.
+
+-Dopt.countLanes.off=true restores one counter,
+-Dopt.countLanes.check=true compares with it.
+
+diff --git a/net/minecraft/util/SimpleBitStorage.java b/net/minecraft/util/SimpleBitStorage.java
+index 38f1881fc90d11e83dbbd206d2e01388e775ed9a..750edde671541a328265d7d886709b2b76fb2b9d 100644
+--- a/net/minecraft/util/SimpleBitStorage.java
++++ b/net/minecraft/util/SimpleBitStorage.java
+@@ -419,6 +419,70 @@ public class SimpleBitStorage implements BitStorage {
+ 
+     /** Counts all values. Equal longs in a row, which is most of the terrain, are counted once. */
+     private int[] countValues() {
++        // Count lanes start
++        if (COUNT_LANES) {
++            final int[] ret = this.countValuesInLanes();
++            if (COUNT_LANES_CHECK) {
++                io.papermc.paper.optcheck.OptCheck.count("countLanes");
++                final int[] expected = this.countValuesOneLane();
++                if (!Arrays.equals(expected, ret)) {
++                    io.papermc.paper.optcheck.OptCheck.fail("countLanes", "expected " + Arrays.toString(expected) + ", got " + Arrays.toString(ret));
++                }
++            }
++            return ret;
++        }
++        return this.countValuesOneLane();
++    }
++
++    private static final boolean COUNT_LANES = !Boolean.getBoolean("opt.countLanes.off");
++    private static final boolean COUNT_LANES_CHECK = Boolean.getBoolean("opt.countLanes.check");
++
++    /**
++     * Neighbouring values are often the same, and adding to a counter has to wait for the last time it was added to. So
++     * there are four counters for every value, used in turn.
++     */
++    private int[] countValuesInLanes() {
++        final int bits = this.bits;
++        final int valuesPerLong = this.valuesPerLong;
++        final int mask = (int)this.mask;
++        final int values = 1 << bits;
++        final int[] lanes = new int[values * 4];
++        final int lane1 = values, lane2 = values * 2, lane3 = values * 3;
++        final int fullLongs = this.size / valuesPerLong;
++        final int inFours = valuesPerLong & ~3;
++        for (int i = 0; i < fullLongs;) {
++            final long first = this.data[i];
++            int same = 1;
++            while (i + same < fullLongs && this.data[i + same] == first) {
++                ++same;
++            }
++            i += same;
++            long value = first;
++            int li = 0;
++            for (; li < inFours; li += 4) {
++                lanes[(int)value & mask] += same;
++                lanes[lane1 + ((int)(value >>> bits) & mask)] += same;
++                lanes[lane2 + ((int)(value >>> bits * 2) & mask)] += same;
++                lanes[lane3 + ((int)(value >>> bits * 3) & mask)] += same;
++                value >>>= bits * 4;
++            }
++            for (; li < valuesPerLong; ++li) {
++                lanes[(int)value & mask] += same;
++                value >>>= bits;
++            }
++        }
++        for (int index = fullLongs * valuesPerLong; index < this.size; ++index) {
++            ++lanes[this.get(index)];
++        }
++        final int[] counts = new int[values];
++        for (int id = 0; id < values; ++id) {
++            counts[id] = lanes[id] + lanes[lane1 + id] + lanes[lane2 + id] + lanes[lane3 + id];
++        }
++        return counts;
++    }
++
++    private int[] countValuesOneLane() {
++    // Count lanes end
+         final int bits = this.bits;
+         final int valuesPerLong = this.valuesPerLong;
+         final long mask = this.mask;

@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:49:33 -0500
+Subject: [PATCH] Chunks: use the palette factory of the world for a new
+ LevelChunk
+
+Every LevelChunk made its own factory with all of its codecs and
+strategies, although the world has the same one. Only while the world
+itself is made there is none yet.
+
+-Dopt.onePaletteFactory.off=true restores the old path,
+-Dopt.onePaletteFactory.check=true compares the registries of both.
+
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 5cadf9ac72df40539ad842623cbe136f1ddd0c0d..fd8551fd8c0f531681ee7b8f2b394db4bab8323e 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -182,6 +182,34 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         this(level, pos, UpgradeData.EMPTY, new LevelChunkTicks<>(), new LevelChunkTicks<>(), 0L, null, null, null);
+     }
+ 
++    // One palette factory start
++    private static final boolean ONE_PALETTE_FACTORY = !Boolean.getBoolean("opt.onePaletteFactory.off");
++    private static final boolean ONE_PALETTE_FACTORY_CHECK = Boolean.getBoolean("opt.onePaletteFactory.check");
++
++    /** The one of the world. A new one, with its codecs, is only needed while the world itself is being made. */
++    private static PalettedContainerFactory containerFactory(final Level level) {
++        final PalettedContainerFactory known = ONE_PALETTE_FACTORY && level != null ? level.palettedContainerFactory() : null;
++        if (known != null && !ONE_PALETTE_FACTORY_CHECK) {
++            return known;
++        }
++        final PalettedContainerFactory created = PalettedContainerFactory.create(net.minecraft.server.MinecraftServer.getServer().registryAccess());
++        if (known == null) {
++            return created;
++        }
++        io.papermc.paper.optcheck.OptCheck.count("onePaletteFactory");
++        final var biomes = created.biomeStrategy().globalMap();
++        boolean same = known.defaultBlockState() == created.defaultBlockState() && known.defaultBiome() == created.defaultBiome()
++            && known.blockStatesStrategy().globalMap() == created.blockStatesStrategy().globalMap() && known.biomeStrategy().globalMap().size() == biomes.size();
++        for (int i = 0; same && i < biomes.size(); ++i) {
++            same = known.biomeStrategy().globalMap().byId(i) == biomes.byId(i);
++        }
++        if (!same) {
++            io.papermc.paper.optcheck.OptCheck.fail("onePaletteFactory", "the registries of the world are not those of the server");
++        }
++        return known;
++    }
++    // One palette factory end
++
+     public LevelChunk(
+         final Level level,
+         final ChunkPos pos,
+@@ -193,7 +221,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         final LevelChunk.@Nullable PostLoadProcessor postLoad,
+         final @Nullable BlendingData blendingData
+     ) {
+-        super(pos, upgradeData, level, PalettedContainerFactory.create(net.minecraft.server.MinecraftServer.getServer().registryAccess()), inhabitedTime, sections, blendingData); // Paper - Anti-Xray - The world isn't ready yet, use server singleton for registry
++        super(pos, upgradeData, level, containerFactory(level), inhabitedTime, sections, blendingData); // Paper - Anti-Xray - The world isn't ready yet, use server singleton for registry
+         this.level = (ServerLevel) level; // CraftBukkit - type
+         this.gameEventListenerRegistrySections = new Int2ObjectOpenHashMap<>();
+ 

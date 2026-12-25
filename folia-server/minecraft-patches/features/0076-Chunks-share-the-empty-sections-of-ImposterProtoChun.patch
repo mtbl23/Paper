@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:49:34 -0500
+Subject: [PATCH] Chunks: share the empty sections of ImposterProtoChunk
+
+Every loaded chunk keeps an ImposterProtoChunk, which had 24 empty sections
+of its own with two containers each. The blocks are always those of the
+wrapped chunk; the sections are only used for collectBiomesInPalette, where
+they give the default biome, and by setNoiseBiome. All chunks of a world
+now have the same ones until setNoiseBiome is used, which makes own ones.
+
+-Dopt.sharedImposterSections.off=true restores own sections,
+-Dopt.sharedImposterSections.check=true checks that the shared ones are
+still empty.
+
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 2ca7593b503d11d7baf60bbe084bae2e416cead3..06ff65eb4dc09bc7fb11c9a23c06a38a3358d973 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -2253,6 +2253,8 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         return 0;
+     }
+ 
++    public volatile net.minecraft.world.level.chunk.LevelChunkSection @Nullable [] imposterSections; // Shared empty sections - see ImposterProtoChunk
++
+     public PalettedContainerFactory palettedContainerFactory() {
+         return this.palettedContainerFactory;
+     }
+diff --git a/net/minecraft/world/level/chunk/ImposterProtoChunk.java b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+index 04db1c0b0e33c0789778896b9f0ecab02ed1f1d6..8777b5815dd519f398d640c388dff9a014a8c870 100644
+--- a/net/minecraft/world/level/chunk/ImposterProtoChunk.java
++++ b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+@@ -32,11 +32,69 @@ public class ImposterProtoChunk extends ProtoChunk implements ca.spottedleaf.moo
+     private final boolean allowWrites;
+ 
+     public ImposterProtoChunk(final LevelChunk wrapped, final boolean allowWrites) {
+-        super(wrapped.getPos(), UpgradeData.EMPTY, wrapped.levelHeightAccessor, wrapped.getLevel().palettedContainerFactory(), wrapped.getBlendingData());
++        // Shared empty sections start
++        super(
++            wrapped.getPos(), UpgradeData.EMPTY, SHARE_SECTIONS ? sharedSections(wrapped) : null,
++            new net.minecraft.world.ticks.ProtoChunkTicks<>(), new net.minecraft.world.ticks.ProtoChunkTicks<>(),
++            wrapped.levelHeightAccessor, wrapped.getLevel().palettedContainerFactory(), wrapped.getBlendingData()
++        );
++        // Shared empty sections end
+         this.wrapped = wrapped;
+         this.allowWrites = allowWrites;
+     }
+ 
++    // Shared empty sections start
++    private static final boolean SHARE_SECTIONS = !Boolean.getBoolean("opt.sharedImposterSections.off");
++    private boolean sharesSections = SHARE_SECTIONS;
++    private static final boolean SHARE_SECTIONS_CHECK = Boolean.getBoolean("opt.sharedImposterSections.check");
++
++    /**
++     * The sections of this object itself are never the blocks of the chunk, those are in the wrapped one. Only the
++     * biomes in them are read (collectBiomesInPalette), which are the default ones, and only setNoiseBiome changes them.
++     * So all chunks of a level have the same empty sections here, instead of 24 new ones with two containers each.
++     */
++    private static LevelChunkSection[] sharedSections(final LevelChunk wrapped) {
++        final net.minecraft.world.level.Level level = wrapped.getLevel();
++        LevelChunkSection[] ret = level.imposterSections;
++        if (ret == null || ret.length != wrapped.levelHeightAccessor.getSectionsCount()) {
++            ret = new LevelChunkSection[wrapped.levelHeightAccessor.getSectionsCount()];
++            for (int i = 0; i < ret.length; ++i) {
++                ret[i] = newEmptySection(level.palettedContainerFactory());
++            }
++            level.imposterSections = ret;
++        }
++        if (SHARE_SECTIONS_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("sharedImposterSections");
++            final LevelChunkSection expected = newEmptySection(level.palettedContainerFactory());
++            for (final LevelChunkSection section : ret) {
++                final java.util.List<Holder<Biome>> biomes = new java.util.ArrayList<>();
++                final java.util.List<Holder<Biome>> expectedBiomes = new java.util.ArrayList<>();
++                section.getBiomes().forEachInPalette(biomes::add);
++                expected.getBiomes().forEachInPalette(expectedBiomes::add);
++                if (!biomes.equals(expectedBiomes) || !section.hasOnlyAir() || section.maybeHas(state -> !state.isAir())) {
++                    io.papermc.paper.optcheck.OptCheck.fail("sharedImposterSections", "a shared section was changed: " + biomes);
++                }
++            }
++        }
++        return ret;
++    }
++
++    private static LevelChunkSection newEmptySection(final PalettedContainerFactory factory) {
++        return new LevelChunkSection(factory.createForBlockStates(), factory.createForBiomes());
++    }
++
++    @Override
++    public void setNoiseBiome(final int quartX, final int quartY, final int quartZ, final Holder<Biome> biome) {
++        if (this.sharesSections) { // from now on this one has its own
++            for (int i = 0; i < this.sections.length; ++i) {
++                this.sections[i] = newEmptySection(this.wrapped.getLevel().palettedContainerFactory());
++            }
++            this.sharesSections = false;
++        }
++        super.setNoiseBiome(quartX, quartY, quartZ, biome);
++    }
++    // Shared empty sections end
++
+     // Paper start - rewrite chunk system
+     @Override
+     public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] starlight$getBlockNibbles() {

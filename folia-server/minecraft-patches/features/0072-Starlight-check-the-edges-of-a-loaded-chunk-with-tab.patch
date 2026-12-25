@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:49:33 -0500
+Subject: [PATCH] Starlight: check the edges of a loaded chunk with tables of
+ its blocks
+
+The light at the four borders of a loaded chunk has to be checked against
+its neighbours, as they can have changed since it was saved. A section with
+any block that emits light was checked position by position. Now the
+emission and the dampening of the palette of a section are read once, and
+16 positions of a row are compared at a time with the light around them.
+Only positions with another result, or next to blocks whose shape matters,
+are calculated in the usual way.
+
+-Dopt.lightEdgeTables.off=true restores the rows without tables,
+-Dopt.lightEdgeTables.check=true calculates every skipped position.
+
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/EdgeStates.java b/ca/spottedleaf/moonrise/patches/starlight/light/EdgeStates.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..059812fc1a8b5f6f7e58b55bdca90cc354f5d107
+--- /dev/null
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/EdgeStates.java
+@@ -0,0 +1,80 @@
++package ca.spottedleaf.moonrise.patches.starlight.light;
++
++import ca.spottedleaf.moonrise.common.PlatformHooks;
++import ca.spottedleaf.moonrise.patches.starlight.blockstate.StarlightAbstractBlockState;
++import net.minecraft.core.BlockPos;
++import net.minecraft.util.BitStorage;
++import net.minecraft.util.SimpleBitStorage;
++import net.minecraft.world.level.BlockGetter;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.level.chunk.MissingPaletteEntryException;
++import net.minecraft.world.level.chunk.Palette;
++import net.minecraft.world.level.chunk.PalettedContainer;
++
++/** What the light engines ask about the blocks of a section, by palette index: the light a block emits and what it takes away. */
++final class EdgeStates {
++    private static final int MAX_PALETTE = 1 << 8;
++    /** At least 1 is taken away by every block, so this is no block. */
++    static final int UNKNOWN = 0;
++
++    private final byte[] values = new byte[MAX_PALETTE];
++    private int size;
++    private SimpleBitStorage storage; // null when all blocks are the same
++    /** Too many different blocks: ask for every single one. */
++    boolean unknown;
++    /** Whether a block may emit light. */
++    boolean emits;
++    /** Whether light may be stopped by the shape of a block. */
++    boolean shapes;
++
++    void set(final LevelChunkSection section, final int emittedLightMask, final BlockGetter world, final BlockPos.MutableBlockPos pos) {
++        this.storage = null;
++        this.unknown = false;
++        this.emits = false;
++        this.shapes = false;
++        this.size = 1;
++        if (section == null || section.hasOnlyAir()) {
++            this.values[0] = 1 << 4;
++            return;
++        }
++        final PalettedContainer.Data<BlockState> data = section.getStates().data;
++        final Palette<BlockState> palette = data.palette();
++        final BitStorage storage = data.storage();
++        final int size = palette.getSize();
++        if (size > MAX_PALETTE || size > 1 && !(storage instanceof SimpleBitStorage)) {
++            this.unknown = this.emits = this.shapes = true;
++            return;
++        }
++        this.size = size;
++        this.storage = storage instanceof SimpleBitStorage simple ? simple : null;
++        for (int i = 0; i < size; ++i) {
++            BlockState state;
++            try {
++                state = palette.valueFor(i);
++            } catch (final MissingPaletteEntryException ex) {
++                state = null;
++            }
++            if (state == null) {
++                // the region of the chunk is adding it at the same time
++                this.values[i] = UNKNOWN;
++                this.emits = this.shapes = true;
++                continue;
++            }
++            final int emitted = PlatformHooks.get().getLightEmission(state, world, pos) & emittedLightMask;
++            this.values[i] = (byte)(emitted | Math.max(1, state.getLightDampening()) << 4);
++            this.emits |= emitted != 0;
++            this.shapes |= ((StarlightAbstractBlockState)state).starlight$isConditionallyFullOpaque();
++        }
++    }
++
++    /** The emitted light in the lowest 4 bits, what is taken away in the next 4 bits. */
++    int get(final int index) {
++        final int id = this.storage == null ? 0 : this.storage.get(index);
++        return id < this.size ? this.values[id] & 0xFF : UNKNOWN; // blocks can be added in the meantime
++    }
++
++    void clear() {
++        this.storage = null;
++    }
++}
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index 2051286a95b17bfd549f41b529c6e6865808913c..98c3256bf5042e0f0c9ba542b4abd2eb5faee3f1 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -404,6 +404,42 @@ public final class SWMRNibbleArray {
+         return ret;
+     }
+     // Paper end - check the edges of loaded chunks by row
++    // Light edge tables start
++    /**
++     * The rows along z or x at a border and next to it, as {@link #getUpdatingRow}.
++     * @param border 0 or 15, the x or z of the rows
++     * @param rows from index 1 on, the first and last one are left out
++     */
++    void getUpdatingRows(final int border, final boolean alongZ, final long[] rows, final long[] innerRows) {
++        final byte[] bytes = this.storageUpdating;
++        if (bytes == null) {
++            Arrays.fill(rows, 0L);
++            Arrays.fill(innerRows, 0L);
++            return;
++        }
++        if (!alongZ) {
++            final int offset = border << 3;
++            final int innerOffset = (border == 0 ? 1 : 14) << 3;
++            for (int y = 0; y < 16; ++y) {
++                rows[y + 1] = (long)LONG_LE.get(bytes, y << 7 | offset);
++                innerRows[y] = (long)LONG_LE.get(bytes, y << 7 | innerOffset);
++            }
++            return;
++        }
++        final int offset = border >>> 1;
++        for (int y = 0; y < 16; ++y) {
++            long lower = 0L;
++            long upper = 0L;
++            for (int z = 0; z < 16; ++z) { // the block at the border and the next one are in the same byte
++                final long both = bytes[y << 7 | z << 3 | offset];
++                lower |= (both & 0xFL) << (z << 2);
++                upper |= (both >>> 4 & 0xFL) << (z << 2);
++            }
++            rows[y + 1] = border == 0 ? lower : upper;
++            innerRows[y] = border == 0 ? upper : lower;
++        }
++    }
++    // Light edge tables end
+ 
+     public int getUpdating(final int index) {
+         // indices range from 0 -> 4096
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+index 15afe2b0ccd517a8d76c84866c8188c96d9b7a1c..38674afcefd7721814b6b76459288a7f7c202dae 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+@@ -287,6 +287,7 @@ public abstract class StarLightEngine {
+         Arrays.fill(this.nibbleCache, null);
+         Arrays.fill(this.chunkCache, null);
+         Arrays.fill(this.emptinessMapCache, null);
++        this.clearEdgeStates(); // Light edge tables
+         if (this.isClientSide) {
+             Arrays.fill(this.notifyUpdateCache, false);
+         }
+@@ -510,14 +511,136 @@ public abstract class StarLightEngine {
+     }
+ 
+     private void checkSkippedEdge(final LightChunkGetter lightAccess, final int worldX, final int worldY, final int worldZ, final int level) {
+-        io.papermc.paper.optcheck.OptCheck.count("lightEdgeRows");
++        io.papermc.paper.optcheck.OptCheck.count(EDGE_TABLES ? "lightEdgeTables" : "lightEdgeRows");
+         final int expected = this.calculateLightValue(lightAccess, worldX, worldY, worldZ, level);
+         if (expected != level) {
+-            io.papermc.paper.optcheck.OptCheck.fail("lightEdgeRows", "Light edge mismatch at " + worldX + ", " + worldY + ", " + worldZ + ": expected " + expected + ", got " + level);
++            io.papermc.paper.optcheck.OptCheck.fail(EDGE_TABLES ? "lightEdgeTables" : "lightEdgeRows", "Light edge mismatch at " + worldX + ", " + worldY + ", " + worldZ + ": expected " + expected + ", got " + level);
+         }
+     }
+     // Paper end - check the edges of loaded chunks by row
+ 
++    // Light edge tables start
++    private static final boolean EDGE_TABLES = EDGE_ROWS && !Boolean.getBoolean("opt.lightEdgeTables.off");
++    private static final boolean EDGE_TABLES_CHECK = Boolean.getBoolean("opt.lightEdgeTables.check");
++    private static final long EVEN_VALUES = 0x0F0F0F0F0F0F0F0FL;
++
++    // index = x + (z * 5) + (y * 25)
++    private EdgeStates[] edgeStates = new EdgeStates[0];
++    private final it.unimi.dsi.fastutil.ints.IntArrayList edgeStatesUsed = new it.unimi.dsi.fastutil.ints.IntArrayList();
++    private boolean[] edgeStatesValid = new boolean[0];
++
++    // light on both sides of the border: the rows from y = -1 to 16 at the border itself, and from y = 0 to 15 one block further away from it
++    private final long[] edgeRows = new long[18];
++    private final long[] edgeInnerRows = new long[16];
++    private final long[] neighbourEdgeRows = new long[18];
++    private final long[] neighbourEdgeInnerRows = new long[16];
++
++    private EdgeStates getEdgeStates(final int sectionIndex) {
++        if (this.edgeStates.length < this.sectionCache.length) {
++            this.edgeStates = Arrays.copyOf(this.edgeStates, this.sectionCache.length);
++            this.edgeStatesValid = Arrays.copyOf(this.edgeStatesValid, this.sectionCache.length);
++        }
++        EdgeStates ret = this.edgeStates[sectionIndex];
++        if (!this.edgeStatesValid[sectionIndex]) {
++            if (ret == null) {
++                this.edgeStates[sectionIndex] = ret = new EdgeStates();
++            }
++            ret.set(this.sectionCache[sectionIndex], this.emittedLightMask, this.world, this.lightEmissionPos);
++            this.edgeStatesValid[sectionIndex] = true;
++            this.edgeStatesUsed.add(sectionIndex);
++        }
++        return ret;
++    }
++
++    private void clearEdgeStates() {
++        for (int i = 0, len = this.edgeStatesUsed.size(); i < len; ++i) {
++            final int index = this.edgeStatesUsed.getInt(i);
++            this.edgeStatesValid[index] = false;
++            this.edgeStates[index].clear();
++        }
++        this.edgeStatesUsed.clear();
++    }
++
++    /** @param border 0 or 15, the x or z of the blocks at the border */
++    private void readEdgeRows(final int sectionIndex, final int border, final boolean alongZ, final long[] rows, final long[] innerRows) {
++        final SWMRNibbleArray nibble = this.nibbleCache[sectionIndex];
++        if (nibble == null) {
++            Arrays.fill(rows, 0L);
++            Arrays.fill(innerRows, 0L);
++        } else {
++            nibble.getUpdatingRows(border, alongZ, rows, innerRows);
++        }
++        final int localIndex = alongZ ? border : border << 4;
++        rows[0] = this.getLightRow(sectionIndex - 5 * 5, localIndex | 0xF00, alongZ);
++        rows[17] = this.getLightRow(sectionIndex + 5 * 5, localIndex, alongZ);
++    }
++
++    /**
++     * Finds the positions of a row at the border of a chunk for which {@link #calculateLightValue} has to be asked. It is not asked
++     * when it is known to return the level which is there: the highest of the light of the block itself and of the levels
++     * next to it without what the block takes away, as long as no shape of a block can be in the way.
++     *
++     * @param y in the section
++     * @param across the rows on the other side of the border
++     * @return the lowest bit of 4 for each of the positions
++     */
++    private long getEdgeToCheck(final int sectionIndex, final int acrossSectionIndex, final int border, final boolean alongZ, final int y,
++                                final long[] rows, final long[] innerRows, final long[] across, final EdgeStates states) {
++        final long levels = rows[y + 1];
++        final long full = this.skylightPropagator ? levels & (levels >>> 1) & (levels >>> 2) & (levels >>> 3) & LOWEST_BITS : 0L;
++        if (full == LOWEST_BITS) {
++            return 0L;
++        }
++
++        final int start = (alongZ ? border : border << 4) | (y << 8);
++        final int step = alongZ ? 16 : 1;
++        final int sectionStep = alongZ ? 5 : 1;
++        final long previous = levels << 4 | (long)this.getLightLevel(sectionIndex - sectionStep, start + 15 * step);
++        final long following = levels >>> 4 | (long)this.getLightLevel(sectionIndex + sectionStep, start) << 60;
++        final long next = previous | following | rows[y] | rows[y + 2] | innerRows[y] | across[y + 1];
++
++        // without any light only a block with its own light can be wrong
++        final long lit = (levels | (levels >>> 1) | (levels >>> 2) | (levels >>> 3) | (next >>> 1) | (next >>> 2) | (next >>> 3)) & LOWEST_BITS;
++        long candidates = (states.emits ? LOWEST_BITS : lit) & ~full;
++        if (candidates == 0L || states.unknown) {
++            return candidates;
++        }
++
++        long even = 0L;
++        long odd = 0L;
++        if (lit != 0L) {
++            even = highest(highest(highest(previous & EVEN_VALUES, following & EVEN_VALUES), highest(rows[y] & EVEN_VALUES, rows[y + 2] & EVEN_VALUES)),
++                highest(innerRows[y] & EVEN_VALUES, across[y + 1] & EVEN_VALUES));
++            odd = highest(highest(highest(previous >>> 4 & EVEN_VALUES, following >>> 4 & EVEN_VALUES), highest(rows[y] >>> 4 & EVEN_VALUES, rows[y + 2] >>> 4 & EVEN_VALUES)),
++                highest(innerRows[y] >>> 4 & EVEN_VALUES, across[y + 1] >>> 4 & EVEN_VALUES));
++        }
++        final long highest = even | odd << 4;
++        final boolean shapes = states.shapes || this.getEdgeStates(acrossSectionIndex).shapes
++            || y == 0 && this.getEdgeStates(sectionIndex - 5 * 5).shapes || y == 15 && this.getEdgeStates(sectionIndex + 5 * 5).shapes;
++
++        long ret = 0L;
++        for (; candidates != 0L; candidates &= candidates - 1L) {
++            final int shift = Long.numberOfTrailingZeros(candidates);
++            final int i = shift >>> 2;
++            final int state = states.get(start + i * step);
++            final int level = (int)(levels >>> shift) & 0xF;
++            final int emitted = state & 0xF;
++            if (state == EdgeStates.UNKNOWN || Math.max(emitted, ((int)(highest >>> shift) & 0xF) - (state >>> 4)) != level
++                || level > emitted && (shapes || i == 0 && this.getEdgeStates(sectionIndex - sectionStep).shapes || i == 15 && this.getEdgeStates(sectionIndex + sectionStep).shapes)) {
++                ret |= 1L << shift;
++            }
++        }
++        return ret;
++    }
++
++    /** The higher one of each of the 8 values, which are up to 15. */
++    private static long highest(final long a, final long b) {
++        final long notLower = ((a | 0x1010101010101010L) - b) & 0x1010101010101010L;
++        final long mask = notLower - (notLower >>> 4);
++        return a & mask | b & ~mask;
++    }
++    // Light edge tables end
++
+     protected final int[] chunkCheckDelayedUpdatesCenter = new int[16 * 16];
+     protected final int[] chunkCheckDelayedUpdatesNeighbour = new int[16 * 16];
+ 
+@@ -579,13 +702,35 @@ public abstract class StarLightEngine {
+             int centerDelayedChecks = 0;
+             int neighbourDelayedChecks = 0;
+             // Paper start - check the edges of loaded chunks by row
+-            final boolean mayEmitLight = EDGE_ROWS && this.mayEmitLight(this.getChunkSection(chunkX, chunkY, chunkZ));
+-            final boolean neighbourMayEmitLight = EDGE_ROWS && this.mayEmitLight(this.getChunkSection(chunkX + neighbourOffX, chunkY, chunkZ + neighbourOffZ));
++            // Light edge tables start
++            final int edgeSection = chunkX + 5 * chunkZ + (5 * 5) * chunkY + this.chunkSectionIndexOffset;
++            final int neighbourEdgeSection = edgeSection + neighbourOffX + 5 * neighbourOffZ;
++            final boolean alongZ = neighbourOffX != 0;
++            final int border = neighbourOffX + neighbourOffZ < 0 ? 0 : 15;
++            if (EDGE_TABLES) {
++                this.readEdgeRows(edgeSection, border, alongZ, this.edgeRows, this.edgeInnerRows);
++                this.readEdgeRows(neighbourEdgeSection, 15 - border, alongZ, this.neighbourEdgeRows, this.neighbourEdgeInnerRows);
++            }
++            final EdgeStates edgeStates = EDGE_TABLES ? this.getEdgeStates(edgeSection) : null;
++            final EdgeStates neighbourEdgeStates = EDGE_TABLES ? this.getEdgeStates(neighbourEdgeSection) : null;
++            // Light edge tables end
++            final boolean mayEmitLight = EDGE_ROWS && !EDGE_TABLES && this.mayEmitLight(this.getChunkSection(chunkX, chunkY, chunkZ));
++            final boolean neighbourMayEmitLight = EDGE_ROWS && !EDGE_TABLES && this.mayEmitLight(this.getChunkSection(chunkX + neighbourOffX, chunkY, chunkZ + neighbourOffZ));
+             // Paper end - check the edges of loaded chunks by row
+             for (int currY = chunkY << 4, maxY = currY | 15; currY <= maxY; ++currY) {
+                 // Paper start - check the edges of loaded chunks by row
+                 long toCheck = LOWEST_BITS;
+                 long neighbourToCheck = LOWEST_BITS;
++                // Light edge tables start
++                if (EDGE_TABLES) {
++                    final int y = currY & 15;
++                    toCheck = this.getEdgeToCheck(edgeSection, neighbourEdgeSection, border, alongZ, y, this.edgeRows, this.edgeInnerRows, this.neighbourEdgeRows, edgeStates);
++                    neighbourToCheck = this.getEdgeToCheck(neighbourEdgeSection, edgeSection, 15 - border, alongZ, y, this.neighbourEdgeRows, this.neighbourEdgeInnerRows, this.edgeRows, neighbourEdgeStates);
++                    if ((toCheck | neighbourToCheck) == 0L && !EDGE_TABLES_CHECK) {
++                        continue;
++                    }
++                } else
++                // Light edge tables end
+                 if (EDGE_ROWS) {
+                     toCheck = this.getEdgeRowToCheck(startX, currY, startZ, neighbourOffX, neighbourOffZ, mayEmitLight);
+                     neighbourToCheck = this.getEdgeRowToCheck(startX + neighbourOffX, currY, startZ + neighbourOffZ, -neighbourOffX, -neighbourOffZ, neighbourMayEmitLight);
+@@ -616,7 +761,7 @@ public abstract class StarLightEngine {
+                     // Paper start - check the edges of loaded chunks by row
+                     final boolean check = (toCheck >>> (i << 2) & 1L) != 0L;
+                     final boolean neighbourCheck = (neighbourToCheck >>> (i << 2) & 1L) != 0L;
+-                    if (EDGE_ROWS_CHECK) {
++                    if (EDGE_ROWS_CHECK || EDGE_TABLES && EDGE_TABLES_CHECK) { // Light edge tables
+                         if (!check) {
+                             this.checkSkippedEdge(lightAccess, currX, currY, currZ, currentLevel);
+                         }

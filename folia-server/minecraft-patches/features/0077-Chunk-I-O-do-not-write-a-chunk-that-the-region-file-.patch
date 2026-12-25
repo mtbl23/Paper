@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:49:34 -0500
+Subject: [PATCH] Chunk I/O: do not write a chunk that the region file has
+ already
+
+Loading marks every chunk as unsaved, so each one was compressed and
+written once more even if nobody changed it. Compressing is by far the most
+expensive part of a save. Now a hash of 128 bits of what was read from the
+file is kept until the first save. If the complete data of that save has
+the same hash, and the file still has the chunk, nothing is written. Only
+LastUpdate, the time of the save, is left out of the comparison: the game
+does not read it, and a repair of a damaged region file uses it only to
+choose the newest copy, which the one in the file stays.
+
+There is a hash only for data from the disk and never for a write that is
+not done yet, and every write removes it.
+
+-Dopt.skipSameSave.off=true restores writing always,
+-Dopt.skipSameSave.check=true reads the file again and compares everything.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index e9dc38d934ede23f17e18893ee207d9fbbd26449..e613dcdebcbaf6cd3e3f8e6f0b29f935e187070a 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -1166,6 +1166,12 @@ public final class MoonriseRegionFileIO {
+                 return;
+             }
+ 
++            // Skip same save start
++            if (compoundTag != null && this.regionDataController.storedContents != null) {
++                this.regionDataController.storedContents.read(this.chunkX, this.chunkZ, compoundTag, readData.recalculateCount());
++            }
++            // Skip same save end
++
+             final boolean cancelledWrite = this.finishRead(compoundTag, throwable);
+             if (!cancelledWrite) {
+                 this.scheduleWriteCompress();
+@@ -1262,6 +1268,10 @@ public final class MoonriseRegionFileIO {
+                 LOGGER.error("Serialization task for chunk data failed: " + this.toString(), inProgressWrite.throwable);
+             } else {
+                 try {
++                    // Skip same save start
++                    if (this.regionDataController.storedContents == null
++                        || !this.regionDataController.storedContents.isStored(this.regionDataController, this.chunkX, this.chunkZ, inProgressWrite.value))
++                    // Skip same save end
+                     writeData = this.regionDataController.startWrite(this.chunkX, this.chunkZ, inProgressWrite.value);
+                 } catch (final Throwable thr) {
+                     failedWrite = thr instanceof IOException;
+@@ -1270,7 +1280,7 @@ public final class MoonriseRegionFileIO {
+             }
+ 
+             if (writeData == null) {
+-                // null if a throwable was encountered
++                // null if a throwable was encountered, or if the regionfile has the same data // Skip same save
+ 
+                 // we cannot continue to the I/O stage here, so try to complete
+ 
+@@ -1504,10 +1514,12 @@ public final class MoonriseRegionFileIO {
+         private final AreaDependentQueue regionIoQueue;
+ 
+         private final AtomicLong inProgressTasks = new AtomicLong();
++        private final StoredContents storedContents; // Skip same save
+ 
+         public RegionDataController(final RegionFileType type, final PrioritisedExecutor ioExecutor,
+                                     final PrioritisedExecutor compressionExecutor) {
+             this.type = type;
++            this.storedContents = StoredContents.ENABLED && type == RegionFileType.CHUNK_DATA ? new StoredContents() : null; // Skip same save
+             this.compressionExecutor = compressionExecutor;
+             this.regionIoQueue = new AreaDependentQueue(ioExecutor, 5); // same as regionfile shift
+         }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9be36992466d8a2e8fe83ba8614facfde73b2310
+--- /dev/null
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+@@ -0,0 +1,233 @@
++package ca.spottedleaf.moonrise.patches.chunk_system.io;
++
++import ca.spottedleaf.concurrentutil.map.concurrent.longs.ConcurrentChainedLong2ReferenceHashTable;
++import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
++import ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemRegionFile;
++import io.papermc.paper.optcheck.OptCheck;
++import java.io.IOException;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.VarHandle;
++import java.nio.ByteOrder;
++import java.util.Iterator;
++import java.util.Map;
++import net.minecraft.nbt.ByteArrayTag;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.IntArrayTag;
++import net.minecraft.nbt.ListTag;
++import net.minecraft.nbt.LongArrayTag;
++import net.minecraft.nbt.NumericTag;
++import net.minecraft.nbt.StringTag;
++import net.minecraft.nbt.Tag;
++import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.chunk.storage.RegionFile;
++
++/**
++ * Remembers a 128 bit hash of what the region file has for the chunks that were read from it, until the first save.
++ * Every loaded chunk is marked as unsaved by the loading itself, and so it is compressed and written again even when
++ * nobody changed it. When the first save after a read from disk has the same contents as the disk, the write is left out.
++ *
++ * <p>The hash is over the complete data that would be written, so nothing depends on a change having been marked. The
++ * only thing left out is LastUpdate, the time of the save. It is not read by the game, only to choose between two
++ * copies of a chunk when a damaged region file is repaired, where the copy in the file stays the newest one.</p>
++ *
++ * <p>There is an entry only for data that came from the disk, never for data of a write which is not done, and any
++ * write removes it. The accesses for one chunk are in order, as they are those of its I/O task.</p>
++ */
++final class StoredContents {
++
++    static final boolean ENABLED = !Boolean.getBoolean("opt.skipSameSave.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.skipSameSave.check");
++    /** Reads that are never followed by a save must not fill the memory. */
++    private static final int MAX_ENTRIES = 1 << 16;
++
++    private record Entry(long first, long second, long inhabitedTime, int recalculateCount) {}
++
++    private final ConcurrentChainedLong2ReferenceHashTable<Entry> entries = new ConcurrentChainedLong2ReferenceHashTable<>();
++
++    void read(final int chunkX, final int chunkZ, final CompoundTag tag, final int recalculateCount) {
++        if (this.entries.size() >= MAX_ENTRIES) {
++            this.entries.clear();
++        }
++        final Hash hash = new Hash();
++        hash.root(tag);
++        this.entries.put(
++            CoordinateUtils.getChunkKey(chunkX, chunkZ), new Entry(hash.first, hash.second, tag.getLongOr("InhabitedTime", 0L), recalculateCount)
++        );
++    }
++
++    /** Whether the region file has exactly this already. To be called for every write, before it. */
++    boolean isStored(final MoonriseRegionFileIO.RegionDataController controller, final int chunkX, final int chunkZ, final CompoundTag tag) throws IOException {
++        final Entry entry = this.entries.remove(CoordinateUtils.getChunkKey(chunkX, chunkZ));
++        if (entry == null || tag == null || entry.inhabitedTime != tag.getLongOr("InhabitedTime", 0L)) {
++            return false;
++        }
++        final Hash hash = new Hash();
++        hash.root(tag);
++        if (entry.first != hash.first || entry.second != hash.second) {
++            return false;
++        }
++        // the file may have been removed or repaired since
++        final RegionFile regionFile = ((ChunkSystemRegionFileStorage)controller.getCache()).moonrise$getRegionFileIfExists(chunkX, chunkZ);
++        if (regionFile == null || !regionFile.hasChunk(new ChunkPos(chunkX, chunkZ))
++            || ((ChunkSystemRegionFile)regionFile).moonrise$getRecalculateCount() != entry.recalculateCount) {
++            return false;
++        }
++        if (CHECK) {
++            OptCheck.count("skipSameSave");
++            check(controller, chunkX, chunkZ, tag);
++        }
++        return true;
++    }
++
++    private static void check(final MoonriseRegionFileIO.RegionDataController controller, final int chunkX, final int chunkZ, final CompoundTag tag) throws IOException {
++        final MoonriseRegionFileIO.RegionDataController.ReadData data = controller.readData(chunkX, chunkZ);
++        final CompoundTag stored = data.result() == MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA
++            ? controller.finishRead(chunkX, chunkZ, data) : data.syncRead();
++        final CompoundTag expected = tag.copy();
++        expected.remove("LastUpdate");
++        if (stored != null) {
++            stored.remove("LastUpdate");
++        }
++        if (!expected.equals(stored)) {
++            OptCheck.fail("skipSameSave", "the file has something else for chunk " + chunkX + " " + chunkZ);
++        }
++    }
++
++    /** Two hashes of 64 bits of a tag. The order in a compound does not matter, as it does not matter for its contents. */
++    private static final class Hash {
++
++        private static final VarHandle LONGS = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
++        private static final long P1 = 0x9E3779B185EBCA87L, P2 = 0xC2B2AE3D27D4EB4FL, P3 = 0x165667B19E3779F9L, P4 = 0x85EBCA77C2B2AE63L;
++
++        private long first;
++        private long second;
++
++        private static long mix(final long value) {
++            long ret = (value ^ value >>> 33) * 0xFF51AFD7ED558CCDL;
++            ret = (ret ^ ret >>> 33) * 0xC4CEB9FE1A85EC53L;
++            return ret ^ ret >>> 33;
++        }
++
++        private static long round(final long state, final long value) {
++            return Long.rotateLeft(state + value * P2, 31) * P1;
++        }
++
++        private void add(final long value) {
++            this.first = Long.rotateLeft(this.first ^ mix(value + P1), 27) * P1 + P4;
++            this.second = Long.rotateLeft(this.second ^ mix(value ^ P3), 23) * P2 + P3;
++        }
++
++        void root(final CompoundTag tag) {
++            this.first = P1;
++            this.second = P2;
++            this.compound(tag, true);
++        }
++
++        private void compound(final CompoundTag tag, final boolean root) {
++            final long first = this.first, second = this.second;
++            long firstSum = 0L, secondSum = 0L;
++            int size = 0;
++            for (final Iterator<? extends Map.Entry<String, Tag>> iterator = entries(tag); iterator.hasNext();) {
++                final Map.Entry<String, Tag> entry = iterator.next();
++                if (root && entry.getKey().equals("LastUpdate")) {
++                    continue;
++                }
++                this.first = P3;
++                this.second = P4;
++                this.string(entry.getKey());
++                this.tag(entry.getValue());
++                firstSum += mix(this.first);
++                secondSum += mix(this.second);
++                ++size;
++            }
++            this.first = first;
++            this.second = second;
++            this.add(size);
++            this.add(firstSum);
++            this.add(secondSum);
++        }
++
++        @SuppressWarnings({"unchecked", "rawtypes"})
++        private static Iterator<? extends Map.Entry<String, Tag>> entries(final CompoundTag tag) {
++            final java.util.Set<Map.Entry<String, Tag>> entries = tag.entrySet();
++            return entries instanceof it.unimi.dsi.fastutil.objects.Object2ObjectMap.FastEntrySet fast ? fast.fastIterator() : entries.iterator();
++        }
++
++        private void tag(final Tag tag) {
++            this.add(tag.getId());
++            switch (tag) {
++                case CompoundTag compound -> this.compound(compound, false);
++                case ListTag list -> {
++                    final int size = list.size();
++                    this.add(size);
++                    for (int i = 0; i < size; ++i) {
++                        this.tag(list.get(i));
++                    }
++                }
++                case StringTag string -> this.string(string.value());
++                case LongArrayTag array -> this.longs(array.getAsLongArray());
++                case ByteArrayTag array -> this.bytes(array.getAsByteArray());
++                case IntArrayTag array -> {
++                    final int[] values = array.getAsIntArray();
++                    this.add(values.length);
++                    for (final int value : values) {
++                        this.add(value);
++                    }
++                }
++                case net.minecraft.nbt.DoubleTag number -> this.add(Double.doubleToRawLongBits(number.doubleValue()));
++                case net.minecraft.nbt.FloatTag number -> this.add(Float.floatToRawIntBits(number.floatValue()));
++                case NumericTag number -> this.add(number.longValue());
++                default -> {}
++            }
++        }
++
++        private void string(final String string) {
++            final int length = string.length();
++            long state = length;
++            for (int i = 0; i < length; ++i) {
++                state = (state + string.charAt(i)) * P1;
++                state ^= state >>> 29;
++            }
++            this.add(state);
++        }
++
++        private void longs(final long[] values) {
++            long a = P1, b = P2, c = P3, d = P4;
++            int i = 0;
++            for (final int end = values.length & ~3; i < end; i += 4) {
++                a = round(a, values[i]);
++                b = round(b, values[i + 1]);
++                c = round(c, values[i + 2]);
++                d = round(d, values[i + 3]);
++            }
++            this.add(values.length);
++            for (; i < values.length; ++i) {
++                this.add(values[i]);
++            }
++            this.addAll(a, b, c, d);
++        }
++
++        private void bytes(final byte[] values) {
++            long a = P1, b = P2, c = P3, d = P4;
++            int i = 0;
++            for (final int end = values.length & ~31; i < end; i += 32) {
++                a = round(a, (long)LONGS.get(values, i));
++                b = round(b, (long)LONGS.get(values, i + 8));
++                c = round(c, (long)LONGS.get(values, i + 16));
++                d = round(d, (long)LONGS.get(values, i + 24));
++            }
++            this.add(values.length);
++            for (; i < values.length; ++i) {
++                this.add(values[i]);
++            }
++            this.addAll(a, b, c, d);
++        }
++
++        private void addAll(final long a, final long b, final long c, final long d) {
++            this.add(a);
++            this.add(b);
++            this.add(c);
++            this.add(d);
++        }
++    }
++}
