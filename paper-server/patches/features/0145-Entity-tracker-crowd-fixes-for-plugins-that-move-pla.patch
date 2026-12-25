@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:02:37 -0500
+Subject: [PATCH] Entity tracker: crowd fixes for plugins that move players and
+ for other threads that send
+
+A track or untrack listener may add a player to the list the tracker
+goes over. The rest of the pass now uses the length read together with
+the array, as the usual loop does: no access behind the old array, and
+the new player has its turn in the next run.
+
+Connection#drainBatch reads the log before the batch, because
+detachPacketLog fills the batch before it forgets the log. Another
+thread could find neither and send ahead of packets in the log.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index d3b53b8787c1c97c2fd55b3bd0e0c89a07bcbd89..dc0829d208830addd49616a7cf648c37b98e28eb 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -629,7 +629,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     // packet log end
+ 
+     private void drainBatch() {
+-        if (this.batch == null && this.log == null) { // packet log
++        // packet log - the log first: detachPacketLog fills the batch and then forgets the log, so another thread that finds no log finds the batch
++        if (this.log == null && this.batch == null) {
+             return;
+         }
+         synchronized (this.batchLock) {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index ada79d671c651fd4592a33ba26cb06aa332f5b26..8ab3e10304bcd2daa700f738733fbd84d9f1e7b0 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1384,6 +1384,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             this.lastTrackedChunk = chunk;
+ 
+             final ServerPlayer[] playersRaw = players.getRawDataUnchecked();
++            final int playersLen = players.size(); // crowd viewers - goes with playersRaw: a plugin may add a player to the list, which can replace the array
+ 
+             // crowd viewers start - find the players that start or stop seeing this entity as a set; most of the time there are none
+             int done = 0; // the players of the list that need no further look
+@@ -1396,7 +1397,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                     return;
+                 }
+                 if (result != CrowdViewers.UNKNOWN) {
+-                    done = this.updateChangedPlayers(playersRaw, players.size());
++                    done = this.updateChangedPlayers(playersRaw, playersLen);
+                     purge = result != CrowdViewers.CHANGED || !ChunkMap.this.crowdViewers.isCurrent();
+                 }
+             }
+@@ -1406,7 +1407,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             // plugins (NPC plugins for example) may install a subclass that overrides updatePlayer: those keep the call per player
+             final boolean fastLoop = TRACKER_LOOP && this.getClass() == TrackedEntity.class;
+             if (done != 0) { // crowd viewers
+-                this.updateNearbyPlayers(playersRaw, done, players.size(), false);
++                this.updateNearbyPlayers(playersRaw, done, Math.min(playersLen, players.size()), false); // who was added has its turn in the next run, as in the usual loop
+             } else if (fastLoop) {
+                 if (ChunkMap.this.isPrecomputeValid(this.precomputedRun)) {
+                     this.minViewerDistSq = this.precomputedMinDistSq;
