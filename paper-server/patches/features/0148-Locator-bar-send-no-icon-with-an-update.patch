@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:49:00 -0500
+Subject: [PATCH] Locator bar: send no icon with an update
+
+An update of a waypoint carries the style and the colour of the icon, 19
+bytes or more of about 49, but the client takes only the place from it. It
+now carries an empty name and no colour, 2 bytes. A block position that has
+to start again after a jump of the source is told as an update too, or not at
+all if nothing changed, as long as the client has the same icon. A client that
+does not have the waypoint yet, or has another icon or another kind of
+waypoint, gets everything as before; so does everybody after an icon, a team
+or a team colour changed, and after joining or changing the world.
+
+EXACT: the client has the same after every packet.
+
+-Dopt.waypointSlim.off=true restores the old packets, .check=true rebuilds the
+locator bar of every client from the bytes it is sent and compares it.
+
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index 024ca62a8559c47d05340b27498046d59d3aaf55..b4c8d5f24997245cb9277ebc9d4e166b3c03fb0d 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -394,7 +394,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+                     connection.update();
+                 } else {
+                     waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(newConnection -> {
+-                        newConnection.connect();
++                        newConnection.connectAfter(connection); // waypoint slim
+                         this.putConnection(player, waypoint, newConnection); // waypoint pairs
+                     }, () -> {
+                         connection.disconnect();
+diff --git a/net/minecraft/server/waypoints/WaypointPairs.java b/net/minecraft/server/waypoints/WaypointPairs.java
+index 4f8923f48d3e6aae2922d81156ad43716d5fc45d..00108f9dd32394c9268eeaf3b85ecd55f7ad91d1 100644
+--- a/net/minecraft/server/waypoints/WaypointPairs.java
++++ b/net/minecraft/server/waypoints/WaypointPairs.java
+@@ -432,7 +432,7 @@ final class WaypointPairs {
+                 final Link link = node.outNear.links[i];
+                 final ServerPlayer receiver = link.receiver.player;
+                 if (WaypointTransmitter.isReallyFar(source, receiver) || !WaypointTransmitter.isChunkVisible(source.chunkPosition(), receiver)) {
+-                    this.connect(link);
++                    this.connect(link, true);
+                     this.sort(link);
+                 } else {
+                     link.restart = true;
+@@ -469,13 +469,13 @@ final class WaypointPairs {
+     // ---- all pairs
+ 
+     /** What ServerWaypointManager#createConnection does, and ServerWaypointManager#updateConnection when the connection is broken. */
+-    private void connect(final Link link) {
++    private void connect(final Link link, final boolean afterPrevious) { // waypoint slim - whether the client has the previous connection for certain
+         final WaypointTransmitter.Connection connection = link.source.waypoint.makeWaypointConnectionWith(link.receiver.player).orElse(null);
+         final WaypointTransmitter.Connection previous = link.connection;
+         link.connection = connection;
+         link.restart = false;
+         if (connection != null) {
+-            connection.connect();
++            connection.connectAfter(afterPrevious ? previous : null); // waypoint slim
+         } else if (previous != null) {
+             previous.disconnect();
+         }
+@@ -506,7 +506,7 @@ final class WaypointPairs {
+ 
+     private void update(final Link link) {
+         if (link.connection == null || link.connection.isBroken()) {
+-            this.connect(link);
++            this.connect(link, true);
+         } else {
+             link.connection.update();
+         }
+@@ -570,7 +570,7 @@ final class WaypointPairs {
+         for (final Link link : linksOf(source.outNear, source.outRest)) {
+             if (link.receiver.isReceiver) {
+                 link.receiver.mark = mark;
+-                this.connect(link);
++                this.connect(link, false);
+                 this.sort(link);
+             }
+         }
+@@ -578,7 +578,7 @@ final class WaypointPairs {
+             final Node receiver = this.receivers.get(i);
+             if (receiver.mark != mark) {
+                 final Link link = new Link(source, receiver);
+-                this.connect(link);
++                this.connect(link, false);
+                 this.sort(link);
+             }
+         }
+@@ -592,7 +592,7 @@ final class WaypointPairs {
+             if (link.source.isSource) {
+                 link.source.mark = mark;
+                 if (all) {
+-                    this.connect(link);
++                    this.connect(link, false);
+                     this.sort(link);
+                 }
+             }
+@@ -601,7 +601,7 @@ final class WaypointPairs {
+             final Node source = this.sources.get(i);
+             if (source.mark != mark) {
+                 final Link link = new Link(source, receiver);
+-                this.connect(link);
++                this.connect(link, false);
+                 this.sort(link);
+             }
+         }
+diff --git a/net/minecraft/world/waypoints/TrackedWaypoint.java b/net/minecraft/world/waypoints/TrackedWaypoint.java
+index 17afbbcb117c8bf119a5499c5806748cef074cfa..e28d257ed0c1a603a12be3e45760cd00aeb25324 100644
+--- a/net/minecraft/world/waypoints/TrackedWaypoint.java
++++ b/net/minecraft/world/waypoints/TrackedWaypoint.java
+@@ -39,6 +39,12 @@ public abstract class TrackedWaypoint implements Waypoint {
+     public void write(final ByteBuf buf) {
+         FriendlyByteBuf byteBuf = new FriendlyByteBuf(buf);
+         byteBuf.writeEither(this.identifier, UUIDUtil.STREAM_CODEC, FriendlyByteBuf::writeUtf);
++        // waypoint slim start
++        if (this.icon == Waypoint.Icon.UNREAD) {
++            byteBuf.writeUtf("");
++            byteBuf.writeBoolean(false);
++        } else
++        // waypoint slim end
+         Waypoint.Icon.STREAM_CODEC.encode(byteBuf, this.icon);
+         byteBuf.writeEnum(this.type);
+         this.writeContents(buf);
+diff --git a/net/minecraft/world/waypoints/Waypoint.java b/net/minecraft/world/waypoints/Waypoint.java
+index 27cc8f2622a8c6e920548262af94628c75286460..4c3975e268c0977c9dccf0e2ff0f7f4bc54fc1ff 100644
+--- a/net/minecraft/world/waypoints/Waypoint.java
++++ b/net/minecraft/world/waypoints/Waypoint.java
+@@ -67,6 +67,15 @@ public interface Waypoint {
+         }
+         // waypoint pairs end
+ 
++        // waypoint slim start
++        /** For updates: a client takes only the place from an update, whatever its icon is. Goes over the wire as an empty name without a colour, 2 bytes instead of 19 or more. */
++        public static final Waypoint.Icon UNREAD = new Waypoint.Icon();
++
++        public boolean sameAs(final Waypoint.Icon other) {
++            return this.style == other.style && this.color.equals(other.color);
++        }
++        // waypoint slim end
++
+         public boolean hasData() {
+             return this.style != WaypointStyleAssets.DEFAULT || this.color.isPresent();
+         }
+diff --git a/net/minecraft/world/waypoints/WaypointMirror.java b/net/minecraft/world/waypoints/WaypointMirror.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2e95a4122907a944c60805143f7b7d1968b98d0
+--- /dev/null
++++ b/net/minecraft/world/waypoints/WaypointMirror.java
+@@ -0,0 +1,79 @@
++package net.minecraft.world.waypoints;
++
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.ByteBufUtil;
++import io.netty.buffer.Unpooled;
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.WeakHashMap;
++import net.minecraft.core.BlockPos;
++import net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket;
++import net.minecraft.server.level.ServerPlayer;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Only for -Dopt.waypointSlim.check=true and -Dopt.waypointLazy.check=true: the locator bar of every client, made from the bytes of the packets
++ * it is sent, the way the client does it. Server thread only.
++ */
++public final class WaypointMirror implements TrackedWaypointManager {
++    public static final boolean ENABLED = Boolean.getBoolean("opt.waypointSlim.check") || Boolean.getBoolean("opt.waypointLazy.check");
++    private static final Map<Object, WaypointMirror> CLIENTS = new WeakHashMap<>(); // by connection
++
++    private final Map<Object, TrackedWaypoint> waypoints = new HashMap<>();
++
++    private WaypointMirror() {
++    }
++
++    static void sent(final ServerPlayer receiver, final ClientboundTrackedWaypointPacket packet) {
++        final ByteBuf buffer = Unpooled.buffer();
++        TrackedWaypoint.STREAM_CODEC.encode(buffer, packet.waypoint());
++        final TrackedWaypoint waypoint = TrackedWaypoint.STREAM_CODEC.decode(buffer);
++        if (buffer.isReadable()) {
++            OptCheck.fail("waypointSlim", "bytes left in a packet for " + receiver);
++        }
++        new ClientboundTrackedWaypointPacket(packet.operation(), waypoint).apply(CLIENTS.computeIfAbsent(receiver.connection, key -> new WaypointMirror()));
++    }
++
++    /** What the client has of a source, as bytes; null for nothing. */
++    private static @Nullable String known(final ServerPlayer receiver, final WaypointTransmitter source) {
++        final WaypointMirror mirror = CLIENTS.get(receiver.connection);
++        final TrackedWaypoint waypoint = mirror == null ? null : mirror.waypoints.get(com.mojang.datafixers.util.Either.left(((net.minecraft.world.entity.Entity)source).getUUID()));
++        return waypoint == null ? null : bytes(waypoint);
++    }
++
++    private static String bytes(final TrackedWaypoint waypoint) {
++        final ByteBuf buffer = Unpooled.buffer();
++        TrackedWaypoint.STREAM_CODEC.encode(buffer, waypoint);
++        return ByteBufUtil.hexDump(buffer);
++    }
++
++    /** The client has to have this block position with this icon. */
++    public static void expect(final String check, final ServerPlayer receiver, final WaypointTransmitter source, final Waypoint.Icon icon, final BlockPos position) {
++        OptCheck.count(check);
++        final String known = known(receiver, source);
++        if (!bytes(TrackedWaypoint.setPosition(((net.minecraft.world.entity.Entity)source).getUUID(), icon, position)).equals(known)) {
++            OptCheck.fail(check, receiver + " has " + known + " of " + source + " instead of " + position + " " + icon.style.identifier() + " " + icon.color);
++        }
++    }
++
++    @Override
++    public void trackWaypoint(final TrackedWaypoint waypoint) {
++        this.waypoints.put(waypoint.id(), waypoint);
++    }
++
++    @Override
++    public void updateWaypoint(final TrackedWaypoint waypoint) {
++        final TrackedWaypoint known = this.waypoints.get(waypoint.id());
++        if (known == null || known.getClass() != waypoint.getClass()) {
++            OptCheck.fail("waypointSlim", "an update of " + waypoint.id() + ", of which the client has " + known);
++        } else {
++            known.update(waypoint);
++        }
++    }
++
++    @Override
++    public void untrackWaypoint(final TrackedWaypoint waypoint) {
++        this.waypoints.remove(waypoint.id());
++    }
++}
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 611163d93aa4f62cdae5eee4653442fad7ba112c..50cf2ad708108a7523a2f50b297f82aed70e94a5 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -44,14 +44,23 @@ public interface WaypointTransmitter extends Waypoint {
+         }
+     }
+ 
+-    private static ClientboundTrackedWaypointPacket packet(final boolean track, final LivingEntity source, final Waypoint.Icon currentIcon, final Object position) {
++    // waypoint slim start
++    boolean SLIM = !Boolean.getBoolean("opt.waypointSlim.off");
++
++    private static Waypoint.Icon updateIcon(final Waypoint.Icon icon) {
++        return SLIM ? Waypoint.Icon.UNREAD : icon;
++    }
++    // waypoint slim end
++
++    private static ClientboundTrackedWaypointPacket packet(final boolean track, final LivingEntity source, final Waypoint.Icon ownIcon, final Object position) {
++        final Waypoint.Icon currentIcon = track ? ownIcon : updateIcon(ownIcon); // waypoint slim
+         final java.util.UUID identifier = source.getUUID();
+         final LastPacket last = LastPacket.last;
+         if (LastPacket.ENABLED && last != null && last.matches(track, identifier, position, currentIcon)) {
+             return last.packet;
+         }
+         // the icon can be the one of the entity, which commands and plugins change; the packet keeps what it is now
+-        final Waypoint.Icon icon = LastPacket.ENABLED ? currentIcon.copy() : currentIcon;
++        final Waypoint.Icon icon = LastPacket.ENABLED && currentIcon != Waypoint.Icon.UNREAD ? currentIcon.copy() : currentIcon;
+         final ClientboundTrackedWaypointPacket packet;
+         if (position instanceof BlockPos blockPos) {
+             packet = track
+@@ -70,6 +79,7 @@ public interface WaypointTransmitter extends Waypoint {
+     // waypoint flush start - see Connection#sendWithoutHurry
+     private static void send(final ServerPlayer receiver, final ClientboundTrackedWaypointPacket packet) {
+         if (Check.ENABLED && Check.silent) return; // waypoint once
++        if (WaypointMirror.ENABLED) WaypointMirror.sent(receiver, packet); // waypoint slim
+         net.minecraft.network.Connection.sendWithoutHurry(receiver.connection, packet);
+     }
+     // waypoint flush end
+@@ -153,6 +163,13 @@ public interface WaypointTransmitter extends Waypoint {
+     interface Connection {
+         void connect();
+ 
++        // waypoint slim start
++        /** Like connect, in place of a connection for the same pair that the client was told about and that was not taken back since. */
++        default void connectAfter(final @org.jspecify.annotations.Nullable Connection previous) {
++            this.connect();
++        }
++        // waypoint slim end
++
+         void disconnect();
+ 
+         void update();
+@@ -212,7 +229,7 @@ public interface WaypointTransmitter extends Waypoint {
+             Vec3 direction = this.receiver.position().subtract(this.source.position()).rotateClockwise90();
+             float currentAngle = (float)Mth.atan2(direction.z(), direction.x());
+             if (Mth.abs(currentAngle - this.lastAngle) > 0.008726646F) {
+-                send(this.receiver, ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), this.icon, currentAngle));
++                send(this.receiver, ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), updateIcon(this.icon), currentAngle));
+                 this.lastAngle = currentAngle;
+                 this.refDx = dx; // sub-track
+                 this.refDz = dz; // sub-track
+@@ -224,7 +241,7 @@ public interface WaypointTransmitter extends Waypoint {
+     class EntityBlockConnection implements WaypointTransmitter.BlockConnection {
+         private final LivingEntity source;
+         private Waypoint.Icon icon; // waypoint once - not final
+-        private Waypoint.@org.jspecify.annotations.Nullable Icon sentIcon; // waypoint once - only for the check: what the receiver was sent, whatever happens to the icon later
++        private Waypoint.@org.jspecify.annotations.Nullable Icon sentIcon; // waypoint slim - what the receiver has, whatever happens to the icon later; never written to
+         private final ServerPlayer receiver;
+         private BlockPos lastPosition;
+ 
+@@ -237,9 +254,41 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+         @Override
+         public void connect() {
+-            if (Check.ENABLED) this.sentIcon = this.icon.copy(); // waypoint once
+-            send(this.receiver, packet(true, this.source, this.icon, this.lastPosition));
++            // waypoint slim start
++            final ClientboundTrackedWaypointPacket packet = packet(true, this.source, this.icon, this.lastPosition);
++            this.sentIcon = LastPacket.ENABLED ? packet.waypoint().icon() : this.icon.copy();
++            send(this.receiver, packet);
++            this.connected();
++        }
++
++        private Waypoint.@org.jspecify.annotations.Nullable Icon expectedIcon; // only for the check: that of the last time everything was sent before this change
++
++        private void connected() {
++            if (WaypointMirror.ENABLED) {
++                this.expectedIcon = this.icon.copy();
++                this.check();
++            }
++        }
++
++        private void check() {
++            if (WaypointMirror.ENABLED && !(Check.ENABLED && Check.silent)) {
++                WaypointMirror.expect("waypointSlim", this.receiver, this.source, this.expectedIcon, this.lastPosition);
++            }
++        }
++
++        @Override
++        public void connectAfter(final @org.jspecify.annotations.Nullable Connection previous) {
++            if (SLIM && previous instanceof EntityBlockConnection block && block.source == this.source && block.receiver == this.receiver && block.sentIcon.sameAs(this.icon)) {
++                this.sentIcon = block.sentIcon;
++                if (!this.lastPosition.equals(block.lastPosition)) {
++                    send(this.receiver, packet(false, this.source, this.icon, this.lastPosition));
++                }
++                this.connected();
++            } else {
++                this.connect();
++            }
+         }
++        // waypoint slim end
+ 
+         @Override
+         public void disconnect() {
+@@ -252,6 +301,7 @@ public interface WaypointTransmitter extends Waypoint {
+             if (currentPosition.distManhattan(this.lastPosition) > 0) {
+                 send(this.receiver, packet(false, this.source, this.icon, currentPosition));
+                 this.lastPosition = currentPosition;
++                this.check(); // waypoint slim
+             }
+         }
+ 
+@@ -259,12 +309,20 @@ public interface WaypointTransmitter extends Waypoint {
+         /** The source got here by steps that would not have broken this connection or, with an icon, by one that would have made the same kind again. */
+         public void moveTo(final BlockPos position, final Waypoint.@org.jspecify.annotations.Nullable Icon newIcon) {
+             if (newIcon != null) {
++                // waypoint slim start
+                 this.icon = newIcon;
++                if (SLIM && this.sentIcon.sameAs(newIcon)) {
++                    this.moveTo(position, null);
++                    this.connected();
++                    return;
++                }
++                // waypoint slim end
+                 this.lastPosition = position;
+                 this.connect();
+             } else if (!position.equals(this.lastPosition)) {
+                 this.lastPosition = position;
+                 send(this.receiver, packet(false, this.source, this.icon, position));
++                this.check(); // waypoint slim
+             }
+         }
+         // waypoint once end
