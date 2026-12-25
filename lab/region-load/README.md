@@ -84,4 +84,4 @@ It is compiled against Folia and runs on both. Tested on Folia 78a3f62 and Paper
 scripted players come near in 320 seconds and keeps the world. A later run on that world with the same seed, at most that many players and
 at most that long (join + warm + secs) loads chunks and generates almost none.
 
-`crowd=<0-8>` puts every player at one machine area.
+`crowd=<0-8>` puts every player at one machine area, `crowd=0.2.6` deals them out over several (these three are over 1,000 blocks apart).
