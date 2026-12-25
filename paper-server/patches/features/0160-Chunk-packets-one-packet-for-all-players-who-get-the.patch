@@ -1,0 +1,557 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:40:50 -0500
+Subject: [PATCH] Chunk packets: one packet for all players who get the same
+ chunk
+
+A chunk packet was built for every receiver: all sections, heightmaps, light and
+block entities, although in a crowd many players get the same chunk within a few
+seconds. The last packet of a chunk is now kept and given to the next player,
+after everything it was made of was compared with the chunk.
+
+Nothing has to report a change. Compared are, per section, the block and biome
+containers with a count of their writes and the two block counts; the light
+arrays with a count of how often they were published; whether the chunk is lit;
+the data of the heightmaps. The data of block entities is still asked for once
+per receiver, as before, and compared, because a block entity can change without
+telling anyone; if only that changed, the rest of the packet is used again.
+
+Not shared: with anti-xray on in the world, when a plugin has a handler in the
+connection of the receiver, when some block entities travel in extra packets,
+when another thread sends the chunk, and for chunks in view of fewer than 4
+players. A packet is dropped when nobody got the chunk for 100 to 200 ticks, and
+at most 32 MB per world are kept.
+
+-Dopt.chunkPacketShare.off=true builds one packet per receiver again,
+-Dopt.chunkPacketShare.check=true builds it beside the shared one and compares.
+-Dopt.chunkPacketShare.minPlayers, .keepTicks and .maxBytes change the limits.
+
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index 2051286a95b17bfd549f41b529c6e6865808913c..3cd47f205d4f19fea9937372c96844716be15cab 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -58,6 +58,7 @@ public final class SWMRNibbleArray {
+     private byte[] storageUpdating;
+     private boolean updatingDirty; // only returns whether storageUpdating is dirty
+     private volatile byte[] storageVisible;
++    public volatile int visibleVersion; // shared chunk packets - counts the changes of what is visible
+ 
+     public SWMRNibbleArray() {
+         this(null, false); // lazy init
+@@ -354,6 +355,7 @@ public final class SWMRNibbleArray {
+             }
+             this.updatingDirty = false;
+             this.stateVisible = this.stateUpdating;
++            ++this.visibleVersion; // shared chunk packets - written under the lock only
+         }
+ 
+         return true;
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 782b44918e044be196b473aa88ff525378506d2c..0b3f4850b45cc5331651fcf6191850823e68ad99 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -788,6 +788,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+     }
+ 
++    /** False when a plugin may see or change the packets on their way to this player. */
++    public boolean hasOnlyServerHandlers() { // shared chunk packets
++        return this.channel != null && SharedPacket.Handlers.of(this.channel, this.outboundTail) != null;
++    }
++
+     // waypoint flush start - MinecraftServer#tickChildren flushes the players in the player list
+     private boolean isFlushedEveryTick() {
+         return this.packetListener instanceof net.minecraft.server.network.ServerGamePacketListenerImpl listener
+diff --git a/net/minecraft/network/SharedPacket.java b/net/minecraft/network/SharedPacket.java
+index 2c30cbeea5a5c70af36c25e26091fc2968a83c0c..a93042b17b1fb742ccc9be736a86029a1c5e4b09 100644
+--- a/net/minecraft/network/SharedPacket.java
++++ b/net/minecraft/network/SharedPacket.java
+@@ -140,7 +140,31 @@ final class SharedPacket {
+         @Nullable Locale locale
+     ) {
+         static @Nullable Pipeline of(final Channel channel, final Class<?> tailHandler) {
+-            if (!channel.getClass().getName().startsWith("io.netty.channel.") || PacketEncoder.isObserved()) {
++            if (PacketEncoder.isObserved()) {
++                return null;
++            }
++            final Handlers handlers = Handlers.of(channel, tailHandler);
++            if (handlers == null || !handlers.encoder.isPlay()) {
++                return null;
++            }
++            final CompressionEncoder compressor = handlers.compressor;
++            final PacketEncoder<?> encoder = handlers.encoder;
++            final ChannelHandlerContext prependerContext = channel.pipeline().context(handlers.prepender);
++            final ChannelHandlerContext compressorContext = compressor == null ? null : channel.pipeline().context(compressor);
++            if (prependerContext == null || !prependerContext.executor().inEventLoop() || compressor != null && compressorContext == null) {
++                return null;
++            }
++            return new Pipeline(
++                prependerContext, compressorContext, compressor, encoder, compressor == null ? -1 : compressor.getThreshold(),
++                channel.attr(io.papermc.paper.adventure.PaperAdventure.LOCALE_ATTRIBUTE).get()
++            );
++        }
++    }
++
++    /** The handlers that make bytes of a packet, when no other handler than those of the server sees outgoing data. Any thread may ask. */
++    record Handlers(Varint21LengthFieldPrepender prepender, @Nullable CompressionEncoder compressor, PacketEncoder<?> encoder) {
++        static @Nullable Handlers of(final Channel channel, final @Nullable Class<?> tailHandler) {
++            if (!channel.getClass().getName().startsWith("io.netty.channel.")) {
+                 return null;
+             }
+             CompressionEncoder compressor = null;
+@@ -184,18 +208,7 @@ final class SharedPacket {
+                 }
+                 stage = place;
+             }
+-            if (prepender == null || encoder == null || stage != 6 || !encoder.isPlay()) {
+-                return null;
+-            }
+-            final ChannelHandlerContext prependerContext = channel.pipeline().context(prepender);
+-            final ChannelHandlerContext compressorContext = compressor == null ? null : channel.pipeline().context(compressor);
+-            if (prependerContext == null || !prependerContext.executor().inEventLoop() || compressor != null && compressorContext == null) {
+-                return null;
+-            }
+-            return new Pipeline(
+-                prependerContext, compressorContext, compressor, encoder, compressor == null ? -1 : compressor.getThreshold(),
+-                channel.attr(io.papermc.paper.adventure.PaperAdventure.LOCALE_ATTRIBUTE).get()
+-            );
++            return prepender == null || encoder == null || stage != 6 ? null : new Handlers(prepender, compressor, encoder);
+         }
+     }
+ 
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index 06f0088b4bdbd86c5942d523889386a81764a240..c1d3de5a50f5744ab87e8bd0ba0fc7f6583715b0 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -43,7 +43,7 @@ public class ClientboundLevelChunkPacketData {
+     private final List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData;
+     // Paper start - Handle oversized block entities in chunks
+     private final java.util.List<net.minecraft.network.protocol.Packet<?>> extraPackets = new java.util.ArrayList<>();
+-    private static final int BLOCK_ENTITY_LIMIT = Integer.getInteger("Paper.excessiveTELimit", 750);
++    public static final int BLOCK_ENTITY_LIMIT = Integer.getInteger("Paper.excessiveTELimit", 750);
+ 
+     public List<net.minecraft.network.protocol.Packet<?>> getExtraPackets() {
+         return this.extraPackets;
+@@ -103,6 +103,56 @@ public class ClientboundLevelChunkPacketData {
+         this.blockEntitiesData = blockEntitiesData;
+     }
+ 
++    // shared chunk packets start - see SharedChunkPackets
++    /** The heightmaps of this packet are those of the chunk. */
++    public boolean hasHeightmapsOf(final LevelChunk chunk) {
++        int count = 0;
++        for (final Entry<Heightmap.Types, Heightmap> entry : chunk.getHeightmaps()) {
++            if (entry.getKey().sendToClient()) {
++                ++count;
++                if (!java.util.Arrays.equals(this.heightmaps.get(entry.getKey()), entry.getValue().getRawData())) {
++                    return false;
++                }
++            }
++        }
++        return count == this.heightmaps.size();
++    }
++
++    /** What a new packet would have as its block entities. Null if some of them would go to the extra packets. */
++    public static @Nullable List<?> collectBlockEntities(final LevelChunk chunk) {
++        final Map<BlockPos, BlockEntity> blockEntities = chunk.getBlockEntities();
++        if (blockEntities.size() > BLOCK_ENTITY_LIMIT) {
++            return null;
++        }
++        final List<ClientboundLevelChunkPacketData.BlockEntityInfo> list = new java.util.ArrayList<>(blockEntities.size());
++        for (final BlockEntity blockEntity : blockEntities.values()) {
++            list.add(ClientboundLevelChunkPacketData.BlockEntityInfo.create(blockEntity));
++        }
++        return list;
++    }
++
++    public boolean hasBlockEntities(final List<?> blockEntities) {
++        return this.blockEntitiesData.equals(blockEntities);
++    }
++
++    @SuppressWarnings("unchecked")
++    public ClientboundLevelChunkPacketData withBlockEntities(final List<?> blockEntities) {
++        return new ClientboundLevelChunkPacketData(this.heightmaps, this.buffer, (List<ClientboundLevelChunkPacketData.BlockEntityInfo>)blockEntities);
++    }
++
++    public boolean hasContentOf(final ClientboundLevelChunkPacketData other) {
++        if (!java.util.Arrays.equals(this.buffer, other.buffer) || !this.heightmaps.keySet().equals(other.heightmaps.keySet())) {
++            return false;
++        }
++        for (final Entry<Heightmap.Types, long[]> entry : this.heightmaps.entrySet()) {
++            if (!java.util.Arrays.equals(entry.getValue(), other.heightmaps.get(entry.getKey()))) {
++                return false;
++            }
++        }
++        return this.blockEntitiesData.equals(other.blockEntitiesData) && this.extraPackets.isEmpty() && other.extraPackets.isEmpty() && this.ready && other.ready;
++    }
++    // shared chunk packets end
++
+     private static int calculateChunkSize(final LevelChunk chunk) {
+         int total = 0;
+ 
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index e4d788e6ff1737a854e380ea260d1beb308cd6c7..40b39380a297d32a54559f5eb0ce1a8fe3a6388e 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -62,6 +62,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     private final ThreadedLevelLightEngine lightEngine;
+     public final ServerChunkCache.MainThreadExecutor mainThreadProcessor;
+     public final ChunkMap chunkMap;
++    public final SharedChunkPackets sharedChunkPackets; // shared chunk packets
+     private final SavedDataStorage savedDataStorage;
+     private final TicketStorage ticketStorage;
+     public boolean spawnEnemies = true;
+@@ -312,6 +313,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         this.savedDataStorage = savedDataStorage; // Paper - initialize SavedDataStorage earlier
+         this.ticketStorage = this.savedDataStorage.computeIfAbsent(TicketStorage.TYPE);
++        this.sharedChunkPackets = new SharedChunkPackets(level); // shared chunk packets
+         this.chunkMap = new ChunkMap(
+             level,
+             levelStorage,
+@@ -602,6 +604,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         }
+ 
+         this.runDistanceManagerUpdates();
++        this.sharedChunkPackets.tick(); // shared chunk packets
+         profiler.popPush("chunks");
+         if (tickChunks) {
+             ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getPlayerChunkLoader().tick(); // Paper - rewrite chunk system
+diff --git a/net/minecraft/server/level/SharedChunkPackets.java b/net/minecraft/server/level/SharedChunkPackets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c667d817dd04ec0be02094fe9e88a238d503860
+--- /dev/null
++++ b/net/minecraft/server/level/SharedChunkPackets.java
+@@ -0,0 +1,238 @@
++package net.minecraft.server.level;
++
++import ca.spottedleaf.moonrise.common.list.ReferenceList;
++import ca.spottedleaf.moonrise.common.misc.NearbyPlayers;
++import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel;
++import ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk;
++import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
++import io.papermc.paper.antixray.ChunkPacketBlockController;
++import io.papermc.paper.optcheck.OptCheck;
++import io.papermc.paper.util.MCUtil;
++import java.util.ArrayDeque;
++import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
++import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
++import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
++import net.minecraft.server.network.ServerGamePacketListenerImpl;
++import net.minecraft.world.level.chunk.LevelChunk;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Chunk packets that are given to every player who gets the same chunk in the same state, instead of one packet per player.
++ * <p>
++ * Nobody has to report a change. A packet is only used again after everything it was made of was compared with the chunk:
++ * <ul>
++ * <li>blocks and biomes: the container of each section and its count of writes ({@code PalettedContainer#version}), and the two counts of the section</li>
++ * <li>light: the array of each section and how often it was published ({@code SWMRNibbleArray#visibleVersion}), and whether the chunk is lit</li>
++ * <li>heightmaps: their data</li>
++ * <li>block entities: the data is asked for again for every receiver and compared, since a block entity may change without telling anyone</li>
++ * </ul>
++ * A packet is not shared when anti-xray is on in the world, when a plugin has a handler in the connection of the receiver (it may change the packet
++ * for this player), when the chunk has so many block entities that some travel in extra packets, and when another thread sends the chunk.
++ * <p>
++ * Kept only for chunks in view of several players, until nobody got the chunk for {@link #KEEP_TICKS} ticks (looked at that often, so for less than
++ * twice as long), and up to {@link #MAX_BYTES} per world. Owned by the thread that ticks the world.
++ */
++public final class SharedChunkPackets {
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.chunkPacketShare.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.chunkPacketShare.check");
++    private static final int MIN_PLAYERS = Integer.getInteger("opt.chunkPacketShare.minPlayers", 4);
++    private static final int KEEP_TICKS = Integer.getInteger("opt.chunkPacketShare.keepTicks", 100);
++    private static final long MAX_BYTES = Long.getLong("opt.chunkPacketShare.maxBytes", 32L << 20);
++
++    private final ServerLevel level;
++    private final ArrayDeque<Entry> entries = new ArrayDeque<>(); // in the order of nextLook
++    private long bytes;
++    private long tick;
++
++    public SharedChunkPackets(final ServerLevel level) {
++        this.level = level;
++    }
++
++    /** What a packet was made of, and the packet. */
++    public static final class Entry {
++        private final LevelChunk chunk;
++        private final Object[] parts; // the block and biome container of each section, then the block and sky light arrays
++        private final int[] versions; // of the parts, then the two counts of each section
++        private final boolean lightCorrect;
++        private final boolean skyKnown;
++        private @Nullable ClientboundLevelChunkWithLightPacket packet;
++        private int bytes;
++        private long lastUse;
++        private long nextLook; // when the queue looks at it
++
++        // The versions are read before the content. Light is published by other threads: when that happens in between, the content is newer than its
++        // version, and the packet is not used again.
++        private Entry(final LevelChunk chunk) {
++            final LevelChunkSection[] sections = chunk.getSections();
++            final SWMRNibbleArray[] blockLight = ((StarlightChunk)chunk).starlight$getBlockNibbles();
++            final SWMRNibbleArray[] skyLight = ((StarlightChunk)chunk).starlight$getSkyNibbles();
++            this.chunk = chunk;
++            this.lightCorrect = chunk.isLightCorrect();
++            this.skyKnown = ((StarlightChunk)chunk).starlight$getSkyEmptinessMap() != null;
++            this.parts = new Object[sections.length * 2 + blockLight.length + skyLight.length];
++            this.versions = new int[this.parts.length + sections.length * 2];
++            int i = 0;
++            int count = this.parts.length;
++            for (final LevelChunkSection section : sections) {
++                this.parts[i] = section.getStates();
++                this.versions[i++] = section.getStates().version;
++                this.parts[i] = section.getBiomes();
++                this.versions[i++] = section.biomesVersion();
++                this.versions[count++] = section.sentBlockCount();
++                this.versions[count++] = section.sentFluidCount();
++            }
++            for (final SWMRNibbleArray light : blockLight) {
++                this.parts[i] = light;
++                this.versions[i++] = light.visibleVersion;
++            }
++            for (final SWMRNibbleArray light : skyLight) {
++                this.parts[i] = light;
++                this.versions[i++] = light.visibleVersion;
++            }
++        }
++
++        private boolean isCurrent() {
++            final LevelChunk chunk = this.chunk;
++            final LevelChunkSection[] sections = chunk.getSections();
++            final SWMRNibbleArray[] blockLight = ((StarlightChunk)chunk).starlight$getBlockNibbles();
++            final SWMRNibbleArray[] skyLight = ((StarlightChunk)chunk).starlight$getSkyNibbles();
++            final Object[] parts = this.parts;
++            final int[] versions = this.versions;
++            if (this.lightCorrect != chunk.isLightCorrect() || this.skyKnown != (((StarlightChunk)chunk).starlight$getSkyEmptinessMap() != null)
++                || parts.length != sections.length * 2 + blockLight.length + skyLight.length) {
++                return false;
++            }
++            int i = 0;
++            int count = parts.length;
++            for (final LevelChunkSection section : sections) {
++                if (parts[i] != section.getStates() || versions[i++] != section.getStates().version
++                    || parts[i] != section.getBiomes() || versions[i++] != section.biomesVersion()
++                    || versions[count++] != section.sentBlockCount() || versions[count++] != section.sentFluidCount()) {
++                    return false;
++                }
++            }
++            for (final SWMRNibbleArray light : blockLight) {
++                if (parts[i] != light || versions[i++] != light.visibleVersion) {
++                    return false;
++                }
++            }
++            for (final SWMRNibbleArray light : skyLight) {
++                if (parts[i] != light || versions[i++] != light.visibleVersion) {
++                    return false;
++                }
++            }
++            return true;
++        }
++    }
++
++    public ClientboundLevelChunkWithLightPacket get(final ServerGamePacketListenerImpl connection, final LevelChunk chunk, final boolean modifyBlocks) {
++        if (!ENABLED || !MCUtil.isMainThread() || this.level.chunkPacketBlockController != ChunkPacketBlockController.NO_OPERATION_INSTANCE
++            || ((ChunkSystemLevel)this.level).moonrise$getAnyChunkIfLoaded(chunk.getPos().x(), chunk.getPos().z()) != chunk || !connection.connection.hasOnlyServerHandlers()) {
++            return this.create(chunk, modifyBlocks);
++        }
++
++        final Entry known = chunk.sharedPacket;
++        if (known != null) {
++            final ClientboundLevelChunkWithLightPacket packet = known.packet;
++            if (packet != null && known.isCurrent() && packet.chunkData().hasHeightmapsOf(chunk)) {
++                final java.util.List<?> blockEntities = ClientboundLevelChunkPacketData.collectBlockEntities(chunk);
++                if (blockEntities != null) {
++                    known.lastUse = this.tick;
++                    if (packet.chunkData().hasBlockEntities(blockEntities)) {
++                        if (CHECK) {
++                            this.check(known, packet);
++                        }
++                        return packet;
++                    }
++                    // only a block entity changed: the rest of the packet is still right
++                    final ClientboundLevelChunkWithLightPacket changed = new ClientboundLevelChunkWithLightPacket(
++                        packet.x(), packet.z(), packet.chunkData().withBlockEntities(blockEntities), packet.lightData()
++                    );
++                    known.packet = changed;
++                    if (CHECK) {
++                        this.check(known, changed);
++                    }
++                    return changed;
++                }
++            }
++            this.drop(known);
++        }
++
++        final ReferenceList<ServerPlayer> viewers = this.level.moonrise$getNearbyPlayers().getPlayers(chunk.getPos(), NearbyPlayers.NearbyMapType.VIEW_DISTANCE);
++        if (viewers == null || viewers.size() < MIN_PLAYERS || chunk.getBlockEntities().size() > ClientboundLevelChunkPacketData.BLOCK_ENTITY_LIMIT) {
++            return this.create(chunk, modifyBlocks);
++        }
++
++        final Entry entry = new Entry(chunk);
++        final ClientboundLevelChunkWithLightPacket packet = this.create(chunk, modifyBlocks);
++        entry.packet = packet;
++        entry.lastUse = this.tick;
++        entry.bytes = packet.chunkData().getReadBuffer().readableBytes()
++            + (packet.lightData().skyUpdates().size() + packet.lightData().blockUpdates().size()) * SWMRNibbleArray.ARRAY_SIZE + 2048;
++        chunk.sharedPacket = entry;
++        this.bytes += entry.bytes;
++        this.enqueue(entry);
++        while (this.bytes > MAX_BYTES && !this.entries.isEmpty()) {
++            this.drop(this.entries.pollFirst());
++        }
++        return packet;
++    }
++
++    private ClientboundLevelChunkWithLightPacket create(final LevelChunk chunk, final boolean modifyBlocks) {
++        return new ClientboundLevelChunkWithLightPacket(chunk, this.level.getLightEngine(), null, null, modifyBlocks);
++    }
++
++    private void drop(final Entry entry) {
++        if (entry.packet != null) {
++            entry.packet = null; // it may stay in the queue for a while
++            this.bytes -= entry.bytes;
++            if (entry.chunk.sharedPacket == entry) {
++                entry.chunk.sharedPacket = null;
++            }
++        }
++    }
++
++    public void tick() {
++        ++this.tick;
++        for (Entry entry; (entry = this.entries.peekFirst()) != null;) {
++            if (entry.packet != null) {
++                if (entry.nextLook > this.tick) {
++                    return; // the ones behind it come later
++                }
++                if (entry.lastUse + KEEP_TICKS > this.tick) {
++                    this.entries.pollFirst();
++                    this.enqueue(entry);
++                    continue;
++                }
++                this.drop(entry);
++            }
++            this.entries.pollFirst();
++        }
++    }
++
++    private void enqueue(final Entry entry) {
++        entry.nextLook = this.tick + KEEP_TICKS;
++        this.entries.addLast(entry);
++    }
++
++    // -Dopt.chunkPacketShare.check=true: a packet made for this player alone has the same content
++    private void check(final Entry entry, final ClientboundLevelChunkWithLightPacket packet) {
++        final ClientboundLevelChunkWithLightPacket expected = this.create(entry.chunk, false);
++        if (!entry.isCurrent()) {
++            return; // light was published while it was made
++        }
++        OptCheck.count("chunkPacketShare");
++        if (packet.x() != expected.x() || packet.z() != expected.z() || !packet.chunkData().hasContentOf(expected.chunkData())
++            || !sameLight(packet.lightData(), expected.lightData())) {
++            OptCheck.fail("chunkPacketShare", "chunk " + entry.chunk.getPos() + " in " + this.level.dimension());
++        }
++    }
++
++    private static boolean sameLight(final ClientboundLightUpdatePacketData a, final ClientboundLightUpdatePacketData b) {
++        return a.skyYMask().equals(b.skyYMask()) && a.blockYMask().equals(b.blockYMask())
++            && a.emptySkyYMask().equals(b.emptySkyYMask()) && a.emptyBlockYMask().equals(b.emptyBlockYMask())
++            && java.util.Arrays.deepEquals(a.skyUpdates().toArray(), b.skyUpdates().toArray())
++            && java.util.Arrays.deepEquals(a.blockUpdates().toArray(), b.blockUpdates().toArray());
++    }
++}
+diff --git a/net/minecraft/server/network/PlayerChunkSender.java b/net/minecraft/server/network/PlayerChunkSender.java
+index 196c01fe5f200ed57e6f23e0939cac616305571a..a54ff07753dd6540a14ef0f88b8252adc12073e1 100644
+--- a/net/minecraft/server/network/PlayerChunkSender.java
++++ b/net/minecraft/server/network/PlayerChunkSender.java
+@@ -81,7 +81,7 @@ public class PlayerChunkSender {
+     public static void sendChunk(final ServerGamePacketListenerImpl connection, final ServerLevel level, final LevelChunk chunk) { // Paper - rewrite chunk system - public
+         // Paper start - Anti-Xray
+         final boolean shouldModify = level.chunkPacketBlockController.shouldModify(connection.player, chunk);
+-        connection.send(new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), null, null, shouldModify));
++        connection.send(level.getChunkSource().sharedChunkPackets.get(connection, chunk, shouldModify));
+         // Paper end - Anti-Xray
+         // Paper start - PlayerChunkLoadEvent
+         if (io.papermc.paper.event.packet.PlayerChunkLoadEvent.getHandlerList().getRegisteredListeners().length > 0) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index bd6571ad6227d7754b892f77980c4db584f88f48..d710e018e126d6ad418f4101913c1b0c2f273b37 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -102,6 +102,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     // Paper start
+     boolean loadedTicketLevel;
+     // Paper end
++    public net.minecraft.server.level.SharedChunkPackets.@Nullable Entry sharedPacket; // shared chunk packets
+     // Paper start - rewrite chunk system
+     private boolean postProcessingDone;
+     private ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder chunkAndHolder;
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 550760735ca1fbfde659ba9e6c26dc5270755ffa..570f46a22259c8325feb3d692fbd97cb7352423a 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -332,6 +332,20 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return this.states;
+     }
+ 
++    // shared chunk packets start
++    public int biomesVersion() {
++        return this.biomes.version;
++    }
++
++    public int sentBlockCount() {
++        return this.nonEmptyBlockCount;
++    }
++
++    public int sentFluidCount() {
++        return this.fluidCount;
++    }
++    // shared chunk packets end
++
+     public PalettedContainerRO<Holder<Biome>> getBiomes() {
+         return this.biomes;
+     }
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index a18e14fdc8edc7c4620de110905f8bd24dd0b178..9dc650f3f91726c61ce77ff11b45d95201b12b68 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -25,6 +25,7 @@ import org.jspecify.annotations.Nullable;
+ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainerRO<T> {
+     private static final int MIN_PALETTE_BITS = 0;
+     public volatile PalettedContainer.Data<T> data; // Paper - optimise collisions - public
++    public int version; // shared chunk packets - counts the writes to a container that is in use
+     public final Strategy<T> strategy; // Paper - optimise chunk generation - public
+     private final T @Nullable [] presetValues; // Paper - Anti-Xray - Add preset values
+     //private final ThreadingDetector threadingDetector = new ThreadingDetector("PalettedContainer"); // Paper - unused
+@@ -167,6 +168,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     @Override
+     public synchronized int onResize(int bits, final T lastAddedValue) { // Paper - synchronize // Paper start - Anti-Xray - remove final
+         PalettedContainer.Data<T> oldData = this.data;
++        ++this.version; // shared chunk packets
+         // Paper start - Anti-Xray - Add preset values
+         if (this.presetValues != null && lastAddedValue != null && oldData.configuration() instanceof Configuration.Simple simpleFactory && simpleFactory.factory() == Strategy.SINGLE_VALUE_PALETTE_FACTORY) {
+             int duplicates = 0;
+@@ -202,6 +204,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     private T getAndSet(final int index, final T value) {
++        ++this.version; // shared chunk packets
+         // Paper start - optimise palette reads
+         final int paletteIdx = this.data.palette.idFor(value, this);
+         final PalettedContainer.Data<T> data = this.data;
+@@ -221,6 +224,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     public void set(final int index, final T value) { // Paper - optimise chunk generation - public
++        ++this.version; // shared chunk packets
+         int id = this.data.palette.idFor(value, this);
+         this.data.storage.set(index, id);
+     }
+@@ -256,6 +260,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         this.acquire();
+ 
+         try {
++            ++this.version; // shared chunk packets
+             int newBits = buffer.readByte();
+             PalettedContainer.Data<T> newData = this.createOrReuseData(this.data, newBits);
+             newData.palette.read(buffer, this.strategy.globalMap());

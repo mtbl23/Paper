@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:40:50 -0500
+Subject: [PATCH] Chunk packets: the bytes of a shared chunk packet are made
+ once
+
+The connections that get the same chunk packet object encoded and compressed it
+each on its own. They now copy the bytes the first of them made, with the frames
+that already exist for packets of the entity tracker (SharedPacket): one per
+compression threshold, and one per language if the chunk has block entities.
+Encryption stays per connection. The bytes live as long as the packet.
+
+A connection with a handler of a plugin is written to the usual way.
+
+-Dopt.chunkFrameShare.off=true encodes for every connection again, as does
+-Dopt.sharedFrames.off=true; -Dopt.sharedFrames.check=true compares every copy
+with what the connection would have written itself.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 0b3f4850b45cc5331651fcf6191850823e68ad99..a3053fab8b1a9c2099d04b9e18da66c88a4aace8 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -756,6 +756,15 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             return;
+         }
+         try {
++        // shared chunk frames start
++        if (listener == null && packet instanceof net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket chunk
++            && chunk.chunkData().sharedFrame instanceof SharedPacket shared && this.writeFrame(shared)) {
++            if (flush) {
++                this.channel.flush();
++            }
++            return;
++        }
++        // shared chunk frames end
+         final ChannelFuture future;
+         // Paper end - Optimize network
+         if (listener != null) {
+@@ -780,6 +789,23 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         // Paper end - Optimize network
+     }
+ 
++    // shared chunk frames start
++    private static final boolean SHARE_CHUNK_FRAMES = SharedPacket.ENABLED && !Boolean.getBoolean("opt.chunkFrameShare.off");
++
++    /** The connections that get this packet make its bytes once; they are dropped together with the packet. */
++    public static void shareFrame(final net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket packet) {
++        if (SHARE_CHUNK_FRAMES) {
++            packet.chunkData().sharedFrame = SharedPacket.ofChunk(packet);
++        }
++    }
++
++    // on the event loop. False: nothing was written, and the packet has to go the usual way
++    private boolean writeFrame(final SharedPacket packet) {
++        final SharedPacket.Pipeline pipeline = SharedPacket.Pipeline.of(this.channel, this.outboundTail);
++        return pipeline != null && SharedPacket.write(pipeline, new SharedPacket[] {packet}, 0, 1) == 1;
++    }
++    // shared chunk frames end
++
+     public void flushChannel() {
+         if (this.isConnected()) {
+             this.flush();
+diff --git a/net/minecraft/network/SharedPacket.java b/net/minecraft/network/SharedPacket.java
+index a93042b17b1fb742ccc9be736a86029a1c5e4b09..83de99afa6e6430112d1dbbacf09d068fd2bed93 100644
+--- a/net/minecraft/network/SharedPacket.java
++++ b/net/minecraft/network/SharedPacket.java
+@@ -52,6 +52,13 @@ final class SharedPacket {
+         this.packet = packet;
+     }
+ 
++    /** A chunk packet: only its block entities have text. */
++    static SharedPacket ofChunk(final net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket packet) {
++        final SharedPacket shared = new SharedPacket(packet);
++        shared.locale = packet.chunkData().hasBlockEntities(java.util.List.of()) ? (byte)1 : (byte)2;
++        return shared;
++    }
++
+     private boolean hasLocale() {
+         byte locale = this.locale;
+         if (locale == 0) {
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index c1d3de5a50f5744ab87e8bd0ba0fc7f6583715b0..4f39f233a00e67a2d1ea54375765416afd059d4f 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -103,6 +103,7 @@ public class ClientboundLevelChunkPacketData {
+         this.blockEntitiesData = blockEntitiesData;
+     }
+ 
++    public @Nullable Object sharedFrame; // shared chunk frames - set before the packet is sent the first time, see Connection#shareFrame
+     // shared chunk packets start - see SharedChunkPackets
+     /** The heightmaps of this packet are those of the chunk. */
+     public boolean hasHeightmapsOf(final LevelChunk chunk) {
+diff --git a/net/minecraft/server/level/SharedChunkPackets.java b/net/minecraft/server/level/SharedChunkPackets.java
+index 9c667d817dd04ec0be02094fe9e88a238d503860..77cc674e4254821d33af69dedf29b1e066764e8f 100644
+--- a/net/minecraft/server/level/SharedChunkPackets.java
++++ b/net/minecraft/server/level/SharedChunkPackets.java
+@@ -150,6 +150,7 @@ public final class SharedChunkPackets {
+                         packet.x(), packet.z(), packet.chunkData().withBlockEntities(blockEntities), packet.lightData()
+                     );
+                     known.packet = changed;
++                    net.minecraft.network.Connection.shareFrame(changed); // shared chunk frames
+                     if (CHECK) {
+                         this.check(known, changed);
+                     }
+@@ -167,6 +168,7 @@ public final class SharedChunkPackets {
+         final Entry entry = new Entry(chunk);
+         final ClientboundLevelChunkWithLightPacket packet = this.create(chunk, modifyBlocks);
+         entry.packet = packet;
++        net.minecraft.network.Connection.shareFrame(packet); // shared chunk frames
+         entry.lastUse = this.tick;
+         entry.bytes = packet.chunkData().getReadBuffer().readableBytes()
+             + (packet.lightData().skyUpdates().size() + packet.lightData().blockUpdates().size()) * SWMRNibbleArray.ARRAY_SIZE + 2048;
