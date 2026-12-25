@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:58:18 -0500
+Subject: [PATCH] Spawning: find the highest mob count near a chunk without
+ reading every player
+
+
+diff --git a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index 82e10483291d576013e05302eafcb735ecfa2ac6..14680ab08673e5999bd199ad035d9049996eab6f 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -78,6 +78,8 @@ public final class NearbyPlayers {
+             throw new IllegalStateException("Already have player " + player);
+         }
+ 
++        ++this.addedPlayers; // crowd mob caps
++
+         final ChunkPos chunk = player.chunkPosition();
+ 
+         for (int i = 0; i < TOTAL_MAP_TYPES; ++i) {
+@@ -126,6 +128,15 @@ public final class NearbyPlayers {
+         players[NearbyMapType.SPAWN_RANGE.ordinal()].update(chunk.x(), chunk.z(), ChunkTickConstants.PLAYER_SPAWN_TRACK_RANGE); // Moonrise - chunk tick iteration
+     }
+ 
++    // crowd mob caps start - see PlayerMobCaps
++    public int addedPlayers;
++    public final int[] mobCountVersions = new int[net.minecraft.world.entity.MobCategory.values().length]; // how often a count of a player went up
++
++    public ServerPlayer[] copyPlayers() {
++        return this.players.keySet().toArray(new ServerPlayer[0]);
++    }
++    // crowd mob caps end
++
+     // Spawning chunk scan start
+     public int getPlayerCount() {
+         return this.players.size();
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 7045466b84437f632c30221dab7e3965dfd2b5bf..68f3608f4f5d04b24ea36a6bd72f91dc95984dc3 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -254,6 +254,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         for (int i = 0, len = inRange.size(); i < len; i++) {
+             ++(backingSet[i].mobCounts[index]);
+         }
++        ++this.level.moonrise$getNearbyPlayers().mobCountVersions[index]; // crowd mob caps
+     }
+ 
+     // Paper start - per player mob count backoff
+@@ -271,6 +272,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         for (int i = 0, len = inRange.size(); i < len; i++) {
+             ++(backingSet[i].mobBackoffCounts[idx]);
+         }
++        ++this.level.moonrise$getNearbyPlayers().mobCountVersions[idx]; // crowd mob caps
+     }
+     // Paper end - per player mob count backoff
+     public int getMobCountNear(final ServerPlayer player, final net.minecraft.world.entity.MobCategory mobCategory) {
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index f7277f5807ae11d335d2309108d07c20ad8a7197..aedb7a4f8752d19c6a64614deb2a414f084f00f6 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -281,11 +281,13 @@ public final class NaturalSpawner {
+         // Leaf port start - hoist the per-chunk lookups out of the per-category loop (same values, the chunk and the players do not change in between)
+         final boolean perPlayerMobSpawns = level.paperConfig().entities.spawning.perPlayerMobSpawns;
+         final net.minecraft.server.level.ChunkMap chunkMap = level.getChunkSource().chunkMap;
++        ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> inRangeList = null; // crowd mob caps
+         final net.minecraft.server.level.ServerPlayer[] inRangePlayers;
+         final int inRangeCount;
+         if (perPlayerMobSpawns) {
+             final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> inRange =
+                 level.moonrise$getNearbyPlayers().getPlayers(chunk.getPos(), ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE);
++            inRangeList = inRange; // crowd mob caps
+             inRangePlayers = inRange == null ? null : inRange.getRawDataUnchecked();
+             inRangeCount = inRange == null ? 0 : inRange.size();
+         } else {
+@@ -298,6 +300,22 @@ public final class NaturalSpawner {
+         // so the headroom of the categories after it is the same as when read one category at a time), instead of one pass per category
+         final RegionScratch scratch = level.getCurrentWorldData().naturalSpawnScratch;
+         final int[] headroom = scratch.headroom;
++        // crowd mob caps start - and only for the categories that are looked at below. Folia: the players, their counts and the state are of this region
++        if (PlayerMobCaps.ENABLED && inRangeList != null && inRangeCount > 0) {
++            if (state.playerCaps == null) {
++                state.playerCaps = new PlayerMobCaps(level.moonrise$getNearbyPlayers());
++                for (int c = 0, len = spawningCategories.size(); c < len; c++) {
++                    state.spawnLimit(level, spawningCategories.get(c)); // all at once: a listener of a spawn event may set other limits, for the next tick
++                }
++            }
++            for (int c = 0, len = spawningCategories.size(); c < len; c++) {
++                final MobCategory category = spawningCategories.get(c);
++                if ((listedCategories & (1 << category.ordinal())) != 0 || SpawnListCategories.CHECK) {
++                    headroom[c] = state.spawnLimit(level, category) - state.playerCaps.highest(inRangeList, category.ordinal());
++                }
++            }
++        } else
++        // crowd mob caps end
+         if (perPlayerMobSpawns && inRangePlayers != null && inRangeCount > 0) {
+             final int categoryCount = spawningCategories.size();
+             final int[] limits = scratch.limits;
+@@ -1085,6 +1103,7 @@ public final class NaturalSpawner {
+         private final LocalMobCapCalculator localMobCapCalculator;
+         private final int[] spawnLimits = new int[MobCategory.values().length]; // Leaf port - lazily filled per tick, see spawnLimit
+         private final boolean[] spawnLimitKnown = new boolean[MobCategory.values().length]; // Leaf port
++        private @Nullable PlayerMobCaps playerCaps; // crowd mob caps
+         private @Nullable BlockPos lastCheckedPos;
+         private @Nullable EntityType<?> lastCheckedType;
+         private double lastCharge;
+diff --git a/net/minecraft/world/level/PlayerMobCaps.java b/net/minecraft/world/level/PlayerMobCaps.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9e286b966d41f5b6079c9120d8328ad6d4a64fe
+--- /dev/null
++++ b/net/minecraft/world/level/PlayerMobCaps.java
+@@ -0,0 +1,92 @@
++package net.minecraft.world.level;
++
++import ca.spottedleaf.moonrise.common.list.ReferenceList;
++import ca.spottedleaf.moonrise.common.misc.NearbyPlayers;
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.Arrays;
++import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.world.entity.MobCategory;
++
++/**
++ * The highest mob count among the players near a chunk, which decides how many mobs of a category may still spawn there.
++ * <p>
++ * Every player near the chunk used to be read for this, for every spawning chunk. Here the players of the world are sorted by their count, once per
++ * category and tick, and again after a count went up; the first of them that is near the chunk has the highest count. In a crowd that is nearly
++ * always the very first one. Few players near the chunk, or no hit among the first ones: they are all read, as before.
++ * <p>
++ * Belongs to one spawn state, so to one tick: counts are set back only before a new state is made.
++ * <p>
++ * Folia: the state, the players and the versions belong to one region, and a merge or split never happens during a tick. A player who leaves for
++ * another region is in no list near a chunk any more, so what the other region makes of its counts does not matter; one who comes back is a new one.
++ */
++final class PlayerMobCaps {
++    static final boolean ENABLED = !Boolean.getBoolean("opt.spawnCrowdCaps.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.spawnCrowdCaps.check");
++    private static final int MIN_PLAYERS = Integer.getInteger("opt.spawnCrowdCaps.minPlayers", 16);
++    private static final int MAX_TRIES = 8;
++    private static final int CATEGORIES = MobCategory.values().length;
++
++    private final NearbyPlayers near;
++    private ServerPlayer[] players = new ServerPlayer[0];
++    private int playersVersion;
++    private final long[][] order = new long[CATEGORIES][]; // count and index of each player, lowest first; null if not sorted yet
++    private final int[] orderVersion = new int[CATEGORIES];
++
++    PlayerMobCaps(final NearbyPlayers near) {
++        this.near = near;
++        this.readPlayers();
++    }
++
++    private void readPlayers() {
++        this.players = this.near.copyPlayers();
++        this.playersVersion = this.near.addedPlayers;
++        Arrays.fill(this.order, null);
++    }
++
++    int highest(final ReferenceList<ServerPlayer> inRange, final int category) {
++        if (inRange.size() < MIN_PLAYERS) {
++            return readAll(inRange, category);
++        }
++        if (this.playersVersion != this.near.addedPlayers) { // a listener of a spawn event brought a player into the world
++            this.readPlayers();
++        }
++        long[] order = this.order[category];
++        if (order == null || this.orderVersion[category] != this.near.mobCountVersions[category]) {
++            order = this.sort(category);
++        }
++        for (int i = order.length - 1, end = Math.max(0, order.length - MAX_TRIES); i >= end; --i) {
++            if (inRange.contains(this.players[(int)order[i]])) {
++                final int highest = (int)(order[i] >> 32);
++                if (CHECK) {
++                    OptCheck.count("spawnCrowdCaps");
++                    if (highest != readAll(inRange, category)) {
++                        OptCheck.fail("spawnCrowdCaps", "category " + category + ": " + highest + " instead of " + readAll(inRange, category));
++                    }
++                }
++                return highest;
++            }
++        }
++        return readAll(inRange, category);
++    }
++
++    private long[] sort(final int category) {
++        final ServerPlayer[] players = this.players;
++        final long[] order = new long[players.length];
++        for (int i = 0; i < players.length; ++i) {
++            order[i] = (long)(players[i].mobCounts[category] + players[i].mobBackoffCounts[category]) << 32 | i;
++        }
++        Arrays.sort(order);
++        this.order[category] = order;
++        this.orderVersion[category] = this.near.mobCountVersions[category];
++        return order;
++    }
++
++    private static int readAll(final ReferenceList<ServerPlayer> inRange, final int category) {
++        final ServerPlayer[] players = inRange.getRawDataUnchecked();
++        int highest = Integer.MIN_VALUE;
++        for (int i = 0, len = inRange.size(); i < len; ++i) {
++            highest = Math.max(highest, players[i].mobCounts[category] + players[i].mobBackoffCounts[category]);
++        }
++        return highest;
++    }
++}
