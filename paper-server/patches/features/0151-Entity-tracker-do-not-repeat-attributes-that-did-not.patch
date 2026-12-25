@@ -33,7 +33,7 @@ index 703da05c356f1d4aa260c4eab9c4c1c7f3b4b865..0dc4560ea70cadbaaf1738fc9e794c52
          this.attributes = attributes;
      }
 diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
-index 0c393acfa5b068ed75a581b608be858485d65624..104d13ae3e6a3724d78c0bc48680ff652c6811c4 100644
+index 0c393acfa5b068ed75a581b608be858485d65624..5412e645cd90a30176cbb4f9126c7139cae168fe 100644
 --- a/net/minecraft/server/level/ServerEntity.java
 +++ b/net/minecraft/server/level/ServerEntity.java
 @@ -449,6 +449,7 @@ public class ServerEntity {
@@ -44,7 +44,15 @@ index 0c393acfa5b068ed75a581b608be858485d65624..104d13ae3e6a3724d78c0bc48680ff65
          if (this.entity instanceof ServerPlayer source) this.level.getWaypointManager().beforeUntracked(source, player); // waypoint lazy
          player.connection.send(new ClientboundRemoveEntitiesPacket(this.entity.getId()));
      }
-@@ -484,6 +485,10 @@ public class ServerEntity {
+@@ -477,6 +478,7 @@ public class ServerEntity {
+         }
+ 
+         if (this.entity instanceof LivingEntity livingEntity) {
++            if (SAME_ATTRIBUTES_CHECK) this.noteAttributes(player.connection, List.of()); // same attributes - has the entity, also if there is no attribute to send yet
+             Collection<AttributeInstance> attributes = livingEntity.getAttributes().getSyncableAttributes();
+             if (!attributes.isEmpty()) {
+                 // CraftBukkit start - If sending own attributes send scaled health instead of current maximum health
+@@ -484,6 +486,10 @@ public class ServerEntity {
                      ((ServerPlayer) this.entity).getBukkitEntity().injectScaledMaxHealth(attributes, false);
                  }
                  // CraftBukkit end
@@ -55,7 +63,7 @@ index 0c393acfa5b068ed75a581b608be858485d65624..104d13ae3e6a3724d78c0bc48680ff65
                  broadcast.accept(new ClientboundUpdateAttributesPacket(this.entity.getId(), attributes));
              }
          }
-@@ -537,6 +542,88 @@ public class ServerEntity {
+@@ -537,6 +543,88 @@ public class ServerEntity {
          return Mth.unpackDegrees(this.lastSentYHeadRot);
      }
  
@@ -144,7 +152,7 @@ index 0c393acfa5b068ed75a581b608be858485d65624..104d13ae3e6a3724d78c0bc48680ff65
      private void sendDirtyEntityData() {
          SynchedEntityData entityData = this.entity.getEntityData();
          List<SynchedEntityData.DataValue<?>> packedValues = entityData.packDirty();
-@@ -553,6 +640,11 @@ public class ServerEntity {
+@@ -553,6 +641,11 @@ public class ServerEntity {
                      serverPlayer.getBukkitEntity().injectScaledMaxHealth(attributes, false);
                  }
                  // CraftBukkit end
