@@ -17,16 +17,17 @@ waypoint away first and sends it again afterwards.
 The client ends up with the same icon as before whenever the change is made
 like that, by /waypoint or the API. A new waypoint that was sent just before
 the change no longer shows the new icon early. An update of a direction has an
-icon too, but the client does not read it.
+icon too, but the client does not read it, and since 0148 it is only sent with
+-Dopt.waypointSlim.off=true.
 
 -Dopt.waypointIcon.off=true puts the object of the player into the packet
 again.
 
 diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
-index e89760a9a61d21d7946fd554269b1a55b22ca721..e492e6becbbd9211aa24dd23127b164389829164 100644
+index bac93ddb8a53eb6b70037ead6ee33e4659efa210..1076b2d92e7c2169eb328cc9975a9aeebeac565e 100644
 --- a/net/minecraft/world/waypoints/WaypointTransmitter.java
 +++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
-@@ -205,7 +205,7 @@ public interface WaypointTransmitter extends Waypoint {
+@@ -222,7 +222,7 @@ public interface WaypointTransmitter extends Waypoint {
  
          @Override
          public void connect() {
@@ -35,7 +36,7 @@ index e89760a9a61d21d7946fd554269b1a55b22ca721..e492e6becbbd9211aa24dd23127b1643
          }
  
          @Override
-@@ -213,6 +213,15 @@ public interface WaypointTransmitter extends Waypoint {
+@@ -230,6 +230,15 @@ public interface WaypointTransmitter extends Waypoint {
              send(this.receiver, ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
          }
  
@@ -51,12 +52,12 @@ index e89760a9a61d21d7946fd554269b1a55b22ca721..e492e6becbbd9211aa24dd23127b1643
          // waypoint far start
          private static final float THRESHOLD = 0.008726646F; // of update
          // The table atan2 is off by less than 0.00002, on both sides, and the results are rounded to float
-@@ -263,7 +272,7 @@ public interface WaypointTransmitter extends Waypoint {
+@@ -280,7 +289,7 @@ public interface WaypointTransmitter extends Waypoint {
              Vec3 direction = this.receiver.position().subtract(this.source.position()).rotateClockwise90();
              float currentAngle = (float)Mth.atan2(direction.z(), direction.x());
              if (Mth.abs(currentAngle - this.lastAngle) > 0.008726646F) {
--                send(this.receiver, ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), this.icon, currentAngle));
-+                send(this.receiver, ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), this.iconNow(), currentAngle));
+-                send(this.receiver, ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), updateIcon(this.icon), currentAngle));
++                send(this.receiver, ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), SLIM ? Waypoint.Icon.UNREAD : this.iconNow(), currentAngle));
                  this.lastAngle = currentAngle;
                  this.refDx = dx; // sub-track
                  this.refDz = dz; // sub-track
