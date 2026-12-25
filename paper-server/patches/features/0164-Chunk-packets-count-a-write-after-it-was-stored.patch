@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:46:29 -0500
+Subject: [PATCH] Chunk packets: count a write after it was stored
+
+A shared chunk packet is used again when the write counts of its containers did
+not change. The count was raised before the value was stored. A writer without a
+lock on another thread (LevelChunkSection.setBlockState with checkThreading off,
+as some plugins do) could be overtaken: the server thread read the new count and
+the old block, and nothing ever told that the packet is old. The count is now
+raised after the store, in all writers (getAndSet, set, onResize, read), and as an
+atomic operation, so that two writers without a lock both count.
+
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 9dc650f3f91726c61ce77ff11b45d95201b12b68..74949ac1296f204d456896ede3dc9b73e8d7111c 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -25,7 +25,16 @@ import org.jspecify.annotations.Nullable;
+ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainerRO<T> {
+     private static final int MIN_PALETTE_BITS = 0;
+     public volatile PalettedContainer.Data<T> data; // Paper - optimise collisions - public
+-    public int version; // shared chunk packets - counts the writes to a container that is in use
++    // shared chunk packets start
++    /** Counts the writes to a container that is in use. Read it before the content: whoever then sees the old content sees another count later. */
++    public volatile int version;
++    private static final java.lang.invoke.VarHandle VERSION = ca.spottedleaf.concurrentutil.util.ConcurrentUtil.getVarHandle(PalettedContainer.class, "version", int.class);
++
++    // always after the content was stored, and atomic: some writers have no lock (getAndSetUnchecked), and a plugin may use them on another thread
++    private void written() {
++        VERSION.getAndAdd(this, 1);
++    }
++    // shared chunk packets end
+     public final Strategy<T> strategy; // Paper - optimise chunk generation - public
+     private final T @Nullable [] presetValues; // Paper - Anti-Xray - Add preset values
+     //private final ThreadingDetector threadingDetector = new ThreadingDetector("PalettedContainer"); // Paper - unused
+@@ -168,7 +177,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     @Override
+     public synchronized int onResize(int bits, final T lastAddedValue) { // Paper - synchronize // Paper start - Anti-Xray - remove final
+         PalettedContainer.Data<T> oldData = this.data;
+-        ++this.version; // shared chunk packets
+         // Paper start - Anti-Xray - Add preset values
+         if (this.presetValues != null && lastAddedValue != null && oldData.configuration() instanceof Configuration.Simple simpleFactory && simpleFactory.factory() == Strategy.SINGLE_VALUE_PALETTE_FACTORY) {
+             int duplicates = 0;
+@@ -184,7 +192,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         this.data = newData;
+         // Paper start - Anti-Xray
+         this.addPresetValues();
+-        return lastAddedValue == null ? -1 : newData.palette.idFor(lastAddedValue, PaletteResize.noResizeExpected());
++        // shared chunk packets start - the value of the caller is counted by the caller
++        final int id = lastAddedValue == null ? -1 : newData.palette.idFor(lastAddedValue, PaletteResize.noResizeExpected());
++        this.written();
++        return id;
++        // shared chunk packets end
+         // Paper end - Anti-Xray
+     }
+     // Paper end - Anti-Xray
+@@ -204,11 +216,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     private T getAndSet(final int index, final T value) {
+-        ++this.version; // shared chunk packets
+         // Paper start - optimise palette reads
+         final int paletteIdx = this.data.palette.idFor(value, this);
+         final PalettedContainer.Data<T> data = this.data;
+         final int prev = data.storage.getAndSet(index, paletteIdx);
++        this.written(); // shared chunk packets
+         return readPalette(data, prev);
+         // Paper end - optimise palette reads
+     }
+@@ -224,9 +236,9 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     public void set(final int index, final T value) { // Paper - optimise chunk generation - public
+-        ++this.version; // shared chunk packets
+         int id = this.data.palette.idFor(value, this);
+         this.data.storage.set(index, id);
++        this.written(); // shared chunk packets
+     }
+ 
+     @Override
+@@ -260,13 +272,13 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         this.acquire();
+ 
+         try {
+-            ++this.version; // shared chunk packets
+             int newBits = buffer.readByte();
+             PalettedContainer.Data<T> newData = this.createOrReuseData(this.data, newBits);
+             newData.palette.read(buffer, this.strategy.globalMap());
+             buffer.readFixedSizeLongArray(newData.storage.getRaw());
+             this.data = newData;
+             this.addPresetValues(); // Paper - Anti-Xray - Add preset values (inefficient, but this isn't used by the server)
++            this.written(); // shared chunk packets
+         } finally {
+             this.release();
+         }
