@@ -1,0 +1,933 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:22:59 -0500
+Subject: [PATCH] Locator bar: look at a pair only when it changes, once per
+ tick
+
+Every movement of a player looked at its pairs with all other players, as a
+source and as a receiver: about six times per tick, and about three times more
+for every further movement packet in the same tick.
+
+When the receiver knows the block position of the source and neither of them
+is a special case, nothing the receiver does changes the pair, and a source
+that walks changes only the position. Such pairs are left out of every
+movement; the receivers are told once, before the players are flushed at the
+end of the tick, and only if the source is in another block than before. The
+end of every tick has the same state for every viewer; positions in between
+that were replaced within the tick are not sent any more.
+
+A source that gets further than one block at once starts its pairs again, as
+whatever the receiver can see at that moment, which is looked at right away.
+All other pairs (chunk positions, directions, no connection, spectators,
+passengers, hidden players, own ranges) are looked at with every movement,
+as before. Whatever makes a player a special case tells the pairs first.
+
+-Dopt.waypointOnce.off=true restores the old path, .check=true runs the old
+code next to the new one without sending and compares every pair at the end
+of every tick.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 7517b872794f3bbe556f3abbeb294f426c8da899..fcc1d66fce7864b6a2d57fcadcb744395597a418 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1836,6 +1836,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+         profiler.popPush("send chunks");
+ 
++        // waypoint once start
++        for (final ServerLevel level : this.getAllLevels()) {
++            level.getWaypointManager().endTick();
++        }
++        // waypoint once end
++
+         for (ServerPlayer player : this.playerList.getPlayers()) {
+             player.connection.chunkSender.sendNextChunks(player);
+             player.connection.resumeFlushing();
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 1137be30f125cb79f05f3e5c104cdf8cca979ff1..9a23b060f5124ff21270c2ef1dee942c233414c3 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -494,8 +494,18 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         this.bukkitPickUpLoot = true;
+         this.maxHealthCache = this.getMaxHealth();
+         // CraftBukkit end
++        this.getAttributes().waypointPlayer = this; // waypoint once
+     }
+ 
++    // waypoint once start
++    /** Has to be called after a change of the game mode, the vehicle, the locator bar ranges, or who is hidden from whom. */
++    public final void waypointTraitsChanged() {
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++            this.level().getWaypointManager().traitsChanged(this);
++        }
++    }
++    // waypoint once end
++
+     @Override
+     public BlockPos adjustSpawnLocation(final ServerLevel level, final BlockPos spawnSuggestion) {
+         CompletableFuture<Vec3> future = PlayerSpawnFinder.findSpawn(level, spawnSuggestion);
+diff --git a/net/minecraft/server/level/ServerPlayerGameMode.java b/net/minecraft/server/level/ServerPlayerGameMode.java
+index 81487e9840845de76f58e83cc57b173b5945bab4..501d2bc2030abaa505a83e62bea45c52a19f8ca7 100644
+--- a/net/minecraft/server/level/ServerPlayerGameMode.java
++++ b/net/minecraft/server/level/ServerPlayerGameMode.java
+@@ -106,6 +106,7 @@ public class ServerPlayerGameMode {
+     protected void setGameModeForPlayer(final GameType gameModeForPlayer, final @Nullable GameType previousGameModeForPlayer) {
+         this.previousGameModeForPlayer = previousGameModeForPlayer;
+         this.gameModeForPlayer = gameModeForPlayer;
++        this.player.waypointTraitsChanged(); // waypoint once
+         Abilities abilities = this.player.getAbilities();
+         gameModeForPlayer.updatePlayerAbilities(abilities);
+     }
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index 32265e8e475c9cf7547e12d1e886fbe289a9d542..d3f5580a39a1dd55125a707b5bccbcbedf26bded 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -27,7 +27,39 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+ 
+     public ServerWaypointManager(net.minecraft.server.level.ServerLevel serverLevel) {
+         this.locatorBarEnabled = serverLevel.getGameRules().get(GameRules.LOCATOR_BAR);
++        // waypoint once start
++        this.pairs = WaypointPairs.ENABLED ? new WaypointPairs(this, WaypointPairs.CHECK ? new ServerWaypointManager() : null) : null;
+     }
++
++    private final @org.jspecify.annotations.Nullable WaypointPairs pairs; // takes over everything below
++
++    private ServerWaypointManager() { // what the check compares with
++        this.pairs = null;
++    }
++
++    WaypointTransmitter.@org.jspecify.annotations.Nullable Connection connection(final ServerPlayer player, final WaypointTransmitter waypoint) {
++        final Link link = this.connections.get(player, waypoint);
++        return link == null ? null : link.connection;
++    }
++
++    int connectionCount() {
++        return this.connections.size();
++    }
++
++    /** Has to be called when the game mode, the vehicle, one of the two ranges or the visibility of the player changes, or whom it does not see. */
++    public void traitsChanged(final ServerPlayer player) {
++        if (this.pairs != null) {
++            this.pairs.traitsChanged(player);
++        }
++    }
++
++    /** Has to be called in every tick, before the players are flushed. */
++    public void endTick() {
++        if (this.pairs != null) {
++            this.pairs.endTick();
++        }
++    }
++    // waypoint once end
+     // Paper end - optimize ServerWaypointManager with locator bar disabled
+ 
+     // waypoint pairs start - every move of a player looks at its pair with every other player, several times per tick
+@@ -154,6 +186,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+ 
+     @Override
+     public void trackWaypoint(final WaypointTransmitter waypoint) {
++        if (this.pairs != null) { this.pairs.trackWaypoint(waypoint); return; } // waypoint once
+         if (this.waypoints.add(waypoint)) this.forgetAllPairs(); // waypoint pairs
+ 
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+@@ -164,6 +197,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+ 
+     @Override
+     public void updateWaypoint(final WaypointTransmitter waypoint) {
++        if (this.pairs != null) { this.pairs.updateWaypoint(waypoint); return; } // waypoint once
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+         if (this.waypoints.contains(waypoint)) {
+             // waypoint pairs start
+@@ -215,6 +249,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+ 
+     @Override
+     public void untrackWaypoint(final WaypointTransmitter waypoint) {
++        if (this.pairs != null) { this.pairs.untrackWaypoint(waypoint); return; } // waypoint once
+         this.connections.column(waypoint).forEach((player, link) -> link.connection.disconnect()); // waypoint pairs
+         Tables.transpose(this.connections).row(waypoint).clear();
+         this.waypoints.remove(waypoint);
+@@ -222,6 +257,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+ 
+     public void addPlayer(final ServerPlayer player) {
++        if (this.pairs != null) { this.pairs.addPlayer(player); return; } // waypoint once
+         if (this.players.add(player)) this.forgetAllPairs(); // waypoint pairs
+ 
+         if (this.locatorBarEnabled) { // Paper - optimize ServerWaypointManager with locator bar disabled
+@@ -236,6 +272,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+ 
+     public void updatePlayer(final ServerPlayer player) {
++        if (this.pairs != null) { this.pairs.updatePlayer(player); return; } // waypoint once
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+         // waypoint pairs start
+         if (PAIRS) {
+@@ -282,6 +319,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+ 
+     public void removePlayer(final ServerPlayer player) {
++        if (this.pairs != null) { this.pairs.removePlayer(player); return; } // waypoint once
+         this.connections.row(player).values().removeIf(link -> { // waypoint pairs
+             link.connection.disconnect(); // waypoint pairs
+             return true;
+@@ -292,12 +330,14 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+ 
+     public void breakAllConnections() {
++        if (this.pairs != null) { this.pairs.breakAllConnections(); return; } // waypoint once
+         this.connections.values().forEach(link -> link.connection.disconnect()); // waypoint pairs
+         this.connections.clear();
+         this.forgetAllPairs(); // waypoint pairs
+     }
+ 
+     public void remakeConnections(final WaypointTransmitter waypoint) {
++        if (this.pairs != null) { this.pairs.remakeConnections(waypoint); return; } // waypoint once
+         if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
+         for (ServerPlayer player : this.players) {
+             this.createConnection(player, waypoint);
+@@ -305,7 +345,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+ 
+     public Set<WaypointTransmitter> transmitters() {
+-        return this.waypoints;
++        return this.pairs != null ? this.pairs.transmitters() : this.waypoints; // waypoint once
+     }
+ 
+     // Paper start - optimize ServerWaypointManager with locator bar disabled
+diff --git a/net/minecraft/server/waypoints/WaypointPairs.java b/net/minecraft/server/waypoints/WaypointPairs.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..13c12ad0ef75bdbe98d2b9f668f100a785b3bf2a
+--- /dev/null
++++ b/net/minecraft/server/waypoints/WaypointPairs.java
+@@ -0,0 +1,617 @@
++package net.minecraft.server.waypoints;
++
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.function.Consumer;
++import net.minecraft.core.BlockPos;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.entity.ai.attributes.Attributes;
++import net.minecraft.world.waypoints.Waypoint;
++import net.minecraft.world.waypoints.WaypointTransmitter;
++import org.bukkit.craftbukkit.entity.CraftPlayer;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The locator bar pairs of one world: who is told about whom, and as what. Every tick ends with the same state as if each movement had
++ * looked at all pairs of the player that moved, but most pairs are not looked at.
++ * <p>
++ * A pair is near when the receiver knows the block position of the source, may see it, and neither of them is a special case (see isPlainSource
++ * and isPlainReceiver). Whatever the receiver does, such a pair stays as it is. When the source walks into the next block, the only effect is the
++ * new position, so the source is remembered and its near receivers are told once, at the end of the tick. Only when the source gets further
++ * than that at once does the pair start again, as whatever the receiver can see at that moment; that is looked at right away.
++ * <p>
++ * All other pairs (chunk positions, directions, no connection, special cases) depend on every single movement of both sides and are looked at
++ * whenever one of the two moves, as before.
++ * <p>
++ * What makes a player a special case can change without a movement. Everything that changes it calls traitsChanged, which first tells what is
++ * still to be told and then takes the pairs of the player out of the near ones.
++ */
++final class WaypointPairs {
++    static final boolean ENABLED = !Boolean.getBoolean("opt.waypointOnce.off");
++    static final boolean CHECK = Boolean.getBoolean("opt.waypointOnce.check");
++
++    // Within these bounds two players are never further apart than the default ranges
++    private static final double DEFAULT_RANGE = 6.0E7;
++    private static final double MAX_HORIZONTAL = 1.5E7;
++    private static final double MAX_VERTICAL = 1.0E7;
++
++    /** A source and a receiver. Between two registered sides there always is one; otherwise only while it has a connection. */
++    private static final class Link {
++        private final Node source;
++        private final Node receiver;
++        private WaypointTransmitter.@Nullable Connection connection;
++        private boolean near;
++        private boolean restart; // near, and the source got further than one block at once since the receiver was told
++        private int outIndex = -1; // in the list of the source, -1: in no list
++        private int inIndex = -1; // in the list of the receiver
++
++        private Link(final Node source, final Node receiver) {
++            this.source = source;
++            this.receiver = receiver;
++        }
++    }
++
++    /** Links in no particular order. A loop from the end to the start may remove the link it is at. */
++    private static final class Links {
++        private static final Link[] EMPTY = new Link[0];
++        private final boolean out;
++        private Link[] links = EMPTY;
++        private int size;
++
++        private Links(final boolean out) {
++            this.out = out;
++        }
++
++        private void add(final Link link) {
++            if (this.size == this.links.length) {
++                this.links = Arrays.copyOf(this.links, Math.max(8, this.size << 1));
++            }
++            this.set(this.size++, link);
++        }
++
++        private void set(final int index, final Link link) {
++            this.links[index] = link;
++            if (this.out) {
++                link.outIndex = index;
++            } else {
++                link.inIndex = index;
++            }
++        }
++
++        private void remove(final int index) {
++            final Link last = this.links[--this.size];
++            this.links[this.size] = null;
++            if (index != this.size) {
++                this.set(index, last);
++            }
++        }
++    }
++
++    /** A source, a receiver, or both. */
++    private static final class Node {
++        private final WaypointTransmitter waypoint;
++        private final @Nullable ServerPlayer player;
++        private boolean isSource; // tracked as a waypoint
++        private boolean isReceiver; // added as a player
++        private final Links outNear = new Links(true);
++        private final Links outRest = new Links(true);
++        private final Links inNear = new Links(false);
++        private final Links inRest = new Links(false);
++
++        private boolean plainSource;
++        private boolean plainReceiver;
++        private boolean stale = true; // the two above have to be found out
++
++        private @Nullable BlockPos position; // at the last movement
++        private boolean moved; // the near receivers may have to be told
++        private boolean listed; // in the list of those that moved
++        private @Nullable BlockPos toldPosition; // while moved: what the near receivers know that were not told since
++        private boolean mixed; // while moved: some near receivers know something else
++        private Waypoint.@Nullable Icon restartIcon; // while moved: for the links with restart
++        private int mark;
++
++        private Node(final WaypointTransmitter waypoint) {
++            this.waypoint = waypoint;
++            this.player = waypoint instanceof ServerPlayer serverPlayer ? serverPlayer : null;
++        }
++
++        private BlockPos currentPosition() {
++            return this.waypoint instanceof LivingEntity entity ? entity.blockPosition() : BlockPos.ZERO;
++        }
++
++        private boolean isUnused() {
++            return !this.isSource && !this.isReceiver && this.outNear.size + this.outRest.size + this.inNear.size + this.inRest.size == 0;
++        }
++    }
++
++    private final Map<WaypointTransmitter, Node> nodes = new HashMap<>();
++    private final Set<WaypointTransmitter> waypoints = new HashSet<>();
++    private final List<Node> sources = new ArrayList<>();
++    private final List<Node> receivers = new ArrayList<>();
++    private final List<Node> movedNodes = new ArrayList<>();
++    private boolean linked; // there are links; not while the locator bar is off
++    private int lastMark;
++    private final ServerWaypointManager manager;
++    private final @Nullable ServerWaypointManager reference; // only for the check
++
++    WaypointPairs(final ServerWaypointManager manager, final @Nullable ServerWaypointManager reference) {
++        this.manager = manager;
++        this.reference = reference;
++    }
++
++    // ---- what happens
++
++    void trackWaypoint(final WaypointTransmitter waypoint) {
++        this.track(waypoint);
++        if (CHECK) this.repeat(other -> other.trackWaypoint(waypoint));
++    }
++
++    private void track(final WaypointTransmitter waypoint) {
++        final Node node = this.node(waypoint);
++        if (!node.isSource) {
++            node.isSource = true;
++            this.waypoints.add(waypoint);
++            this.sources.add(node);
++        }
++        if (this.manager.locatorBarEnabled) {
++            this.linkAll();
++            this.connectReceivers(node);
++        }
++    }
++
++    void updateWaypoint(final WaypointTransmitter waypoint) {
++        if (this.manager.locatorBarEnabled) {
++            final Node node = this.nodes.get(waypoint);
++            if (node != null && node.isSource) {
++                this.linkAll();
++                this.checkTraits(node);
++                this.sourceMoved(node);
++                final Links rest = node.outRest;
++                for (int i = rest.size - 1; i >= 0; i--) {
++                    this.update(rest.links[i]);
++                }
++            }
++        }
++        if (CHECK) this.repeat(other -> other.updateWaypoint(waypoint));
++    }
++
++    void untrackWaypoint(final WaypointTransmitter waypoint) {
++        this.untrack(waypoint);
++        if (CHECK) this.repeat(other -> other.untrackWaypoint(waypoint));
++    }
++
++    private void untrack(final WaypointTransmitter waypoint) {
++        final Node node = this.nodes.get(waypoint);
++        if (node != null) {
++            this.disconnectAll(node.outNear);
++            this.disconnectAll(node.outRest);
++            if (node.isSource) {
++                node.isSource = false;
++                this.waypoints.remove(waypoint);
++                this.sources.remove(node);
++            }
++            this.forgetIfUnused(node);
++        }
++    }
++
++    void addPlayer(final ServerPlayer player) {
++        final Node node = this.node(player);
++        if (!node.isReceiver) {
++            node.isReceiver = true;
++            this.receivers.add(node);
++        }
++        if (this.manager.locatorBarEnabled) {
++            this.linkAll();
++            this.connectSources(node, true);
++        }
++        if (player.isTransmittingWaypoint()) {
++            this.track(player);
++        }
++        if (CHECK) this.repeat(other -> other.addPlayer(player));
++    }
++
++    void updatePlayer(final ServerPlayer player) {
++        if (this.manager.locatorBarEnabled) {
++            this.linkAll();
++            final Node node = this.node(player);
++            this.checkTraits(node);
++            final Links rest = node.inRest;
++            for (int i = rest.size - 1; i >= 0; i--) {
++                this.update(rest.links[i]);
++            }
++            if (!node.isReceiver) { // on the way into this world
++                this.connectSources(node, false);
++                this.forgetIfUnused(node);
++            }
++        }
++        if (CHECK) this.repeat(other -> other.updatePlayer(player));
++    }
++
++    void removePlayer(final ServerPlayer player) {
++        final Node node = this.nodes.get(player);
++        if (node != null) {
++            this.disconnectAll(node.inNear);
++            this.disconnectAll(node.inRest);
++            if (node.isReceiver) {
++                node.isReceiver = false;
++                this.receivers.remove(node);
++            }
++            this.forgetIfUnused(node);
++        }
++        this.untrack(player);
++        if (CHECK) this.repeat(other -> other.removePlayer(player));
++    }
++
++    void breakAllConnections() {
++        for (final Node node : List.copyOf(this.nodes.values())) {
++            this.disconnectAll(node.outNear);
++            this.disconnectAll(node.outRest);
++            this.forgetIfUnused(node);
++        }
++        this.linked = false;
++        if (CHECK) this.repeat(ServerWaypointManager::breakAllConnections);
++    }
++
++    void remakeConnections(final WaypointTransmitter waypoint) {
++        if (this.manager.locatorBarEnabled) {
++            this.linkAll();
++            final Node node = this.node(waypoint); // can be a player in another world
++            this.connectReceivers(node);
++            this.forgetIfUnused(node);
++        }
++        if (CHECK) this.repeat(other -> other.remakeConnections(waypoint));
++    }
++
++    Set<WaypointTransmitter> transmitters() {
++        return this.waypoints;
++    }
++
++    /** Something that isPlainSource or isPlainReceiver reads, or whom the player does not see, has just changed or is about to. */
++    void traitsChanged(final ServerPlayer player) {
++        final Node node = this.nodes.get(player);
++        if (node != null) {
++            this.setPlainSource(node, false);
++            this.setPlainReceiver(node, false);
++            node.stale = true;
++        }
++    }
++
++    /** Before the players are flushed at the end of the tick. */
++    void endTick() {
++        for (final Node node : this.movedNodes) {
++            node.listed = false;
++            this.tellNearReceivers(node);
++        }
++        this.movedNodes.clear();
++
++        // Whoever became a special case without telling is treated as one from here on
++        for (int i = 0; i < this.receivers.size(); i++) {
++            this.findTraits(this.receivers.get(i));
++        }
++        for (int i = 0; i < this.sources.size(); i++) {
++            final Node node = this.sources.get(i);
++            if (!node.isReceiver) {
++                this.findTraits(node);
++            }
++        }
++
++        if (CHECK) this.compare();
++    }
++
++    // ---- special cases
++
++    private static boolean isPlainSource(final ServerPlayer player) {
++        return WaypointTransmitter.isPlainSource(player) && player.getAttributeValue(Attributes.WAYPOINT_TRANSMIT_RANGE) >= DEFAULT_RANGE;
++    }
++
++    /** No spectator, and riding nothing, so not the source either. Whom it does not see is asked for each pair, see sort. */
++    private static boolean isPlainReceiver(final ServerPlayer player) {
++        return !player.isSpectator() && !player.isPassenger() && player.getBukkitEntity().getClass() == CraftPlayer.class // others may override canSee
++            && player.getAttributeValue(Attributes.WAYPOINT_RECEIVE_RANGE) >= DEFAULT_RANGE;
++    }
++
++    private static boolean isInBounds(final ServerPlayer player) {
++        return Math.abs(player.getX()) <= MAX_HORIZONTAL && Math.abs(player.getZ()) <= MAX_HORIZONTAL && Math.abs(player.getY()) <= MAX_VERTICAL;
++    }
++
++    /** Before a movement of the player is looked at. */
++    private void checkTraits(final Node node) {
++        if (node.player != null && (node.stale || !isInBounds(node.player))) {
++            node.stale = true;
++            this.findTraits(node);
++        }
++    }
++
++    private void findTraits(final Node node) {
++        final ServerPlayer player = node.player;
++        if (player == null) {
++            return;
++        }
++        final boolean inBounds = isInBounds(player);
++        final boolean plainSource = inBounds && isPlainSource(player);
++        final boolean plainReceiver = inBounds && isPlainReceiver(player);
++        if (CHECK && !node.stale && (node.plainSource != plainSource || node.plainReceiver != plainReceiver)) {
++            OptCheck.fail("waypointOnce", player + " changed without telling: source " + plainSource + ", receiver " + plainReceiver);
++        }
++        this.setPlainSource(node, plainSource);
++        this.setPlainReceiver(node, plainReceiver);
++        node.stale = false;
++    }
++
++    private void setPlainSource(final Node node, final boolean plain) {
++        if (node.plainSource && !plain) {
++            this.tellNearReceivers(node);
++            for (int i = node.outNear.size - 1; i >= 0; i--) {
++                this.setNear(node.outNear.links[i], false);
++            }
++        }
++        node.plainSource = plain;
++    }
++
++    private void setPlainReceiver(final Node node, final boolean plain) {
++        if (node.plainReceiver && !plain) {
++            for (int i = node.inNear.size - 1; i >= 0; i--) {
++                final Link link = node.inNear.links[i];
++                tell(link);
++                this.setNear(link, false);
++            }
++        }
++        node.plainReceiver = plain;
++    }
++
++    // ---- near pairs
++
++    private void sourceMoved(final Node node) {
++        final BlockPos previous = node.position;
++        final BlockPos current = node.currentPosition();
++        node.position = current;
++        if (node.outNear.size == 0 || previous == current) {
++            return;
++        }
++        final int distance = current.distManhattan(previous);
++        if (distance == 0) {
++            return;
++        }
++        if (!node.moved) {
++            node.moved = true;
++            node.toldPosition = previous;
++            if (!node.listed) {
++                node.listed = true;
++                this.movedNodes.add(node);
++            }
++        }
++        if (distance > 1) { // see BlockConnection#isBroken: every connection starts again
++            final LivingEntity source = (LivingEntity)node.waypoint;
++            node.restartIcon = source.waypointIcon().cloneAndAssignStyle(source);
++            for (int i = node.outNear.size - 1; i >= 0; i--) {
++                final Link link = node.outNear.links[i];
++                final ServerPlayer receiver = link.receiver.player;
++                if (WaypointTransmitter.isReallyFar(source, receiver) || !WaypointTransmitter.isChunkVisible(source.chunkPosition(), receiver)) {
++                    this.connect(link);
++                    this.sort(link);
++                } else {
++                    link.restart = true;
++                }
++            }
++        }
++    }
++
++    private void tellNearReceivers(final Node node) {
++        if (!node.moved) {
++            return;
++        }
++        // A player that is back where the tick started has nothing to tell; gravity on the server does this to standing players in every tick
++        if (node.mixed || node.restartIcon != null || !node.position.equals(node.toldPosition)) {
++            final Links near = node.outNear;
++            for (int i = 0; i < near.size; i++) {
++                tell(near.links[i]);
++            }
++        }
++        node.moved = false;
++        node.mixed = false;
++        node.restartIcon = null;
++        node.toldPosition = null;
++    }
++
++    private static void tell(final Link link) {
++        final Node source = link.source;
++        if (source.moved) {
++            ((WaypointTransmitter.EntityBlockConnection)link.connection).moveTo(source.position, link.restart ? source.restartIcon : null);
++            link.restart = false;
++        }
++    }
++
++    // ---- all pairs
++
++    /** What ServerWaypointManager#createConnection does, and ServerWaypointManager#updateConnection when the connection is broken. */
++    private void connect(final Link link) {
++        final WaypointTransmitter.Connection connection = link.source.waypoint.makeWaypointConnectionWith(link.receiver.player).orElse(null);
++        final WaypointTransmitter.Connection previous = link.connection;
++        link.connection = connection;
++        link.restart = false;
++        if (connection != null) {
++            connection.connect();
++        } else if (previous != null) {
++            previous.disconnect();
++        }
++    }
++
++    private void update(final Link link) {
++        if (link.connection == null || link.connection.isBroken()) {
++            this.connect(link);
++        } else {
++            link.connection.update();
++        }
++        this.sort(link);
++    }
++
++    /** Puts a link that is up to date where it belongs. */
++    private void sort(final Link link) {
++        final Node source = link.source;
++        final Node receiver = link.receiver;
++        if (link.connection == null && !(source.isSource && receiver.isReceiver)) {
++            this.unlink(link);
++            return;
++        }
++        final boolean near = link.connection instanceof WaypointTransmitter.EntityBlockConnection && source.isSource && receiver.isReceiver
++            && source.plainSource && receiver.plainReceiver && source.currentPosition().equals(source.position)
++            && (receiver.player.getBukkitEntity().hasPlainVisibility() || receiver.player.getBukkitEntity().canSee(source.player.getBukkitEntity()));
++        if (near && source.moved) {
++            source.mixed = true;
++        }
++        if (link.outIndex < 0 || link.near != near) {
++            this.setNear(link, near);
++        }
++    }
++
++    private void setNear(final Link link, final boolean near) {
++        if (link.outIndex >= 0) {
++            this.unlink(link);
++        }
++        link.near = near;
++        (near ? link.source.outNear : link.source.outRest).add(link);
++        (near ? link.receiver.inNear : link.receiver.inRest).add(link);
++    }
++
++    private void unlink(final Link link) {
++        if (link.outIndex >= 0) {
++            (link.near ? link.source.outNear : link.source.outRest).remove(link.outIndex);
++            (link.near ? link.receiver.inNear : link.receiver.inRest).remove(link.inIndex);
++            link.outIndex = -1;
++            link.inIndex = -1;
++        }
++    }
++
++    private void disconnectAll(final Links links) {
++        for (int i = links.size - 1; i >= 0; i--) {
++            final Link link = links.links[i];
++            if (link.connection != null) {
++                link.connection.disconnect();
++                link.connection = null;
++            }
++            this.unlink(link);
++            this.forgetIfUnused(links.out ? link.receiver : link.source);
++        }
++    }
++
++    /** New connections from a source to all players. */
++    private void connectReceivers(final Node source) {
++        final int mark = ++this.lastMark;
++        source.mark = mark;
++        source.position = source.currentPosition();
++        for (final Link link : linksOf(source.outNear, source.outRest)) {
++            if (link.receiver.isReceiver) {
++                link.receiver.mark = mark;
++                this.connect(link);
++                this.sort(link);
++            }
++        }
++        for (int i = 0; i < this.receivers.size(); i++) {
++            final Node receiver = this.receivers.get(i);
++            if (receiver.mark != mark) {
++                final Link link = new Link(source, receiver);
++                this.connect(link);
++                this.sort(link);
++            }
++        }
++    }
++
++    /** Connections from all waypoints to a player: new ones for all, or only where there is none. */
++    private void connectSources(final Node receiver, final boolean all) {
++        final int mark = ++this.lastMark;
++        receiver.mark = mark;
++        for (final Link link : linksOf(receiver.inNear, receiver.inRest)) {
++            if (link.source.isSource) {
++                link.source.mark = mark;
++                if (all) {
++                    this.connect(link);
++                    this.sort(link);
++                }
++            }
++        }
++        for (int i = 0; i < this.sources.size(); i++) {
++            final Node source = this.sources.get(i);
++            if (source.mark != mark) {
++                final Link link = new Link(source, receiver);
++                this.connect(link);
++                this.sort(link);
++            }
++        }
++    }
++
++    private static Link[] linksOf(final Links near, final Links rest) {
++        final Link[] links = Arrays.copyOf(near.links, near.size + rest.size);
++        System.arraycopy(rest.links, 0, links, near.size, rest.size);
++        return links;
++    }
++
++    /** The first use after the locator bar was turned on. */
++    private void linkAll() {
++        if (this.linked) {
++            return;
++        }
++        this.linked = true;
++        for (final Node source : this.sources) {
++            for (final Node receiver : this.receivers) {
++                if (source != receiver) {
++                    this.sort(new Link(source, receiver));
++                }
++            }
++        }
++    }
++
++    private Node node(final WaypointTransmitter waypoint) {
++        Node node = this.nodes.get(waypoint);
++        if (node == null) {
++            this.nodes.put(waypoint, node = new Node(waypoint));
++            node.position = node.currentPosition();
++        }
++        return node;
++    }
++
++    private void forgetIfUnused(final Node node) {
++        if (node.isUnused()) {
++            this.nodes.remove(node.waypoint);
++        }
++    }
++
++    // ---- check: the same calls to the old code, which sends nothing meanwhile, and the same state at the end of every tick
++
++    private void repeat(final Consumer<ServerWaypointManager> call) {
++        WaypointTransmitter.Check.silent = true;
++        try {
++            this.reference.locatorBarEnabled = this.manager.locatorBarEnabled;
++            call.accept(this.reference);
++        } finally {
++            WaypointTransmitter.Check.silent = false;
++        }
++    }
++
++    private void compare() {
++        int connections = 0;
++        for (final Node source : this.nodes.values()) {
++            for (final Link link : linksOf(source.outNear, source.outRest)) {
++                final WaypointTransmitter.Connection expected = this.reference.connection(link.receiver.player, source.waypoint);
++                OptCheck.count(link.near ? "waypointOnce near" : "waypointOnce other");
++                if (!WaypointTransmitter.describe(link.connection).equals(WaypointTransmitter.describe(expected))) {
++                    OptCheck.fail("waypointOnce", source.waypoint + " for " + link.receiver.player + ", near " + link.near + ": "
++                        + WaypointTransmitter.describe(link.connection) + " instead of " + WaypointTransmitter.describe(expected));
++                }
++                if (link.connection != null) {
++                    connections++;
++                }
++            }
++        }
++        if (connections != this.reference.connectionCount() || !this.waypoints.equals(this.reference.transmitters())) {
++            OptCheck.fail("waypointOnce", connections + " connections instead of " + this.reference.connectionCount());
++        }
++    }
++}
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 8736ff7fc9e1eb111983c1a3f8e852194da9b0b5..6be53938cbb09227114ccfccb1d059edb18db97e 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -3599,6 +3599,7 @@ public abstract class Entity
+ 
+             this.setPose(Pose.STANDING);
+             this.vehicle = entityToRide;
++            if (this instanceof ServerPlayer player) player.waypointTraitsChanged(); // waypoint once
+             this.vehicle.addPassenger(this);
+             if (sendEventAndTriggers) {
+                 this.level().gameEvent(this, GameEvent.ENTITY_MOUNT, this.vehicle.position);
+@@ -3639,7 +3640,9 @@ public abstract class Entity
+         if (this.vehicle != null) {
+             Entity oldVehicle = this.vehicle;
+             this.vehicle = null;
++            if (this instanceof ServerPlayer player) player.waypointTraitsChanged(); // waypoint once
+             if (!oldVehicle.removePassenger(this, suppressCancellation)) this.vehicle = oldVehicle; // CraftBukkit // Paper - Force entity dismount during teleportation
++            if (this instanceof ServerPlayer player) player.waypointTraitsChanged(); // waypoint once - an event may have moved the player, or kept the vehicle
+             Entity.RemovalReason removalReason = this.getRemovalReason();
+             if (removalReason == null || removalReason.shouldDestroy()) {
+                 this.level().gameEvent(this, GameEvent.ENTITY_DISMOUNT, oldVehicle.position);
+diff --git a/net/minecraft/world/entity/ai/attributes/AttributeMap.java b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+index 11009b6da76a920e97ee8fe6bbb65d7b433e3552..e0959e87f5187a748d81cd115f9a95cc0dc6b22a 100644
+--- a/net/minecraft/world/entity/ai/attributes/AttributeMap.java
++++ b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+@@ -89,7 +89,15 @@ public class AttributeMap {
+         this.supplier = supplier;
+     }
+ 
++    public net.minecraft.server.level.@Nullable ServerPlayer waypointPlayer; // waypoint once - whose attributes these are, for real players
++
+     private void onAttributeModified(final AttributeInstance attributeInstance) {
++        // waypoint once start
++        if (this.waypointPlayer != null
++            && (attributeInstance.getAttribute().is(Attributes.WAYPOINT_TRANSMIT_RANGE) || attributeInstance.getAttribute().is(Attributes.WAYPOINT_RECEIVE_RANGE))) {
++            this.waypointPlayer.waypointTraitsChanged();
++        }
++        // waypoint once end
+         this.attributesToUpdate.add(attributeInstance);
+         if (attributeInstance.getAttribute().value().isClientSyncable()) {
+             this.attributesToSync.add(attributeInstance);
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 0cda35f2b85bc598fb224cf0e70bc94fa7b808a2..21c30b7fd17b33e1ebce482e23f43bce068a0daf 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -69,10 +69,37 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+     // waypoint flush start - see Connection#sendWithoutHurry
+     private static void send(final ServerPlayer receiver, final ClientboundTrackedWaypointPacket packet) {
++        if (Check.ENABLED && Check.silent) return; // waypoint once
+         net.minecraft.network.Connection.sendWithoutHurry(receiver.connection, packet);
+     }
+     // waypoint flush end
+ 
++    // waypoint once start - see WaypointPairs
++    /** With -Dopt.waypointOnce.check=true the old code runs next to the new one, without sending anything. */
++    final class Check {
++        private static final boolean ENABLED = Boolean.getBoolean("opt.waypointOnce.check");
++        public static boolean silent; // server thread only
++
++        private Check() {
++        }
++    }
++
++    /** What the receiver knows, for comparisons. */
++    static String describe(final @org.jspecify.annotations.Nullable Connection connection) {
++        return switch (connection) {
++            case EntityBlockConnection block -> "block " + block.lastPosition.toShortString() + describe(block.icon);
++            case EntityChunkConnection chunk -> "chunk " + chunk.lastPosition + describe(chunk.icon);
++            case EntityAzimuthConnection azimuth -> "azimuth " + azimuth.lastAngle + describe(azimuth.icon);
++            case null -> "nothing";
++            default -> connection.toString();
++        };
++    }
++
++    private static String describe(final Waypoint.Icon icon) {
++        return " " + icon.style.identifier() + " " + icon.color;
++    }
++    // waypoint once end
++
+     // waypoint pairs start
+     // A block connection is settled when neither isBroken nor update would do anything. These tests cover the pairs without special cases, with what
+     // is the same for all pairs of the player that moved read once; false only means that isBroken and update have to be asked.
+@@ -196,7 +223,7 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+     class EntityBlockConnection implements WaypointTransmitter.BlockConnection {
+         private final LivingEntity source;
+-        private final Waypoint.Icon icon;
++        private Waypoint.Icon icon; // waypoint once - not final
+         private final ServerPlayer receiver;
+         private BlockPos lastPosition;
+ 
+@@ -226,6 +253,20 @@ public interface WaypointTransmitter extends Waypoint {
+             }
+         }
+ 
++        // waypoint once start
++        /** The source got here by steps that would not have broken this connection or, with an icon, by one that would have made the same kind again. */
++        public void moveTo(final BlockPos position, final Waypoint.@org.jspecify.annotations.Nullable Icon newIcon) {
++            if (newIcon != null) {
++                this.icon = newIcon;
++                this.lastPosition = position;
++                this.connect();
++            } else if (!position.equals(this.lastPosition)) {
++                this.lastPosition = position;
++                send(this.receiver, packet(false, this.source, this.icon, position));
++            }
++        }
++        // waypoint once end
++
+         @Override
+         public int distanceManhattan() {
+             return this.lastPosition.distManhattan(this.source.blockPosition());
