@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:53:56 -0500
+Subject: [PATCH] Entity tracker: do not repeat the position of a parked
+ minecart
+
+Minecarts collide hard for the server, so each update sends their whole
+position, every 3 ticks and also while they stand still. A position that is
+the same as the last 8 is now left out. It is sent as before after a viewer
+was added, after any other movement packet, while somebody rides the
+minecart, and in water or lava, where the client changes the velocity itself.
+
+EXACT: the client has the same position, rotation, base and velocity.
+
+-Dopt.parkedSync.off=true sends all of them, .check=true keeps what each
+viewer was sent last and compares it with every one that is left out.
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 2c4096664cc642343a5221b890732356b370d264..6791d6363acda165634b2ceb7ef6882a9d9a0cae 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -109,6 +109,57 @@ public class ServerEntity {
+     }
+     // Paper end - fix desync when a player is added to the tracker
+ 
++    // parked sync start
++    private static final boolean PARKED_SYNC = !Boolean.getBoolean("opt.parkedSync.off");
++    private static final boolean PARKED_SYNC_CHECK = Boolean.getBoolean("opt.parkedSync.check");
++    // Enough for the client to be done with whatever moved the minecart: it takes 3 ticks to go to a position, and its pistons run 2 or 3
++    private static final int SYNC_REPEATS = 8;
++    private @Nullable ClientboundEntityPositionSyncPacket lastSync; // null when anything else about the movement was sent after it
++    private int syncRepeats;
++    private java.util.@Nullable Map<Object, ClientboundEntityPositionSyncPacket> checkedSyncs; // only for the check: what each viewer had last
++
++    /**
++     * Minecarts count as colliding hard (see sendChanges), so their whole position is sent with every update, every 3 ticks, also while they stand still.
++     * The client has it already after the first one: it takes the position as the base for the next steps and moves the entity there, and nothing
++     * else moves a minecart there. True if this one can be left out. Never while a new viewer waits for it.
++     */
++    private boolean isRepeatedSync(final MovementPacket<ClientGamePacketListener> packet) {
++        if (!(this.entity instanceof AbstractMinecart)) {
++            return false;
++        }
++        if (this.forceStateResync || !(packet instanceof ClientboundEntityPositionSyncPacket sync)
++            || !this.entity.getPassengers().isEmpty() // the client may put the riders in place
++            || this.entity.isInWater() || this.entity.isInLava() // a current changes the velocity on the client, which a sync sets back
++            || !sync.equals(this.lastSync)) {
++            this.lastSync = packet instanceof ClientboundEntityPositionSyncPacket sync ? sync : null;
++            this.syncRepeats = 0;
++            return false;
++        }
++        return ++this.syncRepeats > SYNC_REPEATS;
++    }
++
++    private void checkSync(final @Nullable MovementPacket<ClientGamePacketListener> sent, final boolean leftOut) {
++        if (this.checkedSyncs == null) {
++            this.checkedSyncs = new java.util.WeakHashMap<>();
++        }
++        if (leftOut) {
++            io.papermc.paper.optcheck.OptCheck.count("parkedSync");
++            for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
++                if (!ClientboundEntityPositionSyncPacket.of(this.entity, PositionPath.of(this.entity.trackingPosition())).equals(this.checkedSyncs.get(connection))) {
++                    io.papermc.paper.optcheck.OptCheck.fail("parkedSync", connection.getPlayer() + " had " + this.checkedSyncs.get(connection) + " of " + this.entity);
++                }
++            }
++        } else {
++            this.checkedSyncs.clear();
++            if (sent instanceof ClientboundEntityPositionSyncPacket sync) {
++                for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
++                    this.checkedSyncs.put(connection, sync);
++                }
++            }
++        }
++    }
++    // parked sync end
++
+     public void sendChanges() {
+         // Paper start - optimise collisions
+         if (((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)this.entity).moonrise$isHardColliding()) {
+@@ -162,6 +213,7 @@ public class ServerEntity {
+             byte xRotn = Mth.packDegrees(this.entity.getXRot());
+             boolean shouldSendRotation = Math.abs(yRotn - this.lastSentYRot) >= 1 || Math.abs(xRotn - this.lastSentXRot) >= 1;
+             if (this.entity.isPassenger()) {
++                this.lastSync = null; // parked sync
+                 if (shouldSendRotation) {
+                     this.synchronizer.sendToTrackingPlayers(new ClientboundMoveEntityPacket.Rot(this.entity.getId(), yRotn, xRotn, this.entity.onGround()));
+                     this.lastSentYRot = yRotn;
+@@ -199,6 +251,8 @@ public class ServerEntity {
+                     double diff = movement == this.lastSentMovement ? 0.0 : movement.distanceToSqr(this.lastSentMovement);
+                     if (diff > 1.0E-7 || diff > 0.0 && movement.lengthSqr() == 0.0) {
+                         this.lastSentMovement = movement;
++                        this.lastSync = null; // parked sync
++                        if (PARKED_SYNC_CHECK) this.checkSync(null, false); // parked sync
+                         if (this.entity instanceof AbstractHurtingProjectile projectile) {
+                             this.synchronizer
+                                 .sendToTrackingPlayers(
+@@ -216,6 +270,11 @@ public class ServerEntity {
+                 }
+ 
+                 if (packet != null) {
++                    // parked sync start
++                    final boolean repeated = PARKED_SYNC && this.isRepeatedSync(packet);
++                    if (PARKED_SYNC_CHECK && this.entity instanceof AbstractMinecart) this.checkSync(packet, repeated);
++                    if (!repeated)
++                    // parked sync end
+                     this.synchronizer.sendToTrackingPlayers(packet);
+                     this.sendDirtyEntityData();
+                     if (packet.hasPosition()) {
+@@ -265,6 +324,8 @@ public class ServerEntity {
+             }
+             // CraftBukkit end
+             this.entity.syncVelocity = false;
++            this.lastSync = null; // parked sync
++            if (PARKED_SYNC_CHECK) this.checkSync(null, false); // parked sync
+             this.synchronizer.sendToTrackingPlayersAndSelf(new ClientboundSetEntityMotionPacket(this.entity));
+         }
+     }
