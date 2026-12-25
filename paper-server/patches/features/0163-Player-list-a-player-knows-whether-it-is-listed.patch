@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:40:51 -0500
+Subject: [PATCH] Player list: a player knows whether it is listed
+
+Every packet of the locator bar asked the player list for the player with the id
+of the receiver, to see whether its connection is flushed at the end of the tick.
+The list now notes on the player under which id it is listed. While the id of a
+player is replaced for a moment, the list is asked as before.
+
+-Dopt.listedPlayer.off=true asks the list every time,
+-Dopt.listedPlayer.check=true does both and compares.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index a3053fab8b1a9c2099d04b9e18da66c88a4aace8..8e323b8c50a5bb591fcd0ff94acd0ff3d24f0fc0 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -822,7 +822,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     // waypoint flush start - MinecraftServer#tickChildren flushes the players in the player list
+     private boolean isFlushedEveryTick() {
+         return this.packetListener instanceof net.minecraft.server.network.ServerGamePacketListenerImpl listener
+-            && listener.player.connection == listener && listener.player.level().getServer().getPlayerList().getPlayer(listener.player.getUUID()) == listener.player;
++            && listener.player.connection == listener && listener.player.level().getServer().getPlayerList().isListed(listener.player); // listed players
+     }
+     // waypoint flush end
+ 
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 96d76389aaadb77bf0d62436258824897db028c5..a62b60aa7706f6df94426e3d28dfb501162d2a45 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -426,6 +426,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public static final int MOBCATEGORY_TOTAL_ENUMS = net.minecraft.world.entity.MobCategory.values().length;
+     public final int[] mobCounts = new int[MOBCATEGORY_TOTAL_ENUMS];
+     // Paper end - Optional per player mob spawns
++    public java.util.@Nullable UUID listedAs; // listed players - its key in the player list, if it is in there
+     public final int[] mobBackoffCounts = new int[MOBCATEGORY_TOTAL_ENUMS]; // Paper - per player mob count backoff
+     // CraftBukkit start
+     public @Nullable String lastKnownName; // Better rename detection
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 62f57eb254321902692550d0a86c24292ef9e87d..3668ec90257d3e915816d4d7909898983cc40e35 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -226,7 +226,7 @@ public abstract class PlayerList {
+         // player.connection.send(ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(this.players)); // CraftBukkit - replaced with loop below
+         this.players.add(player);
+         this.playersByName.put(player.getScoreboardName().toLowerCase(java.util.Locale.ROOT), player); // Spigot
+-        this.playersByUUID.put(player.getUUID(), player);
++        this.putPlayer(player); // listed players
+         // this.broadcastAll(ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(List.of(player))); // CraftBukkit - replaced with loop below
+         // Paper start - Fire PlayerJoinEvent when Player is actually ready; correctly register player BEFORE PlayerJoinEvent, so the entity is valid and doesn't require tick delay hacks
+         player.suppressTrackerForLogin = true;
+@@ -507,6 +507,7 @@ public abstract class PlayerList {
+         ServerPlayer serverPlayer = this.playersByUUID.get(uuid);
+         if (serverPlayer == player) {
+             this.playersByUUID.remove(uuid);
++            player.listedAs = null; // listed players
+             // CraftBukkit start
+             // this.stats.remove(uuid);
+             // this.advancements.remove(uuid);
+@@ -656,7 +657,7 @@ public abstract class PlayerList {
+         level.addRespawnedPlayer(player);
+         this.players.add(player);
+         this.playersByName.put(player.getScoreboardName().toLowerCase(java.util.Locale.ROOT), player); // Paper
+-        this.playersByUUID.put(player.getUUID(), player);
++        this.putPlayer(player); // listed players
+         player.initInventoryMenu();
+         player.setHealth(player.getHealth());
+         // Paper start - Once we not reuse the player entity we can remove this.
+@@ -1243,6 +1244,34 @@ public abstract class PlayerList {
+         return this.playersByUUID;
+     }
+ 
++    // listed players start - the player itself knows whether it is the one that is found under its id
++    private static final boolean LISTED = !Boolean.getBoolean("opt.listedPlayer.off");
++    private static final boolean LISTED_CHECK = Boolean.getBoolean("opt.listedPlayer.check");
++
++    private void putPlayer(final ServerPlayer player) {
++        final ServerPlayer previous = this.playersByUUID.put(player.getUUID(), player);
++        if (previous != null) {
++            previous.listedAs = null;
++        }
++        player.listedAs = player.getUUID();
++    }
++
++    /** The same as {@code getPlayer(player.getUUID()) == player}. */
++    public boolean isListed(final ServerPlayer player) {
++        final UUID uuid = player.getUUID();
++        if (!LISTED || player.listedAs != uuid) { // also while the id of a player is replaced for a moment
++            return this.getPlayer(uuid) == player;
++        }
++        if (LISTED_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("listedPlayer");
++            if (this.getPlayer(uuid) != player) {
++                io.papermc.paper.optcheck.OptCheck.fail("listedPlayer", player.getScoreboardName());
++            }
++        }
++        return true;
++    }
++    // listed players end
++
+     public @Nullable ServerPlayer getPlayer(final UUID uuid) {
+         return this.playersByUUID.get(uuid);
+     }
