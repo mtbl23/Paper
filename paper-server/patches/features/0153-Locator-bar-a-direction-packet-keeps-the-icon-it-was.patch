@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:01:56 -0500
+Subject: [PATCH] Locator bar: a direction packet keeps the icon it was made
+ with
+
+A direction packet held the icon object of the player itself when the player
+has no team colour. The packet is encoded later, by a network thread. When a
+command or a plugin changed the icon in between, that change could already be
+in the packet, or half of it, depending on which thread was first.
+
+Now the packet gets a copy, as the packets with a block or a chunk position
+already do since 0128. So a packet shows the icon as it was when it was sent,
+which is what the code of the game means: whoever changes an icon takes the
+waypoint away first and sends it again afterwards.
+
+The client ends up with the same icon as before whenever the change is made
+like that, by /waypoint or the API. A new waypoint that was sent just before
+the change no longer shows the new icon early. An update of a direction has an
+icon too, but the client does not read it.
+
+-Dopt.waypointIcon.off=true puts the object of the player into the packet
+again.
+
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index e89760a9a61d21d7946fd554269b1a55b22ca721..e492e6becbbd9211aa24dd23127b164389829164 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -205,7 +205,7 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+         @Override
+         public void connect() {
+-            send(this.receiver, ClientboundTrackedWaypointPacket.addWaypointAzimuth(this.source.getUUID(), this.icon, this.lastAngle));
++            send(this.receiver, ClientboundTrackedWaypointPacket.addWaypointAzimuth(this.source.getUUID(), this.iconNow(), this.lastAngle));
+         }
+ 
+         @Override
+@@ -213,6 +213,15 @@ public interface WaypointTransmitter extends Waypoint {
+             send(this.receiver, ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
+         }
+ 
++        // waypoint icon start
++        private static final boolean COPY_ICON = !Boolean.getBoolean("opt.waypointIcon.off");
++
++        /** For a packet, which is encoded later on another thread: the icon can be the one of the entity, which commands and plugins change. */
++        private Waypoint.Icon iconNow() {
++            return COPY_ICON ? this.icon.copy() : this.icon;
++        }
++        // waypoint icon end
++
+         // waypoint far start
+         private static final float THRESHOLD = 0.008726646F; // of update
+         // The table atan2 is off by less than 0.00002, on both sides, and the results are rounded to float
+@@ -263,7 +272,7 @@ public interface WaypointTransmitter extends Waypoint {
+             Vec3 direction = this.receiver.position().subtract(this.source.position()).rotateClockwise90();
+             float currentAngle = (float)Mth.atan2(direction.z(), direction.x());
+             if (Mth.abs(currentAngle - this.lastAngle) > 0.008726646F) {
+-                send(this.receiver, ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), this.icon, currentAngle));
++                send(this.receiver, ClientboundTrackedWaypointPacket.updateWaypointAzimuth(this.source.getUUID(), this.iconNow(), currentAngle));
+                 this.lastAngle = currentAngle;
+                 this.refDx = dx; // sub-track
+                 this.refDz = dz; // sub-track

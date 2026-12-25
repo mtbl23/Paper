@@ -1,0 +1,741 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:12:19 -0500
+Subject: [PATCH] Locator bar: let pairs that are far apart sleep
+
+A receiver that is more than 332 blocks away knows only the direction of a
+source, and one that does not see its chunk only the chunk. Such pairs were
+looked at with every movement of both players, several times per tick. Two
+crowds far apart paid for all pairs between them, and almost never had
+anything to send.
+
+A direction is sent again when it is off by half a degree. From d blocks away
+that takes a walk of about d / 115 blocks by the two players together. Every
+player now counts the blocks it has walked, and a pair sleeps until one of
+the two has walked half of what it takes, less a margin for rounding. The
+same bound keeps it away from 332 blocks and from the point where the angle
+jumps from pi to -pi. Each player has its sleeping pairs in a heap, so a
+movement looks only at the first one. A pair that knows the chunk sleeps
+until the source gets into another chunk. Both kinds wake up when the chunk
+of the source gets into the view distance of the receiver, which is tested
+when the source changes its chunk or the chunk loader of the receiver its
+center or distance. Special cases (spectators, passengers, hidden players,
+own ranges, mobs as sources) do not sleep.
+
+A pair that is awake is looked at with every movement, as before. So this is
+exact, also with several movements per tick: the same packets are sent at the
+same movement. Only the order of the sources within one movement can differ.
+Nothing is put off to the end of the tick, with one exception: when a plugin
+changes a special case on another thread, the far pairs of that player get to
+know it at the end of the tick instead of with the next movement, as the near
+ones do since 0133.
+
+The count of walked blocks starts again at 0 after about a million blocks,
+and all pairs of the player wake up then. So steps are never lost in rounding,
+however far a player goes. That takes a count that players hardly reach: a
+single jump far enough for it already stops the server without this patch,
+because the chunk system refuses places beyond the 30 million blocks.
+
+Needs opt.waypointOnce. -Dopt.waypointFar.off=true looks at every pair with
+every movement again, .check=true tests with every movement that looking at
+the pairs that are asleep would do nothing.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 9c5584b637165acfa4713a4977b552b669dd3968..5addac480182aa1f64b576bdf110f338d4e967ca 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -1002,6 +1002,7 @@ public final class RegionizedPlayerChunkLoader {
+             this.lastLoadDistance = loadViewDistance;
+             this.lastTickDistance = tickViewDistance;
+             this.canGenerateChunks = canGenerateChunks;
++            this.world.getWaypointManager().onViewChange(this.player); // waypoint far
+ 
+             // +1 since we need to load chunks +1 around the load view distance...
+             final long[] toIterate = ParallelSearchRadiusIteration.getEuclideanIteration(loadViewDistance + 1);
+@@ -1112,5 +1113,12 @@ public final class RegionizedPlayerChunkLoader {
+         public LongOpenHashSet getSentChunksRaw() {
+             return this.sentChunks;
+         }
++
++        // waypoint far start
++        /** Whether the chunk is sent, or can be before the next update() that changes the center or the distance; see wantChunkSent. */
++        public boolean canBeSent(final int chunkX, final int chunkZ) {
++            return Math.max(Math.abs((long)chunkX - this.lastChunkX), Math.abs((long)chunkZ - this.lastChunkZ)) <= (long)this.lastSendDistance + 1L;
++        }
++        // waypoint far end
+     }
+ }
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index 024ca62a8559c47d05340b27498046d59d3aaf55..a42ab412413a3f77b3eef248eb40b74fd5df39bd 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -69,6 +69,22 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         }
+     }
+ 
++    // waypoint far start
++    /** Has to be called whenever the position of the player has changed, before updateWaypoint and updatePlayer. */
++    public void onPositionChange(final ServerPlayer player) {
++        if (WaypointPairs.FAR && this.pairs != null) {
++            this.pairs.positionChanged(player);
++        }
++    }
++
++    /** Has to be called when the player can be sent other chunks than before, before the first of them is sent. */
++    public void onViewChange(final ServerPlayer player) {
++        if (WaypointPairs.FAR && this.pairs != null) {
++            this.pairs.viewChanged(player);
++        }
++    }
++    // waypoint far end
++
+     /** Has to be called in every tick, before the players are flushed. */
+     public void endTick() {
+         if (this.pairs != null) {
+diff --git a/net/minecraft/server/waypoints/WaypointPairs.java b/net/minecraft/server/waypoints/WaypointPairs.java
+index 4f8923f48d3e6aae2922d81156ad43716d5fc45d..a78b7a132727bac1a9891a6966e2c7f630fb1c52 100644
+--- a/net/minecraft/server/waypoints/WaypointPairs.java
++++ b/net/minecraft/server/waypoints/WaypointPairs.java
+@@ -14,6 +14,7 @@ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.server.level.ServerPlayer;
+ import net.minecraft.world.entity.LivingEntity;
+ import net.minecraft.world.entity.ai.attributes.Attributes;
++import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.waypoints.Waypoint;
+ import net.minecraft.world.waypoints.WaypointTransmitter;
+ import org.bukkit.craftbukkit.entity.CraftPlayer;
+@@ -28,16 +29,37 @@ import org.jspecify.annotations.Nullable;
+  * new position, so the source is remembered and its near receivers are told once, at the end of the tick. Only when the source gets further
+  * than that at once does the pair start again, as whatever the receiver can see at that moment; that is looked at right away.
+  * <p>
+- * All other pairs (chunk positions, directions, no connection, special cases) depend on every single movement of both sides and are looked at
++ * A pair is asleep when the receiver knows the chunk or the direction of the source, neither is a special case, and it is certain that the next
++ * movements change nothing. It wakes up right before that can end, and from then on it is looked at with every movement again. So what is sent,
++ * and when, is the same as if it had been looked at all the time.
++ * <ul>
++ * <li>A direction is sent again when it is off by half a degree, which takes many blocks from far away. Every player counts the blocks it has
++ * walked, and a pair sleeps until one of the two has walked half of what it takes for both together, see freeDistance.</li>
++ * <li>A chunk position changes when the source gets into another chunk.</li>
++ * <li>Either kind ends when the receiver sees the chunk of the source. That can only be when the source gets into another chunk or the chunk loader
++ * of the receiver gets another center or distance.</li>
++ * </ul>
++ * All other pairs (those about to change, no connection, special cases) depend on every single movement of both sides and are looked at
+  * whenever one of the two moves, as before.
+  * <p>
+  * What makes a player a special case can change without a movement. Everything that changes it calls traitsChanged, which first tells what is
+- * still to be told and then takes the pairs of the player out of the near ones.
++ * still to be told and then takes the pairs of the player out of the near ones and wakes the others up.
+  */
+ final class WaypointPairs {
+     static final boolean ENABLED = !Boolean.getBoolean("opt.waypointOnce.off");
+     static final boolean CHECK = Boolean.getBoolean("opt.waypointOnce.check");
+ 
++    static final boolean FAR = !Boolean.getBoolean("opt.waypointFar.off");
++    private static final boolean FAR_CHECK = Boolean.getBoolean("opt.waypointFar.check");
++    private static final double MIN_SLEEP = 0.5; // blocks for each side; for less it is cheaper to look at the pair with every movement
++
++    /**
++     * Where the count of walked blocks starts again. Up to here a double is exact to 1.2E-10, so what rounding can lose stays far below the margin
++     * of 0.01 blocks in freeDistance, for more than 100 million movements of a pair that sleeps. On foot it takes two days to get here, and all it
++     * costs is one look at every pair.
++     */
++    private static final double MAX_WALKED = 1 << 20;
++
+     // Within these bounds two players are never further apart than the default ranges
+     private static final double DEFAULT_RANGE = 6.0E7;
+     private static final double MAX_HORIZONTAL = 1.5E7;
+@@ -48,7 +70,9 @@ final class WaypointPairs {
+         private final Node source;
+         private final Node receiver;
+         private WaypointTransmitter.@Nullable Connection connection;
+-        private boolean near;
++        private Kind kind = Kind.REST;
++        private double sourceWake; // while asleep: how many blocks the source has walked when it wakes the pair up
++        private double receiverWake;
+         private boolean restart; // near, and the source got further than one block at once since the receiver was told
+         private int outIndex = -1; // in the list of the source, -1: in no list
+         private int inIndex = -1; // in the list of the receiver
+@@ -59,22 +83,53 @@ final class WaypointPairs {
+         }
+     }
+ 
+-    /** Links in no particular order. A loop from the end to the start may remove the link it is at. */
++    private enum Kind { NEAR, ASLEEP, REST }
++
++    /** Links in no particular order, or as a heap with the one that wakes up first at the start. A loop from the end to the start may remove the link it is at. */
+     private static final class Links {
+         private static final Link[] EMPTY = new Link[0];
+         private final boolean out;
++        private final boolean asleep;
+         private Link[] links = EMPTY;
+         private int size;
+ 
+-        private Links(final boolean out) {
++        private Links(final boolean out, final boolean asleep) {
+             this.out = out;
++            this.asleep = asleep;
++        }
++
++        private double wake(final Link link) {
++            return this.out ? link.sourceWake : link.receiverWake;
++        }
++
++        /** Puts a link into the free place at the index, or moves others there until the heap is in order. */
++        private void sift(int index, final Link link) {
++            final double wake = this.wake(link);
++            while (index > 0 && wake < this.wake(this.links[(index - 1) >> 1])) {
++                this.set(index, this.links[(index - 1) >> 1]);
++                index = (index - 1) >> 1;
++            }
++            for (int child; (child = (index << 1) + 1) < this.size; index = child) {
++                if (child + 1 < this.size && this.wake(this.links[child + 1]) < this.wake(this.links[child])) {
++                    child++;
++                }
++                if (wake <= this.wake(this.links[child])) {
++                    break;
++                }
++                this.set(index, this.links[child]);
++            }
++            this.set(index, link);
+         }
+ 
+         private void add(final Link link) {
+             if (this.size == this.links.length) {
+                 this.links = Arrays.copyOf(this.links, Math.max(8, this.size << 1));
+             }
+-            this.set(this.size++, link);
++            if (this.asleep) {
++                this.sift(this.size++, link);
++            } else {
++                this.set(this.size++, link);
++            }
+         }
+ 
+         private void set(final int index, final Link link) {
+@@ -90,7 +145,11 @@ final class WaypointPairs {
+             final Link last = this.links[--this.size];
+             this.links[this.size] = null;
+             if (index != this.size) {
+-                this.set(index, last);
++                if (this.asleep) {
++                    this.sift(index, last);
++                } else {
++                    this.set(index, last);
++                }
+             }
+         }
+     }
+@@ -101,10 +160,18 @@ final class WaypointPairs {
+         private final @Nullable ServerPlayer player;
+         private boolean isSource; // tracked as a waypoint
+         private boolean isReceiver; // added as a player
+-        private final Links outNear = new Links(true);
+-        private final Links outRest = new Links(true);
+-        private final Links inNear = new Links(false);
+-        private final Links inRest = new Links(false);
++        private final Links outNear = new Links(true, false);
++        private final Links outAsleep = new Links(true, true);
++        private final Links outRest = new Links(true, false);
++        private final Links inNear = new Links(false, false);
++        private final Links inAsleep = new Links(false, true);
++        private final Links inRest = new Links(false, false);
++
++        // for the pairs that are asleep, players only
++        private double x;
++        private double z;
++        private ChunkPos chunk = ChunkPos.ZERO;
++        private double walked; // blocks, up and down not included
+ 
+         private boolean plainSource;
+         private boolean plainReceiver;
+@@ -122,14 +189,40 @@ final class WaypointPairs {
+         private Node(final WaypointTransmitter waypoint) {
+             this.waypoint = waypoint;
+             this.player = waypoint instanceof ServerPlayer serverPlayer ? serverPlayer : null;
++            if (this.player != null) {
++                this.x = this.player.getX();
++                this.z = this.player.getZ();
++                this.chunk = this.player.chunkPosition();
++            }
+         }
+ 
+         private BlockPos currentPosition() {
+             return this.waypoint instanceof LivingEntity entity ? entity.blockPosition() : BlockPos.ZERO;
+         }
+ 
++        private Links out(final Kind kind) {
++            return switch (kind) {
++                case NEAR -> this.outNear;
++                case ASLEEP -> this.outAsleep;
++                case REST -> this.outRest;
++            };
++        }
++
++        private Links in(final Kind kind) {
++            return switch (kind) {
++                case NEAR -> this.inNear;
++                case ASLEEP -> this.inAsleep;
++                case REST -> this.inRest;
++            };
++        }
++
++        private boolean isWherePlayerIs() {
++            return this.x == this.player.getX() && this.z == this.player.getZ();
++        }
++
+         private boolean isUnused() {
+-            return !this.isSource && !this.isReceiver && this.outNear.size + this.outRest.size + this.inNear.size + this.inRest.size == 0;
++            return !this.isSource && !this.isReceiver
++                && this.outNear.size + this.outAsleep.size + this.outRest.size + this.inNear.size + this.inAsleep.size + this.inRest.size == 0;
+         }
+     }
+ 
+@@ -138,6 +231,7 @@ final class WaypointPairs {
+     private final List<Node> sources = new ArrayList<>();
+     private final List<Node> receivers = new ArrayList<>();
+     private final List<Node> movedNodes = new ArrayList<>();
++    private final List<Link> waking = new ArrayList<>(); // only within wakeInView
+     private boolean linked; // there are links; not while the locator bar is off
+     private int lastMark;
+     private long movements; // of sources into another block
+@@ -176,6 +270,7 @@ final class WaypointPairs {
+                 this.linkAll();
+                 this.checkTraits(node);
+                 this.sourceMoved(node);
++                if (FAR_CHECK) checkAsleep(node.outAsleep);
+                 this.updateRest(node.outRest, sourceRange(node));
+             }
+         }
+@@ -191,6 +286,7 @@ final class WaypointPairs {
+         final Node node = this.nodes.get(waypoint);
+         if (node != null) {
+             this.disconnectAll(node.outNear);
++            this.disconnectAll(node.outAsleep);
+             this.disconnectAll(node.outRest);
+             if (node.isSource) {
+                 node.isSource = false;
+@@ -222,6 +318,7 @@ final class WaypointPairs {
+             this.linkAll();
+             final Node node = this.node(player);
+             this.checkTraits(node);
++            if (FAR_CHECK) checkAsleep(node.inAsleep);
+             this.updateRest(node.inRest, receiverRange(node));
+             if (!node.isReceiver) { // on the way into this world
+                 this.connectSources(node, false);
+@@ -235,6 +332,7 @@ final class WaypointPairs {
+         final Node node = this.nodes.get(player);
+         if (node != null) {
+             this.disconnectAll(node.inNear);
++            this.disconnectAll(node.inAsleep);
+             this.disconnectAll(node.inRest);
+             if (node.isReceiver) {
+                 node.isReceiver = false;
+@@ -249,6 +347,7 @@ final class WaypointPairs {
+     void breakAllConnections() {
+         for (final Node node : List.copyOf(this.nodes.values())) {
+             this.disconnectAll(node.outNear);
++            this.disconnectAll(node.outAsleep);
+             this.disconnectAll(node.outRest);
+             this.forgetIfUnused(node);
+         }
+@@ -280,6 +379,22 @@ final class WaypointPairs {
+         }
+     }
+ 
++    /** The position of the player has changed, by whatever way. */
++    void positionChanged(final ServerPlayer player) {
++        final Node node = this.nodes.get(player);
++        if (node != null) {
++            this.walk(node);
++        }
++    }
++
++    /** The chunk loader of the player has another center or distance. */
++    void viewChanged(final ServerPlayer player) {
++        final Node node = this.nodes.get(player);
++        if (node != null) {
++            this.wakeInView(node.inAsleep, false);
++        }
++    }
++
+     /**
+      * Before a packet that is not ready is queued for the player. What is told at the end of the tick would have to wait behind it, but what has
+      * happened so far would have been sent by now.
+@@ -309,6 +424,16 @@ final class WaypointPairs {
+             this.handleMissed(this.sources.get(i));
+         }
+ 
++        if (FAR) {
++            // Nobody moves without telling; if someone did, its pairs wake up now
++            for (int i = 0; i < this.receivers.size(); i++) {
++                this.checkPlace(this.receivers.get(i));
++            }
++            for (int i = 0; i < this.sources.size(); i++) {
++                this.checkPlace(this.sources.get(i));
++            }
++        }
++
+         for (final Node node : this.movedNodes) {
+             node.listed = false;
+             this.tellNearReceivers(node);
+@@ -333,7 +458,7 @@ final class WaypointPairs {
+         final ServerPlayer player = node.player;
+         if (player != null && player.waypointTraitsMissed) {
+             player.waypointTraitsMissed = false; // before anything is read, so that the next change is not lost
+-            final Link[] near = linksOf(node.outNear, node.inNear); // the movements since the change left these out, and only these
++            final Link[] near = linksOf(node.outNear, node.inNear, node.outAsleep, node.inAsleep); // the movements since the change left these out, and only these
+             this.traitsChanged(player);
+             for (final Link link : near) {
+                 this.update(link);
+@@ -386,8 +511,9 @@ final class WaypointPairs {
+         if (node.plainSource && !plain) {
+             this.tellNearReceivers(node);
+             for (int i = node.outNear.size - 1; i >= 0; i--) {
+-                this.setNear(node.outNear.links[i], false);
++                this.setKind(node.outNear.links[i], Kind.REST);
+             }
++            this.wakeAll(node.outAsleep);
+         }
+         node.plainSource = plain;
+     }
+@@ -397,8 +523,9 @@ final class WaypointPairs {
+             for (int i = node.inNear.size - 1; i >= 0; i--) {
+                 final Link link = node.inNear.links[i];
+                 tell(link);
+-                this.setNear(link, false);
++                this.setKind(link, Kind.REST);
+             }
++            this.wakeAll(node.inAsleep);
+         }
+         node.plainReceiver = plain;
+     }
+@@ -466,6 +593,100 @@ final class WaypointPairs {
+         }
+     }
+ 
++    // ---- pairs that are asleep
++
++    /** Before anything is done about a movement: counts it, and wakes up the pairs that it can matter to. */
++    private void walk(final Node node) {
++        final double dx = node.player.getX() - node.x;
++        final double dz = node.player.getZ() - node.z;
++        node.x = node.player.getX();
++        node.z = node.player.getZ();
++        node.walked += Math.sqrt(dx * dx + dz * dz);
++        if (!(node.walked < MAX_WALKED)) {
++            this.wakeAll(node.outAsleep); // what they wait for is counted from the old start
++            this.wakeAll(node.inAsleep);
++            node.walked = 0.0;
++        }
++        while (node.outAsleep.size > 0 && node.outAsleep.links[0].sourceWake <= node.walked) {
++            this.setKind(node.outAsleep.links[0], Kind.REST);
++        }
++        while (node.inAsleep.size > 0 && node.inAsleep.links[0].receiverWake <= node.walked) {
++            this.setKind(node.inAsleep.links[0], Kind.REST);
++        }
++        final ChunkPos chunk = node.player.chunkPosition();
++        if (!chunk.equals(node.chunk)) {
++            node.chunk = chunk;
++            this.wakeInView(node.outAsleep, true);
++        }
++    }
++
++    /** Those whose receiver could now see the source and, if asked for, those that know the chunk of the source. */
++    private void wakeInView(final Links asleep, final boolean chunks) {
++        for (int i = 0; i < asleep.size; i++) {
++            final Link link = asleep.links[i];
++            if (chunks && link.connection instanceof WaypointTransmitter.EntityChunkConnection
++                || WaypointTransmitter.canBecomeVisible(link.source.player.chunkPosition(), link.receiver.player)) {
++                this.waking.add(link); // later, as this changes the order
++            }
++        }
++        for (int i = 0; i < this.waking.size(); i++) {
++            this.setKind(this.waking.get(i), Kind.REST);
++        }
++        this.waking.clear();
++    }
++
++    private void wakeAll(final Links asleep) {
++        for (int i = asleep.size - 1; i >= 0; i--) {
++            this.setKind(asleep.links[i], Kind.REST);
++        }
++    }
++
++    private void checkPlace(final Node node) {
++        if (node.player != null && !node.isWherePlayerIs()) {
++            if (FAR_CHECK) OptCheck.fail("waypointFar", node.player + " moved without telling");
++            this.walk(node);
++        }
++    }
++
++    /** Whether the pair, which is up to date and has no special case, can sleep, and if so, until when. */
++    private static boolean canSleep(final Link link) {
++        if (!FAR) {
++            return false;
++        }
++        final Node source = link.source;
++        final Node receiver = link.receiver;
++        final double each;
++        if (link.connection instanceof WaypointTransmitter.EntityAzimuthConnection azimuth) {
++            each = azimuth.freeDistance() * 0.5;
++            if (each < MIN_SLEEP) {
++                return false;
++            }
++        } else if (link.connection instanceof WaypointTransmitter.EntityChunkConnection chunk && !chunk.needsUpdate()) {
++            each = Double.POSITIVE_INFINITY;
++        } else {
++            return false;
++        }
++        if (!source.isWherePlayerIs() || !receiver.isWherePlayerIs() || !source.chunk.equals(source.player.chunkPosition())
++            || WaypointTransmitter.canBecomeVisible(source.chunk, receiver.player)) {
++            return false;
++        }
++        link.sourceWake = source.walked + each;
++        link.receiverWake = receiver.walked + each;
++        return true;
++    }
++
++    /** At a movement: looking at any of these would do nothing. */
++    private static void checkAsleep(final Links asleep) {
++        for (int i = 0; i < asleep.size; i++) {
++            final Link link = asleep.links[i];
++            OptCheck.count("waypointFar");
++            if (link.connection.isBroken() || link.connection.needsUpdate()) {
++                OptCheck.fail("waypointFar", link.source.waypoint + " for " + link.receiver.player + " should not be asleep: "
++                    + WaypointTransmitter.describe(link.connection) + ", broken " + link.connection.isBroken());
++            }
++        }
++    }
++
+     // ---- all pairs
+ 
+     /** What ServerWaypointManager#createConnection does, and ServerWaypointManager#updateConnection when the connection is broken. */
+@@ -521,30 +742,40 @@ final class WaypointPairs {
+             this.unlink(link);
+             return;
+         }
+-        final boolean near = link.connection instanceof WaypointTransmitter.EntityBlockConnection && source.isSource && receiver.isReceiver
+-            && source.plainSource && receiver.plainReceiver && source.currentPosition().equals(source.position)
++        final boolean plain = link.connection != null && source.isSource && receiver.isReceiver && source.plainSource && receiver.plainReceiver
+             && (receiver.player.getBukkitEntity().hasPlainVisibility() || receiver.player.getBukkitEntity().canSee(source.player.getBukkitEntity()));
+-        if (near && source.moved) {
+-            source.mixed = true;
++        final Kind kind;
++        if (plain && link.connection instanceof WaypointTransmitter.EntityBlockConnection && source.currentPosition().equals(source.position)) {
++            kind = Kind.NEAR;
++            if (source.moved) {
++                source.mixed = true;
++            }
++        } else if (plain) {
++            if (link.kind == Kind.ASLEEP) {
++                this.unlink(link); // its place in the heaps depends on what canSleep changes
++            }
++            kind = canSleep(link) ? Kind.ASLEEP : Kind.REST;
++        } else {
++            kind = Kind.REST;
+         }
+-        if (link.outIndex < 0 || link.near != near) {
+-            this.setNear(link, near);
++        if (link.outIndex < 0 || link.kind != kind) {
++            this.setKind(link, kind);
+         }
+     }
+ 
+-    private void setNear(final Link link, final boolean near) {
++    private void setKind(final Link link, final Kind kind) {
+         if (link.outIndex >= 0) {
+             this.unlink(link);
+         }
+-        link.near = near;
+-        (near ? link.source.outNear : link.source.outRest).add(link);
+-        (near ? link.receiver.inNear : link.receiver.inRest).add(link);
++        link.kind = kind;
++        link.source.out(kind).add(link);
++        link.receiver.in(kind).add(link);
+     }
+ 
+     private void unlink(final Link link) {
+         if (link.outIndex >= 0) {
+-            (link.near ? link.source.outNear : link.source.outRest).remove(link.outIndex);
+-            (link.near ? link.receiver.inNear : link.receiver.inRest).remove(link.inIndex);
++            link.source.out(link.kind).remove(link.outIndex);
++            link.receiver.in(link.kind).remove(link.inIndex);
+             link.outIndex = -1;
+             link.inIndex = -1;
+         }
+@@ -567,7 +798,7 @@ final class WaypointPairs {
+         final int mark = ++this.lastMark;
+         source.mark = mark;
+         source.position = source.currentPosition();
+-        for (final Link link : linksOf(source.outNear, source.outRest)) {
++        for (final Link link : linksOf(source.outNear, source.outAsleep, source.outRest)) {
+             if (link.receiver.isReceiver) {
+                 link.receiver.mark = mark;
+                 this.connect(link);
+@@ -588,7 +819,7 @@ final class WaypointPairs {
+     private void connectSources(final Node receiver, final boolean all) {
+         final int mark = ++this.lastMark;
+         receiver.mark = mark;
+-        for (final Link link : linksOf(receiver.inNear, receiver.inRest)) {
++        for (final Link link : linksOf(receiver.inNear, receiver.inAsleep, receiver.inRest)) {
+             if (link.source.isSource) {
+                 link.source.mark = mark;
+                 if (all) {
+@@ -607,10 +838,18 @@ final class WaypointPairs {
+         }
+     }
+ 
+-    private static Link[] linksOf(final Links near, final Links rest) {
+-        final Link[] links = Arrays.copyOf(near.links, near.size + rest.size);
+-        System.arraycopy(rest.links, 0, links, near.size, rest.size);
+-        return links;
++    private static Link[] linksOf(final Links... all) {
++        int size = 0;
++        for (final Links links : all) {
++            size += links.size;
++        }
++        final Link[] result = new Link[size];
++        size = 0;
++        for (final Links links : all) {
++            System.arraycopy(links.links, 0, result, size, links.size);
++            size += links.size;
++        }
++        return result;
+     }
+ 
+     /** The first use after the locator bar was turned on. */
+@@ -658,11 +897,11 @@ final class WaypointPairs {
+     private void compare() {
+         int connections = 0;
+         for (final Node source : this.nodes.values()) {
+-            for (final Link link : linksOf(source.outNear, source.outRest)) {
++            for (final Link link : linksOf(source.outNear, source.outAsleep, source.outRest)) {
+                 final WaypointTransmitter.Connection expected = this.reference.connection(link.receiver.player, source.waypoint);
+-                OptCheck.count(link.near ? "waypointOnce near" : "waypointOnce other");
++                OptCheck.count(link.kind == Kind.NEAR ? "waypointOnce near" : link.kind == Kind.ASLEEP ? "waypointOnce asleep" : "waypointOnce other");
+                 if (!WaypointTransmitter.describe(link.connection).equals(WaypointTransmitter.describe(expected))) {
+-                    OptCheck.fail("waypointOnce", source.waypoint + " for " + link.receiver.player + ", near " + link.near + ": "
++                    OptCheck.fail("waypointOnce", source.waypoint + " for " + link.receiver.player + ", " + link.kind + ": "
+                         + WaypointTransmitter.describe(link.connection) + " instead of " + WaypointTransmitter.describe(expected));
+                 }
+                 if (link.connection != null) {
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 6be53938cbb09227114ccfccb1d059edb18db97e..cb1e32a3f48c748202df043b8d001770e91011f5 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -5366,6 +5366,11 @@ public abstract class Entity
+                 }
+             }
+ 
++            // waypoint far start - every movement counts, also those that the calls below leave out
++            if (this instanceof ServerPlayer player && player.connection != null && this.level instanceof ServerLevel serverLevel) {
++                serverLevel.getWaypointManager().onPositionChange(player);
++            }
++            // waypoint far end
+             this.levelCallback.onMove();
+             if (!this.firstTick && this.level instanceof ServerLevel serverLevel && !this.isRemoved()) {
+                 if (this instanceof WaypointTransmitter waypoint && waypoint.isTransmittingWaypoint()) {
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 611163d93aa4f62cdae5eee4653442fad7ba112c..e89760a9a61d21d7946fd554269b1a55b22ca721 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -128,6 +128,14 @@ public interface WaypointTransmitter extends Waypoint {
+         // Paper end - rewrite chunk system
+     }
+ 
++    // waypoint far start
++    /** Whether the chunk is visible to the receiver, or can become so before its chunk loader gets another center or distance. */
++    static boolean canBecomeVisible(final ChunkPos chunkPos, final ServerPlayer receiver) {
++        final ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData playerChunkLoader = ((ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer)receiver).moonrise$getChunkLoader();
++        return playerChunkLoader != null && playerChunkLoader.canBeSent(chunkPos.x(), chunkPos.z());
++    }
++    // waypoint far end
++
+     static boolean isReallyFar(final LivingEntity source, final ServerPlayer receiver) {
+         return source.distanceTo(receiver) > 332.0F;
+     }
+@@ -158,6 +166,13 @@ public interface WaypointTransmitter extends Waypoint {
+         void update();
+ 
+         boolean isBroken();
++
++        // waypoint far start
++        /** Whether update would send something. */
++        default boolean needsUpdate() {
++            return true;
++        }
++        // waypoint far end
+     }
+ 
+     class EntityAzimuthConnection implements WaypointTransmitter.Connection {
+@@ -198,6 +213,42 @@ public interface WaypointTransmitter extends Waypoint {
+             send(this.receiver, ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
+         }
+ 
++        // waypoint far start
++        private static final float THRESHOLD = 0.008726646F; // of update
++        // The table atan2 is off by less than 0.00002, on both sides, and the results are rounded to float
++        private static final double ANGLE_MARGIN = 1.0E-4;
++        private static final double BLOCK_MARGIN = 0.01; // for the float distance of isReallyFar
++
++        private float currentAngle() {
++            final Vec3 direction = this.receiver.position().subtract(this.source.position()).rotateClockwise90();
++            return (float)Mth.atan2(direction.z(), direction.x());
++        }
++
++        @Override
++        public boolean needsUpdate() {
++            return Mth.abs(this.currentAngle() - this.lastAngle) > THRESHOLD;
++        }
++
++        /**
++         * How many blocks the source and the receiver can walk, together and in whatever direction, before update can send something or isReallyFar
++         * can be false. Height is left out: it does not change the angle, and only makes the distance larger. Not positive if that can be now.
++         * <p>
++         * If the receiver is d blocks away and the two walk b blocks, the direction turns by at most asin(b / d). It must stay within the threshold
++         * of the angle that was sent, and must not get across the point where the angle jumps from pi to -pi, as update does not take that into account.
++         */
++        public double freeDistance() {
++            final double dx = this.receiver.getX() - this.source.getX();
++            final double dz = this.receiver.getZ() - this.source.getZ();
++            final double distance = Math.sqrt(dx * dx + dz * dz);
++            if (distance <= REALLY_FAR_DISTANCE) {
++                return 0.0;
++            }
++            final float angle = this.currentAngle();
++            final double free = Math.min(THRESHOLD - Math.abs((double)angle - this.lastAngle), Math.PI - Math.abs((double)angle)) - ANGLE_MARGIN;
++            return Math.min(distance * free * 0.9999, distance - REALLY_FAR_DISTANCE) - BLOCK_MARGIN; // sin(x) > 0.9999 x up to the threshold
++        }
++        // waypoint far end
++
+         @Override
+         public void update() {
+             // sub-track: when the relative vector moved by under 0.2% of its length (about 0.002 rad, a quarter of the 0.0087 rad threshold, far above the
+@@ -246,6 +297,13 @@ public interface WaypointTransmitter extends Waypoint {
+             send(this.receiver, ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
+         }
+ 
++        // waypoint far start
++        @Override
++        public boolean needsUpdate() {
++            return this.distanceManhattan() > 0;
++        }
++        // waypoint far end
++
+         @Override
+         public void update() {
+             BlockPos currentPosition = this.source.blockPosition();
+@@ -308,6 +366,13 @@ public interface WaypointTransmitter extends Waypoint {
+             send(this.receiver, ClientboundTrackedWaypointPacket.removeWaypoint(this.source.getUUID()));
+         }
+ 
++        // waypoint far start
++        @Override
++        public boolean needsUpdate() {
++            return this.distanceChessboard() > 0;
++        }
++        // waypoint far end
++
+         @Override
+         public void update() {
+             ChunkPos currentPosition = this.source.chunkPosition();
