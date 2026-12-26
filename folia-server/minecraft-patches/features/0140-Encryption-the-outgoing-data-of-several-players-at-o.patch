@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:37:31 -0500
+Subject: [PATCH] Encryption: the outgoing data of several players at once
+
+AES-128-CFB8 needs one AES block for every byte, and each block depends on the
+byte before it. One stream uses a fraction of the AES units of a core, so the
+encryption of a crowd was the largest cost of the network threads.
+
+The handler "encrypt" now keeps what is written during a turn of the event loop
+and encrypts it for all connections of the loop in one native call, up to eight
+streams side by side, when the turn ends. A flush does it at once when 512 KB
+or 64 flushes wait. Nothing waits for more players or for a later turn.
+
+EXACT: every connection gets the same bytes in the same order.
+
+What waits counts as unsent for Channel#isWritable. Before a close, a
+disconnect, a deregister or the removal of the handler all of it is encrypted
+and passed on. Buffers that somebody else may read are copied first. Promises
+complete when the turn ends, not inside flush().
+
+One by one, as before: when a handler that is not the server's sits between
+"encrypt" and the socket. Velocity's cipher, as before: without AES
+instructions, on other systems, or when the native code fails its test at the
+start. Decryption does not change.
+
+All state belongs to one connection or one event loop. Regions do not touch it.
+
+-Dopt.cipherLanes.off=true uses Velocity's cipher, .check=true compares every
+byte with javax.crypto.
+
+diff --git a/net/minecraft/network/CipherEncoder.java b/net/minecraft/network/CipherEncoder.java
+index fae764ffd6858c920cafd2fba4444793b4a83536..4ebca211f7894d9e2ebf01cddf4c42bf746561ac 100644
+--- a/net/minecraft/network/CipherEncoder.java
++++ b/net/minecraft/network/CipherEncoder.java
+@@ -29,7 +29,56 @@ public class CipherEncoder extends io.netty.handler.codec.MessageToMessageEncode
+     // Paper start - Use Velocity cipher
+     @Override
+     public void handlerRemoved(final ChannelHandlerContext ctx) {
++        try { // Cipher lanes
++            if (this.queue != null) this.queue.finish(); // Cipher lanes
++        } finally { // Cipher lanes
+         this.cipher.close();
++        } // Cipher lanes
+     }
+     // Paper end - Use Velocity cipher
++
++    // Cipher lanes start - several connections at once
++    private io.papermc.paper.network.@org.jspecify.annotations.Nullable CipherQueue queue; // null: #encode, one by one
++
++    @Override
++    public void handlerAdded(final ChannelHandlerContext ctx) {
++        this.queue = io.papermc.paper.network.CipherQueue.of(this.cipher, ctx);
++    }
++
++    @Override
++    public void write(final ChannelHandlerContext ctx, final Object msg, final io.netty.channel.ChannelPromise promise) throws Exception {
++        if (this.queue != null) {
++            this.queue.write(msg, promise);
++        } else {
++            super.write(ctx, msg, promise);
++        }
++    }
++
++    @Override
++    public void flush(final ChannelHandlerContext ctx) {
++        if (this.queue != null) {
++            this.queue.flush();
++        } else {
++            ctx.flush();
++        }
++    }
++
++    @Override
++    public void close(final ChannelHandlerContext ctx, final io.netty.channel.ChannelPromise promise) {
++        if (this.queue != null) this.queue.finish();
++        ctx.close(promise);
++    }
++
++    @Override
++    public void disconnect(final ChannelHandlerContext ctx, final io.netty.channel.ChannelPromise promise) {
++        if (this.queue != null) this.queue.finish();
++        ctx.disconnect(promise);
++    }
++
++    @Override
++    public void deregister(final ChannelHandlerContext ctx, final io.netty.channel.ChannelPromise promise) {
++        if (this.queue != null) this.queue.leave();
++        ctx.deregister(promise);
++    }
++    // Cipher lanes end
+ }
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 6963b7c2e52ecfd47fa9ff325bf140c0930e7295..e46f83650d3676e33944e16ef93c856d000d5b8f 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -1173,7 +1173,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         if (!this.encrypted) {
+             try {
+                 final com.velocitypowered.natives.encryption.VelocityCipher decryptionCipher = com.velocitypowered.natives.util.Natives.cipher.get().forDecryption(key);
+-                final com.velocitypowered.natives.encryption.VelocityCipher encryptionCipher = com.velocitypowered.natives.util.Natives.cipher.get().forEncryption(key);
++                com.velocitypowered.natives.encryption.VelocityCipher encryptionCipher = io.papermc.paper.network.CipherLanes.forEncryption(key); // Cipher lanes
++                if (encryptionCipher == null) encryptionCipher = com.velocitypowered.natives.util.Natives.cipher.get().forEncryption(key); // Cipher lanes
+ 
+                 this.encrypted = true;
+                 this.channel.pipeline().addBefore(HandlerNames.SPLITTER, HandlerNames.DECRYPT, new CipherDecoder(decryptionCipher));
+diff --git a/net/minecraft/server/network/ServerConnectionListener.java b/net/minecraft/server/network/ServerConnectionListener.java
+index 4fb5d1e8cf244226b37b70fa004ad0cdaa7dd56b..67bd223098ba4083834c51453660c022efb0acec 100644
+--- a/net/minecraft/server/network/ServerConnectionListener.java
++++ b/net/minecraft/server/network/ServerConnectionListener.java
+@@ -75,6 +75,7 @@ public class ServerConnectionListener {
+             ServerConnectionListener.LOGGER.info("Paper: Using " + com.velocitypowered.natives.util.Natives.compress.getLoadedVariant() + " compression from Velocity.");
+             ServerConnectionListener.LOGGER.info("Paper: Using " + com.velocitypowered.natives.util.Natives.cipher.getLoadedVariant() + " cipher from Velocity.");
+             // Paper end - Use Velocity cipher
++            ServerConnectionListener.LOGGER.info("Encryption of outgoing data: {}", io.papermc.paper.network.CipherLanes.describe()); // Cipher lanes
+             this.channels
+                 .add(
+                     new ServerBootstrap()
