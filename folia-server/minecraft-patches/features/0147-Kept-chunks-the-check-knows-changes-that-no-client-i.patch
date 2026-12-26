@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:03:57 -0500
+Subject: [PATCH] Kept chunks: the check knows changes that no client is told
+
+The ages of cactus, sugar cane and fire, the stage of a sapling, a disarmed
+tripwire and others are set with Block.UPDATE_NONE, and ore that is placed in
+a loaded chunk (/place, plugins) is written past the level. No client is told,
+whether the chunk is in its view or not. The check of the kept chunks failed
+when that happened while a chunk was kept. It now notes these positions until
+the next change that clients are told. Only the check changes, the game code is
+as before.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 038a4e9e8a7e07bbe786b3c3483727dd3af8ce46..cbbf0105d55dc4840b159de69e092002d3ce55b1 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -532,6 +532,7 @@ public final class RegionizedPlayerChunkLoader {
+         private static final class CheckedChunk {
+             private final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState>[] sections;
+             private final int minSection;
++            private final it.unimi.dsi.fastutil.longs.LongOpenHashSet silent = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(); // changed since without telling any client
+             private final byte[][] light; // sky from the section below the world to the one above it, then block
+ 
+             @SuppressWarnings("unchecked")
+@@ -554,6 +555,7 @@ public final class RegionizedPlayerChunkLoader {
+             }
+ 
+             private void set(final net.minecraft.core.BlockPos pos, final net.minecraft.world.level.block.state.BlockState state) {
++                this.silent.remove(pos.asLong());
+                 this.sections[(pos.getY() >> 4) - this.minSection].set(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15, state);
+             }
+ 
+@@ -575,6 +577,10 @@ public final class RegionizedPlayerChunkLoader {
+                     for (int n = 0; n < 4096; ++n) {
+                         final int x = n & 15, y = n >> 8, z = n >> 4 & 15;
+                         final net.minecraft.world.level.block.state.BlockState has = this.sections[i].get(x, y, z), wants = chunk.getSections()[i].getBlockState(x, y, z);
++                        if (has != wants && this.silent.contains(net.minecraft.core.BlockPos.asLong((chunk.locX << 4) + x, (i + this.minSection << 4) + y, (chunk.locZ << 4) + z))) {
++                            io.papermc.paper.optcheck.OptCheck.count(has.getBlock() == wants.getBlock() ? "keptChunks silent change" : "keptChunks silent change of the block");
++                            continue;
++                        }
+                         if (has != wants && !(holder.isChangePending(i, x, y, z) && ((ServerLevel)chunk.getLevel()).getCurrentWorldData().chunkHoldersToBroadcast.contains(holder))) { // on the way only if a broadcast comes
+                             io.papermc.paper.optcheck.OptCheck.fail("keptChunks", player + " has " + has + " instead of " + wants + " in chunk " + chunk.getPos() + " at " + x + " " + ((i + this.minSection << 4) + y) + " " + z);
+                         }
+@@ -583,6 +589,24 @@ public final class RegionizedPlayerChunkLoader {
+             }
+         }
+ 
++        /**
++         * A block was changed without Block.UPDATE_CLIENTS: the age of a cactus, sugar cane or fire, for example, or ore that is placed in a loaded chunk.
++         * No client is told, whether it has the chunk in its view or not. The next change that clients are told ends this.
++         */
++        public static void checkSilentChange(final ServerLevel level, final net.minecraft.core.BlockPos pos, final boolean silent) {
++            for (final ServerPlayer player : level.getChunkSource().chunkMap.getPlayers(new ChunkPos(pos.getX() >> 4, pos.getZ() >> 4), false)) {
++                final PlayerChunkLoaderData loader = ((ChunkSystemServerPlayer)player).moonrise$getChunkLoader();
++                final CheckedChunk checked = loader == null ? null : loader.checkedChunks.get(CoordinateUtils.getChunkKey(pos));
++                if (checked != null) {
++                    if (silent) {
++                        checked.silent.add(pos.asLong());
++                    } else {
++                        checked.silent.remove(pos.asLong());
++                    }
++                }
++            }
++        }
++
+         public static void checkSentAgain(final ServerPlayer player, final LevelChunk chunk) {
+             final PlayerChunkLoaderData loader = ((ChunkSystemServerPlayer)player).moonrise$getChunkLoader();
+             if (KEEP_CHUNKS_CHECK && loader != null) {
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 859845a24286f9fbe474de03d13c0223c22cbaff..1620608993f7833f1ae75caa39a3dcea95045907 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1174,6 +1174,8 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         return true;
+     }
+ 
++    private static final boolean KEPT_CHECK = Boolean.getBoolean("opt.keptChunks.check"); // kept chunks
++
+     // CraftBukkit start - Split off from above in order to directly send client and physic updates
+     public void notifyAndUpdatePhysics(BlockPos pos, LevelChunk chunk, BlockState oldState, BlockState blockState, BlockState newState, @Block.UpdateFlags int updateFlags, int updateLimit) {
+         if (newState == blockState) {
+@@ -1183,6 +1185,11 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+             if ((updateFlags & Block.UPDATE_CLIENTS) != 0 && (!this.isClientSide() || (updateFlags & Block.UPDATE_INVISIBLE) == 0) && (this.isClientSide() || chunk == null || (chunk.getFullStatus() != null && chunk.getFullStatus().isOrAfter(FullChunkStatus.FULL)))) { // allow chunk to be null here as chunk.isReady() is false when we send our notification during block placement // Paper - rewrite chunk system - change from ticking to full
+                 this.sendBlockUpdated(pos, oldState, blockState, updateFlags);
++                if (KEPT_CHECK && this instanceof ServerLevel serverLevel) { // kept chunks
++                    ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData.checkSilentChange(serverLevel, pos, false);
++                }
++            } else if (KEPT_CHECK && this instanceof ServerLevel serverLevel) { // kept chunks
++                ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData.checkSilentChange(serverLevel, pos, true);
+             }
+ 
+             if ((updateFlags & Block.UPDATE_NEIGHBORS) != 0) {
+diff --git a/net/minecraft/world/level/levelgen/feature/OreFeature.java b/net/minecraft/world/level/levelgen/feature/OreFeature.java
+index c39b65cdf50bc012594842cc0f354a2c2c886191..4c8437482b1bc6d401153fa450d15a8b255a8f5e 100644
+--- a/net/minecraft/world/level/levelgen/feature/OreFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/OreFeature.java
+@@ -16,6 +16,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
+ import net.minecraft.world.level.levelgen.structure.templatesystem.RuleTest;
+ 
+ public class OreFeature extends AbstractOreFeature {
++    private static final boolean KEPT_CHECK = Boolean.getBoolean("opt.keptChunks.check"); // kept chunks
+     public static final MapCodec<OreFeature> CODEC = makeCodec(OreFeature::new);
+ 
+     public OreFeature(final List<BlockReplacement> targetStates, final int size, final float discardChanceOnAirExposure) {
+@@ -159,6 +160,9 @@ public class OreFeature extends AbstractOreFeature {
+                             for (int matches = lastMatches; matches != 0; matches &= matches - 1) {
+                                 if (shouldSkipAirCheck(random, this.discardChanceOnAirExposure) || !isAdjacentToAir(blockGetter, orePos)) {
+                                     section.setBlockState(x & 15, y & 15, z & 15, targets.get(Integer.numberOfTrailingZeros(matches)).state(), false);
++                                    if (KEPT_CHECK && level instanceof net.minecraft.server.level.ServerLevel serverLevel) { // kept chunks: written past the level, no client is told
++                                        ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData.checkSilentChange(serverLevel, orePos, true);
++                                    }
+                                     placed++;
+                                     break;
+                                 }
+@@ -272,6 +276,9 @@ public class OreFeature extends AbstractOreFeature {
+                                                                 section.setBlockState(
+                                                                     sectionRelativeX, sectionRelativeY, sectionRelativeZ, targetState.state(), false
+                                                                 );
++                                                                if (KEPT_CHECK && level instanceof net.minecraft.server.level.ServerLevel serverLevel) { // kept chunks: written past the level, no client is told
++                                                                    ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData.checkSilentChange(serverLevel, orePos, true);
++                                                                }
+                                                                 placed++;
+                                                                 break;
+                                                             }
