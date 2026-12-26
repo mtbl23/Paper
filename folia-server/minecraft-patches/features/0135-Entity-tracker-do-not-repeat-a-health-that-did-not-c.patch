@@ -9,12 +9,17 @@ now sent the rest of the changed values, or nothing. The player itself is sent
 everything as before. Entity#refreshEntityData sends one viewer the values of now, so
 after that the next health goes to everybody, also the same one.
 
-EXACT: a client changes the health of another player only when it is told.
+EXACT for everybody who was told the health: a client changes the health of another
+player only when it is told. Two cases differ from the server with and without this
+patch, and nothing that is shown depends on them: exactly 1.0 is the default and is
+not sent to a new viewer, whose client then holds the max health, and a client clamps
+the health to the max health it was sent.
 
--Dopt.sameHealth.off=true sends it. .check=true keeps what each viewer was sent.
+-Dopt.sameHealth.off=true sends it. .check=true keeps what each viewer was sent,
+and leaves out who was not sent any health yet.
 
 diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
-index e803bb07e38f43f78a43af15ab291d0529a8369f..3d032ab23ae38a945f3cc2c6e36fce0dfeba6a27 100644
+index e803bb07e38f43f78a43af15ab291d0529a8369f..974cd15bab4a831900c68a2e78db49586fc73f11 100644
 --- a/net/minecraft/server/level/ServerEntity.java
 +++ b/net/minecraft/server/level/ServerEntity.java
 @@ -106,6 +106,7 @@ public class ServerEntity {
@@ -41,7 +46,7 @@ index e803bb07e38f43f78a43af15ab291d0529a8369f..3d032ab23ae38a945f3cc2c6e36fce0d
          // new viewer sync start
          if (NEW_VIEWER_SYNC_CHECK) {
              final CheckedBase known = new CheckedBase();
-@@ -1084,11 +1087,79 @@ public class ServerEntity {
+@@ -1084,11 +1087,82 @@ public class ServerEntity {
      }
      // same attributes end
  
@@ -89,9 +94,12 @@ index e803bb07e38f43f78a43af15ab291d0529a8369f..3d032ab23ae38a945f3cc2c6e36fce0d
 +        for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
 +            final Float known = this.checkedHealth.get(connection);
 +            io.papermc.paper.optcheck.OptCheck.count(known == null ? "sameHealth viewer without the entity" : leftOut ? "sameHealth" : "sameHealth sent");
-+            if (known != null && !leftOut) {
++            if (known == null || leftOut && known.isNaN()) {
++                continue;
++            }
++            if (!leftOut) {
 +                this.checkedHealth.put(connection, health);
-+            } else if (known != null && Float.compare(known, health) != 0) {
++            } else if (Float.compare(known, health) != 0) {
 +                io.papermc.paper.optcheck.OptCheck.fail("sameHealth", connection.getPlayer() + " has " + known + " instead of " + health + " of " + this.entity);
 +            }
 +        }
@@ -99,7 +107,7 @@ index e803bb07e38f43f78a43af15ab291d0529a8369f..3d032ab23ae38a945f3cc2c6e36fce0d
 +
 +    private void healthViewerAdded(final ServerPlayer player) {
 +        if (this.entity instanceof ServerPlayer) {
-+            float health = 1.0F; // the default, which is not sent
++            float health = Float.NaN; // exactly 1.0, the default, is not sent: then the client has the max health until it is told, with and without this patch
 +            if (this.trackedDataValues != null) {
 +                for (final SynchedEntityData.DataValue<?> value : this.trackedDataValues) {
 +                    if (value.id() == LivingEntity.DATA_HEALTH_ID.id()) {
