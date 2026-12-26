@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:40:59 -0500
+Subject: [PATCH] Locator bar: read who has an entity from the viewer bits
+
+A near receiver may be behind only if its client has the entity of the source.
+That was one lookup in a hash set for each pair and tick, and the memory it
+reads is rarely in a cache: most of the time of the bar in a crowd. The set
+already keeps its members as bits for the tracker. At the end of the tick each
+source now takes these bits once and each receiver its number, so the question
+is one bit. Outside of the end of the tick, and for a player without a number,
+the set is asked as before.
+
+EXACT: the same answers, so the same packets.
+
+-Dopt.waypointSeen.off=true asks the set every time, .check=true compares the
+two for every pair.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index c18efe3f1b62f014fae0a6cdaaa95089dd53fb54..0e5142977e91610bd08e7b8f6f289f329a93f4d7 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1351,6 +1351,11 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         }
+     }
+ 
++    /** The place of the player in TrackedEntity#viewerBits, -1 without one. */ // waypoint seen
++    public int viewerNumber(final ServerPlayer player) {
++        return this.crowdViewers.slotOf(player.connection);
++    }
++
+     public class TrackedEntity implements ServerEntity.Synchronizer, ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity { // Paper - optimise entity tracker
+         public final ServerEntity serverEntity;
+         private final Entity entity;
+@@ -1360,6 +1365,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         public final Set<ServerPlayerConnection> seenBy = new ViewerSet(ChunkMap.this.crowdViewers); // Paper - Perf: optimise map impl // crowd viewers
+         private final boolean plainBroadcast; // crowd viewers
+ 
++        // waypoint seen start
++        /** Who is in seenBy, by number, see viewerNumber; do not change them. Only valid until the next player or viewer is added or removed. */
++        public long[] viewerBits() {
++            return ((ViewerSet)this.seenBy).bits();
++        }
++        // waypoint seen end
++
+         // Paper start - optimise entity tracker
+         public double minViewerDistSq = Double.MAX_VALUE; // sub-track: nearest visible player this tick (horizontal, squared)
+         private long lastChunkUpdate = -1L;
+diff --git a/net/minecraft/server/waypoints/WaypointPairs.java b/net/minecraft/server/waypoints/WaypointPairs.java
+index c504b33ad32a142ec660a6df20323b323bfe225f..c64c5602b3deecabb1f95316abe0a26b396426cd 100644
+--- a/net/minecraft/server/waypoints/WaypointPairs.java
++++ b/net/minecraft/server/waypoints/WaypointPairs.java
+@@ -62,6 +62,12 @@ final class WaypointPairs {
+     private static final double WAIT_RANGE = 64.0;
+     private static final double RECHECK_DISTANCE = 16.0;
+     // waypoint lazy end
++    // waypoint seen start
++    private static final boolean SEEN = !Boolean.getBoolean("opt.waypointSeen.off");
++    private static final boolean SEEN_CHECK = Boolean.getBoolean("opt.waypointSeen.check");
++    private static final long[] ASK = new long[0];
++    private boolean ending; // within endTick, where nobody comes, goes or gets another number
++    // waypoint seen end
+ 
+     static final boolean FAR = !Boolean.getBoolean("opt.waypointFar.off");
+     private static final boolean FAR_CHECK = Boolean.getBoolean("opt.waypointFar.check");
+@@ -205,6 +211,10 @@ final class WaypointPairs {
+         private int inBehind; // links in inNear that are behind
+         private net.minecraft.world.phys.@Nullable Vec3 lookedFrom; // as a receiver with links that are behind: where it was when all of them were looked at, or the first one appeared
+         private boolean mayWait; // as a source, whether any receiver may wait; only valid while its receivers are told
++        // waypoint seen start
++        private long @Nullable [] viewers = ASK; // as a source, within endTick: whose clients have the entity, null for nobody. ASK: not known, see isTracked
++        private int number = -1; // as a receiver, within endTick: its bit there
++        // waypoint seen end
+         // waypoint lazy end
+ 
+         private Node(final WaypointTransmitter waypoint) {
+@@ -448,6 +458,16 @@ final class WaypointPairs {
+             this.handleMissed(this.sources.get(i));
+         }
+ 
++        // waypoint seen start
++        if (LAZY && SEEN) {
++            this.ending = true;
++            for (int i = 0; i < this.receivers.size(); i++) {
++                final Node receiver = this.receivers.get(i);
++                receiver.number = this.isHere(receiver.player) ? receiver.player.level().getChunkSource().chunkMap.viewerNumber(receiver.player) : -1;
++            }
++        }
++        // waypoint seen end
++
+         if (FAR) {
+             // Nobody moves without telling; if someone did, its pairs wake up now
+             for (int i = 0; i < this.receivers.size(); i++) {
+@@ -464,6 +484,14 @@ final class WaypointPairs {
+         }
+         this.movedNodes.clear();
+         if (LAZY) this.lookAtWaiting(); // waypoint lazy
++        // waypoint seen start
++        if (this.ending) {
++            this.ending = false;
++            for (int i = 0; i < this.sources.size(); i++) {
++                this.sources.get(i).viewers = ASK;
++            }
++        }
++        // waypoint seen end
+ 
+         // Whoever became a special case without telling is treated as one from here on
+         for (int i = 0; i < this.receivers.size(); i++) {
+@@ -655,6 +683,12 @@ final class WaypointPairs {
+         final boolean mayWait = player != null && !player.isPassenger() && player.waypointTrail.isComplete();
+         final boolean changed = further || !mayWait;
+         source.mayWait = mayWait;
++        // waypoint seen start
++        if (SEEN) {
++            final net.minecraft.server.level.ChunkMap.TrackedEntity tracker = mayWait ? ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)player).moonrise$getTrackedEntity() : null;
++            source.viewers = tracker == null || tracker.pairingRefused ? null : this.ending && this.isHere(player) ? tracker.viewerBits() : ASK;
++        }
++        // waypoint seen end
+         return changed;
+     }
+ 
+@@ -675,8 +709,36 @@ final class WaypointPairs {
+             && player.waypointTrail.distanceManhattan(sent) <= CLIENT_LIMIT
+             && connection.hasDefaultStyle() // others may change with the distance at any place
+             && player.distanceToSqr(receiver) <= WAIT_RANGE * WAIT_RANGE
+-            && isTracked(player, receiver);
++            && (SEEN ? hasEntity(source, link.receiver) : isTracked(player, receiver)); // waypoint seen
++    }
++
++    // waypoint seen start
++    /** Every world has its own numbers, and a player can be on the way to another one. */
++    private boolean isHere(final ServerPlayer player) {
++        return player.level().getWaypointManager() == this.manager;
++    }
++
++    /** What isTracked says, without a look into the set of the source for every receiver. */
++    private static boolean hasEntity(final Node source, final Node receiver) {
++        final long[] viewers = source.viewers;
++        final int number = receiver.number;
++        final boolean result;
++        if (viewers == null) {
++            result = false;
++        } else if (number < 0 || number >> 6 >= viewers.length) {
++            result = isTracked(source.player, receiver.player); // not at the end of a tick, or not in the player list of the level
++        } else {
++            result = (viewers[number >> 6] & 1L << number) != 0L;
++        }
++        if (SEEN_CHECK) {
++            OptCheck.count("waypointSeen");
++            if (result != isTracked(source.player, receiver.player)) {
++                OptCheck.fail("waypointSeen", receiver.player + " has " + source.player + ": " + result + ", number " + number);
++            }
++        }
++        return result;
+     }
++    // waypoint seen end
+ 
+     private static boolean isTracked(final ServerPlayer source, final ServerPlayer receiver) {
+         final net.minecraft.server.level.ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)source).moonrise$getTrackedEntity();
