@@ -16,8 +16,10 @@ EXACT: every connection gets the same bytes in the same order.
 
 What waits counts as unsent for Channel#isWritable. Before a close, a
 disconnect, a deregister or the removal of the handler all of it is encrypted
-and passed on. Buffers that somebody else may read are copied first. Promises
-complete when the turn ends, not inside flush().
+and passed on. A packet with a listener, such as a disconnect message, goes out
+at once, so nothing of the same turn follows it. Buffers that somebody else may
+read are copied first. Other promises complete when the turn ends, not inside
+flush().
 
 One by one, as before: when a handler that is not the server's sits between
 "encrypt" and the socket. Velocity's cipher, as before: without AES
@@ -30,10 +32,10 @@ All state belongs to one connection or one event loop. Regions do not touch it.
 byte with javax.crypto.
 
 diff --git a/net/minecraft/network/CipherEncoder.java b/net/minecraft/network/CipherEncoder.java
-index fae764ffd6858c920cafd2fba4444793b4a83536..4ebca211f7894d9e2ebf01cddf4c42bf746561ac 100644
+index fae764ffd6858c920cafd2fba4444793b4a83536..29dc2d162a9f299304d2c78f24ad2cc666875ca8 100644
 --- a/net/minecraft/network/CipherEncoder.java
 +++ b/net/minecraft/network/CipherEncoder.java
-@@ -29,7 +29,56 @@ public class CipherEncoder extends io.netty.handler.codec.MessageToMessageEncode
+@@ -29,7 +29,63 @@ public class CipherEncoder extends io.netty.handler.codec.MessageToMessageEncode
      // Paper start - Use Velocity cipher
      @Override
      public void handlerRemoved(final ChannelHandlerContext ctx) {
@@ -47,6 +49,13 @@ index fae764ffd6858c920cafd2fba4444793b4a83536..4ebca211f7894d9e2ebf01cddf4c42bf
 +
 +    // Cipher lanes start - several connections at once
 +    private io.papermc.paper.network.@org.jspecify.annotations.Nullable CipherQueue queue; // null: #encode, one by one
++
++    /** What was written and flushed goes to the socket now, and its listeners run. On the event loop. */
++    public static void finish(final io.netty.channel.Channel channel) {
++        if (channel.pipeline().get(HandlerNames.ENCRYPT) instanceof CipherEncoder encoder && encoder.queue != null) {
++            encoder.queue.finish();
++        }
++    }
 +
 +    @Override
 +    public void handlerAdded(final ChannelHandlerContext ctx) {
@@ -91,10 +100,18 @@ index fae764ffd6858c920cafd2fba4444793b4a83536..4ebca211f7894d9e2ebf01cddf4c42bf
 +    // Cipher lanes end
  }
 diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
-index 6963b7c2e52ecfd47fa9ff325bf140c0930e7295..e46f83650d3676e33944e16ef93c856d000d5b8f 100644
+index 6963b7c2e52ecfd47fa9ff325bf140c0930e7295..69a6a46249e1808072e737907277e7a63c224e7c 100644
 --- a/net/minecraft/network/Connection.java
 +++ b/net/minecraft/network/Connection.java
-@@ -1173,7 +1173,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -822,6 +822,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         if (packet.hasFinishListener()) {
+             future.addListener((ChannelFutureListener) f -> packet.onPacketDispatchFinish(player, f));
+         }
++        if (this.encrypted && flush && (listener != null || packet.hasFinishListener())) CipherEncoder.finish(this.channel); // Cipher lanes - a disconnect message is the last one: what is sent later in this turn must not follow it
+         } catch (final Exception e) {
+             LOGGER.error("NetworkException: {}", player, e);
+             Component reason = Component.translatable("disconnect.genericReason", "Internal Exception: " + e.getMessage());
+@@ -1173,7 +1174,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          if (!this.encrypted) {
              try {
                  final com.velocitypowered.natives.encryption.VelocityCipher decryptionCipher = com.velocitypowered.natives.util.Natives.cipher.get().forDecryption(key);

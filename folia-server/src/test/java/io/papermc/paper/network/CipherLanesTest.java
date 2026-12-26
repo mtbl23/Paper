@@ -381,6 +381,27 @@ class CipherLanesTest {
     }
 
     @Test
+    void nothingFollowsAMessageThatEndsTheConnection() throws Exception {
+        final Player player = new Player(new Random(12L));
+        this.onLoop(() -> {
+            player.encrypt();
+            player.packet(this.direct(new byte[50]));
+            player.packet(this.direct(new byte[40])).addListener(ChannelFutureListener.CLOSE);
+            player.channel.flush();
+            assertTrue(player.channel.isOpen());
+            net.minecraft.network.CipherEncoder.finish(player.channel); // as Connection does when a listener is given
+            assertFalse(player.channel.isOpen());
+            player.packet(this.direct(new byte[30])); // in the same turn
+            player.channel.flush();
+            assertEquals(2, player.parts.size());
+            return null;
+        });
+        player.check(false);
+        assertEquals(2L, player.promises.stream().filter(ChannelPromise::isSuccess).count());
+        assertEquals(player.parts.stream().mapToInt(part -> part.bytes.length).sum(), player.received.get().length);
+    }
+
+    @Test
     void lastMessageBeforeTheEnd() throws Exception {
         for (int way = 0; way < 7; ++way) {
             final int kind = way;
