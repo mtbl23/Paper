@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:05:00 -0500
+Subject: [PATCH] Flat brain: always ask behaviors that several entities share
+
+One behavior of the warden and one of the armadillo are kept in a static
+field. If the tick of one entity fails after it started such a behavior
+and before it stopped it, the behavior goes on to run for all of them,
+and the next entity of that type has to stop it. Its own brain did not
+start it, so it must not rely on its own bits.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index 1c9c8d0d39014442777b5628e54164c97b3bee55..df49b3ffe99c7aa87045060ba30dc4ac2954acc4 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -183,6 +183,8 @@ public class Brain<E extends LivingEntity> {
+                         flat.setMayRun(index);
+                     }
+                     isBrainOfBody = body.getBrain() == this; // a villager gets a new brain with a new profession; behaviors look at the memories of that
++                } else {
++                    flat.setMayRun(index); // whoever started it
+                 }
+             }
+         }
+diff --git a/net/minecraft/world/entity/ai/BrainBehaviors.java b/net/minecraft/world/entity/ai/BrainBehaviors.java
+index 84c137a0486103fd0246fbe9c694bf54f3ffccc7..252f4d8d3bfbea63f66b1a34fb39aea2f9a9032c 100644
+--- a/net/minecraft/world/entity/ai/BrainBehaviors.java
++++ b/net/minecraft/world/entity/ai/BrainBehaviors.java
+@@ -19,7 +19,8 @@ import net.minecraft.world.entity.schedule.Activity;
+  * memories.
+  * <p>
+  * Made anew when the brain gets or loses behaviors. Which behaviors run is only a hint: a bit is set when a behavior runs after it was asked to start,
+- * and a behavior with a bit is asked itself. Nothing but the brain starts the behaviors of the server. Behaviors of plugins are always asked.
++ * and a behavior with a bit is asked itself. Nothing but the brain starts the behaviors of the server. Always asked are behaviors of
++ * plugins, and those that all entities of a type share: if the tick of one entity fails before it stops such a behavior, the next one has to.
+  */
+ final class BrainBehaviors<E extends LivingEntity> {
+ 
+@@ -61,7 +62,7 @@ final class BrainBehaviors<E extends LivingEntity> {
+         final boolean askAll = distinct.size() != size; // one that is there twice runs in both places
+         for (int i = 0; i < size; i++) {
+             final BehaviorControl<? super E> behavior = this.behaviors[i];
+-            if (askAll || !isOfServer(behavior) || behavior.getStatus() == Behavior.Status.RUNNING) {
++            if (askAll || isAlwaysAsked(behavior) || behavior.getStatus() == Behavior.Status.RUNNING) {
+                 this.setMayRun(i);
+             }
+             if (isOfServer(behavior)) {
+@@ -85,6 +86,10 @@ final class BrainBehaviors<E extends LivingEntity> {
+         return behavior.getClass().getClassLoader() == BrainBehaviors.class.getClassLoader();
+     }
+ 
++    private static boolean isAlwaysAsked(final BehaviorControl<?> behavior) {
++        return behavior.isShared() || !isOfServer(behavior);
++    }
++
+     void setMayRun(final int index) {
+         this.mayRun[index >> 6] |= 1L << index;
+     }
+@@ -101,7 +106,7 @@ final class BrainBehaviors<E extends LivingEntity> {
+                         running = new ArrayList<>();
+                     }
+                     running.add(behavior);
+-                } else if (!this.askAll && isOfServer(behavior)) {
++                } else if (!this.askAll && !isAlwaysAsked(behavior)) {
+                     this.mayRun[word] &= ~(1L << index);
+                 }
+             }
+diff --git a/net/minecraft/world/entity/ai/behavior/BehaviorControl.java b/net/minecraft/world/entity/ai/behavior/BehaviorControl.java
+index 7a92d24e133f49755c15ef5a72549b2527c959e9..952d725b4ad2a4e2113b81228a5fdcd7e2b22c19 100644
+--- a/net/minecraft/world/entity/ai/behavior/BehaviorControl.java
++++ b/net/minecraft/world/entity/ai/behavior/BehaviorControl.java
+@@ -14,6 +14,11 @@ public interface BehaviorControl<E extends LivingEntity> {
+     /** Adds memories without which {@link #tryStart} has no effect. It does not have to name all of them. */
+     default void addStartConditions(final StartConditions conditions) {
+     }
++
++    /** Whether brains of several entities have this same object, so that it can run for a reason that a brain does not know of. */
++    default boolean isShared() {
++        return false;
++    }
+     // Flat brain end
+ 
+     boolean tryStart(ServerLevel level, E body, long timestamp);
+diff --git a/net/minecraft/world/entity/ai/behavior/OneShot.java b/net/minecraft/world/entity/ai/behavior/OneShot.java
+index d7b97e35e1aa5264f191048cb448d18d28f75ea8..2aa0aa7552e1733f75747de048170438a734605c 100644
+--- a/net/minecraft/world/entity/ai/behavior/OneShot.java
++++ b/net/minecraft/world/entity/ai/behavior/OneShot.java
+@@ -6,6 +6,20 @@ import net.minecraft.world.entity.ai.behavior.declarative.Trigger;
+ 
+ public abstract class OneShot<E extends LivingEntity> implements BehaviorControl<E>, Trigger<E> {
+     private Behavior.Status status = Behavior.Status.STOPPED;
++    // Flat brain start
++    private boolean shared;
++
++    /** To be called for every one that is kept in a static field. */
++    public final OneShot<E> shared() {
++        this.shared = true;
++        return this;
++    }
++
++    @Override
++    public final boolean isShared() {
++        return this.shared;
++    }
++    // Flat brain end
+ 
+     @Override
+     public final Behavior.Status getStatus() {
+diff --git a/net/minecraft/world/entity/animal/armadillo/ArmadilloAi.java b/net/minecraft/world/entity/animal/armadillo/ArmadilloAi.java
+index e4f2d4da439e8d9ce8f1d6d49cecd4e3ac1c8b65..6649068f9341290af6007739d1f4bf0d69a613f2 100644
+--- a/net/minecraft/world/entity/animal/armadillo/ArmadilloAi.java
++++ b/net/minecraft/world/entity/animal/armadillo/ArmadilloAi.java
+@@ -45,7 +45,7 @@ public class ArmadilloAi {
+     private static final double DEFAULT_CLOSE_ENOUGH_DIST = 2.0;
+     private static final double BABY_CLOSE_ENOUGH_DIST = 1.0;
+     private static final UniformInt ADULT_FOLLOW_RANGE = UniformInt.of(5, 16);
+-    private static final OneShot<Armadillo> ARMADILLO_ROLLING_OUT = BehaviorBuilder.create(
++    private static final OneShot<Armadillo> ARMADILLO_ROLLING_OUT = BehaviorBuilder.<Armadillo>create(
+         i -> i.group(i.absent(MemoryModuleType.DANGER_DETECTED_RECENTLY)).apply(i, location -> (level, body, timestamp) -> {
+             if (body.isScared()) {
+                 body.rollOut();
+@@ -54,7 +54,7 @@ public class ArmadilloAi {
+                 return false;
+             }
+         })
+-    );
++    ).shared(); // Flat brain
+ 
+     protected static List<ActivityData<Armadillo>> getActivities() {
+         return List.of(initCoreActivity(), initIdleActivity(), initScaredActivity());
+diff --git a/net/minecraft/world/entity/monster/warden/WardenAi.java b/net/minecraft/world/entity/monster/warden/WardenAi.java
+index 7c3a50ace9037e2054317a81423ae81db7416423..38f5f3bc7b064c0c4bb7516230977987d6a96886 100644
+--- a/net/minecraft/world/entity/monster/warden/WardenAi.java
++++ b/net/minecraft/world/entity/monster/warden/WardenAi.java
+@@ -51,7 +51,7 @@ public class WardenAi {
+     private static final int SNIFFING_DURATION = Mth.ceil(83.2F);
+     public static final int DIGGING_COOLDOWN = 1200;
+     private static final int DISTURBANCE_LOCATION_EXPIRY_TIME = 100;
+-    private static final BehaviorControl<Warden> DIG_COOLDOWN_SETTER = BehaviorBuilder.create(
++    private static final BehaviorControl<Warden> DIG_COOLDOWN_SETTER = BehaviorBuilder.<Warden>create(
+         i -> i.group(i.registered(MemoryModuleType.DIG_COOLDOWN)).apply(i, cooldown -> (level, body, timestamp) -> {
+             if (i.tryGet(cooldown).isPresent()) {
+                 cooldown.setWithExpiry(Unit.INSTANCE, 1200L);
+@@ -59,7 +59,7 @@ public class WardenAi {
+ 
+             return true;
+         })
+-    );
++    ).shared(); // Flat brain
+ 
+     protected static List<ActivityData<Warden>> getActivities(final Warden body) {
+         return List.of(
