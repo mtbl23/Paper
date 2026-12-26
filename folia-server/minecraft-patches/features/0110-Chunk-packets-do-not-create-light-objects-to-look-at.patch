@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:55:32 -0500
+Subject: [PATCH] Chunk packets: do not create light objects to look at the
+ light of a chunk
+
+The comparison of a shared chunk packet with its chunk asked for the
+light of the chunk with the methods that create null light when there is
+none. A chunk in the Nether or the End got its 26 sky light objects back
+as soon as it was sent to several players. It now reads the shared null
+light, like saving and the other readers.
+
+diff --git a/net/minecraft/server/level/SharedChunkPackets.java b/net/minecraft/server/level/SharedChunkPackets.java
+index fbbebabf69757a649e9db19c85455af3927af96f..f11c33885dab2c2de6249267c3e0fa94ac1117c8 100644
+--- a/net/minecraft/server/level/SharedChunkPackets.java
++++ b/net/minecraft/server/level/SharedChunkPackets.java
+@@ -17,6 +17,7 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+ import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
+ import net.minecraft.server.network.ServerGamePacketListenerImpl;
+ import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.chunk.ChunkAccess;
+ import net.minecraft.world.level.chunk.LevelChunk;
+ import net.minecraft.world.level.chunk.LevelChunkSection;
+ import net.minecraft.world.level.chunk.PalettedContainer;
+@@ -75,10 +76,11 @@ public final class SharedChunkPackets {
+ 
+         // The versions are read before the content. Light is published by other threads: when that happens in between, the content is newer than its
+         // version, and the packet is not used again.
++        // A chunk without light has the shared null light here. Light that is made for it later is another object, so that is seen too.
+         private Entry(final LevelChunk chunk) {
+             final LevelChunkSection[] sections = chunk.getSections();
+-            final SWMRNibbleArray[] blockLight = ((StarlightChunk)chunk).starlight$getBlockNibbles();
+-            final SWMRNibbleArray[] skyLight = ((StarlightChunk)chunk).starlight$getSkyNibbles();
++            final SWMRNibbleArray[] blockLight = ChunkAccess.getLightToRead(chunk, false);
++            final SWMRNibbleArray[] skyLight = ChunkAccess.getLightToRead(chunk, true);
+             this.chunk = chunk;
+             this.lightCorrect = chunk.isLightCorrect();
+             this.skyKnown = ((StarlightChunk)chunk).starlight$getSkyEmptinessMap() != null;
+@@ -119,8 +121,8 @@ public final class SharedChunkPackets {
+         private boolean isCurrent() {
+             final LevelChunk chunk = this.chunk;
+             final LevelChunkSection[] sections = chunk.getSections();
+-            final SWMRNibbleArray[] blockLight = ((StarlightChunk)chunk).starlight$getBlockNibbles();
+-            final SWMRNibbleArray[] skyLight = ((StarlightChunk)chunk).starlight$getSkyNibbles();
++            final SWMRNibbleArray[] blockLight = ChunkAccess.getLightToRead(chunk, false);
++            final SWMRNibbleArray[] skyLight = ChunkAccess.getLightToRead(chunk, true);
+             final Object[] parts = this.parts;
+             final int[] versions = this.versions;
+             if (this.lightCorrect != chunk.isLightCorrect() || this.skyKnown != (((StarlightChunk)chunk).starlight$getSkyEmptinessMap() != null)

@@ -6,10 +6,10 @@ Subject: [PATCH] Chunk packets: one packet for every player who gets the same
 
 
 diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
-index 98c3256bf5042e0f0c9ba542b4abd2eb5faee3f1..df808cfb8e12f7027e8ca8bd82ae0cb169a93a84 100644
+index 8ac9c159a1183ab3ed9f7cebf776c88824a25e54..1868554c6e193f92a97f64a30b2210a47f73ebcc 100644
 --- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
 +++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
-@@ -58,6 +58,7 @@ public final class SWMRNibbleArray {
+@@ -110,6 +110,7 @@ public final class SWMRNibbleArray {
      private byte[] storageUpdating;
      private boolean updatingDirty; // only returns whether storageUpdating is dirty
      private volatile byte[] storageVisible;
@@ -17,7 +17,7 @@ index 98c3256bf5042e0f0c9ba542b4abd2eb5faee3f1..df808cfb8e12f7027e8ca8bd82ae0cb1
  
      public SWMRNibbleArray() {
          this(null, false); // lazy init
-@@ -354,6 +355,7 @@ public final class SWMRNibbleArray {
+@@ -411,6 +412,7 @@ public final class SWMRNibbleArray {
              }
              this.updatingDirty = false;
              this.stateVisible = this.stateUpdating;
@@ -795,10 +795,10 @@ index 196c01fe5f200ed57e6f23e0939cac616305571a..76dc60dd93260292f9cd4b1d9759cf20
          // Paper start - PlayerChunkLoadEvent
          if (io.papermc.paper.event.packet.PlayerChunkLoadEvent.getHandlerList().getRegisteredListeners().length > 0) {
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index fd8551fd8c0f531681ee7b8f2b394db4bab8323e..07e5502198299e115254d18ced99560df4251ace 100644
+index d0ec7689024eeb11797590615b8d1d65739ff290..49daeaaa5951b8edd367ec5438a60655ebac8058 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
-@@ -109,6 +109,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -112,6 +112,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
      // Paper start
      boolean loadedTicketLevel;
      // Paper end
@@ -807,10 +807,10 @@ index fd8551fd8c0f531681ee7b8f2b394db4bab8323e..07e5502198299e115254d18ced99560d
      private boolean postProcessingDone;
      private ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder chunkAndHolder;
 diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
-index 550760735ca1fbfde659ba9e6c26dc5270755ffa..570f46a22259c8325feb3d692fbd97cb7352423a 100644
+index 89e6787139a04b4b2f88879b01d80e66e3c7c544..28cf14a254a2f9f00a0ccfbbaea9c023d65dbb0e 100644
 --- a/net/minecraft/world/level/chunk/LevelChunkSection.java
 +++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
-@@ -332,6 +332,20 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+@@ -359,6 +359,20 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
          return this.states;
      }
  
@@ -832,7 +832,7 @@ index 550760735ca1fbfde659ba9e6c26dc5270755ffa..570f46a22259c8325feb3d692fbd97cb
          return this.biomes;
      }
 diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
-index 882bdfbcd94708332fed8ce8c4a177e68fd49f6b..6182424579624da1e4039cda6499237b7df2fd4e 100644
+index 2f6a4bc105bc35c6d165fdd9d8c77bf61ce1fee3..5a77e5a35ed9c7018c0a903af926cc1eaac81399 100644
 --- a/net/minecraft/world/level/chunk/PalettedContainer.java
 +++ b/net/minecraft/world/level/chunk/PalettedContainer.java
 @@ -25,6 +25,16 @@ import org.jspecify.annotations.Nullable;
@@ -852,7 +852,7 @@ index 882bdfbcd94708332fed8ce8c4a177e68fd49f6b..6182424579624da1e4039cda6499237b
      public final Strategy<T> strategy; // Paper - optimise chunk generation - public
      private final T @Nullable [] presetValues; // Paper - Anti-Xray - Add preset values
      //private final ThreadingDetector threadingDetector = new ThreadingDetector("PalettedContainer"); // Paper - unused
-@@ -182,7 +192,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -235,7 +245,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          this.data = newData;
          // Paper start - Anti-Xray
          this.addPresetValues();
@@ -865,7 +865,7 @@ index 882bdfbcd94708332fed8ce8c4a177e68fd49f6b..6182424579624da1e4039cda6499237b
          // Paper end - Anti-Xray
      }
      // Paper end - Anti-Xray
-@@ -206,6 +220,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -259,6 +273,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          final int paletteIdx = this.data.palette.idFor(value, this);
          final PalettedContainer.Data<T> data = this.data;
          final int prev = data.storage.getAndSet(index, paletteIdx);
@@ -873,7 +873,7 @@ index 882bdfbcd94708332fed8ce8c4a177e68fd49f6b..6182424579624da1e4039cda6499237b
          return readPalette(data, prev);
          // Paper end - optimise palette reads
      }
-@@ -223,6 +238,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -276,6 +291,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
      public void set(final int index, final T value) { // Paper - optimise chunk generation - public
          int id = this.data.palette.idFor(value, this);
          this.data.storage.set(index, id);
@@ -881,7 +881,7 @@ index 882bdfbcd94708332fed8ce8c4a177e68fd49f6b..6182424579624da1e4039cda6499237b
      }
  
      @Override
-@@ -262,6 +278,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -315,6 +331,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
              buffer.readFixedSizeLongArray(newData.storage.getRaw());
              this.data = newData;
              this.addPresetValues(); // Paper - Anti-Xray - Add preset values (inefficient, but this isn't used by the server)
