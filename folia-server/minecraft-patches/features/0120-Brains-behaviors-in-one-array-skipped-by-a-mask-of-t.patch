@@ -1,0 +1,610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:27:49 -0500
+Subject: [PATCH] Brains: behaviors in one array, skipped by a mask of the
+ memories they need
+
+A brain keeps a bit for every memory that is present and one for every memory that expires, and its behaviors in one array with the memories without which they can not start. Behaviors that can not start and memories that do not expire are not looked at, and only behaviors that were started are asked whether they run. Same behaviors in the same order, same random numbers.
+Switches: -Dopt.flatBrain.off=true restores the old path, -Dopt.flatBrain.check=true compares with it every tick.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index e097bc1268b4050e3948413c52dea69950858458..1c9c8d0d39014442777b5628e54164c97b3bee55 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -101,7 +101,128 @@ public class Brain<E extends LivingEntity> {
+         this.useDefaultActivity();
+     }
+ 
++    // Flat brain start
++    private long presentMemories;
++    private long expiringMemories;
++    private MemorySlot<?>[] slots = new MemorySlot<?>[16]; // by bit
++    private final List<MemorySlot<?>> slotsWithoutBit = new ObjectArrayList<>(0); // more than 64
++    private @Nullable BrainBehaviors<E> flat;
++    private boolean activitiesChanged = true; // since the groups of the flat behaviors were marked
++    private boolean activitiesExposed;
++
++    public void memoryChanged(final long bit, final boolean present, final boolean expires) {
++        this.presentMemories = present ? this.presentMemories | bit : this.presentMemories & ~bit;
++        this.expiringMemories = present && expires ? this.expiringMemories | bit : this.expiringMemories & ~bit;
++    }
++
++    /** 0 if the memory has none. */
++    long memoryBit(final MemoryModuleType<?> type) {
++        final MemorySlot<?> slot = this.memories.get(type);
++        return slot == null ? 0L : slot.bit();
++    }
++
++    private void forgetOutdatedMemoriesFlat() {
++        if (BrainBehaviors.CHECK) {
++            for (final MemorySlot<?> slot : this.memories.values()) {
++                final long bit = slot.bit();
++                if (bit != 0L && ((this.presentMemories & bit) != 0L != slot.hasValue() || (this.expiringMemories & bit) != 0L != (slot.hasValue() && slot.canExpire()))) {
++                    io.papermc.paper.optcheck.OptCheck.fail("flatBrain", "bits of memory " + slot);
++                }
++            }
++        }
++        for (long bits = this.expiringMemories; bits != 0L; bits &= bits - 1L) {
++            this.slots[Long.numberOfTrailingZeros(bits)].tick();
++        }
++        for (int i = 0; i < this.slotsWithoutBit.size(); i++) {
++            this.slotsWithoutBit.get(i).tick();
++        }
++    }
++
++    private BrainBehaviors<E> flat() {
++        BrainBehaviors<E> flat = this.flat;
++        if (flat == null) {
++            this.flat = flat = new BrainBehaviors<>(this, this.availableBehaviorsByPriority);
++            this.activitiesChanged = true;
++        }
++        return flat;
++    }
++
++    private void startEachNonRunningBehaviorFlat(final ServerLevel level, final E body) {
++        final long time = level.getGameTime();
++        final BrainBehaviors<E> flat = this.flat();
++        final BehaviorControl<? super E>[] behaviors = flat.behaviors;
++        boolean isBrainOfBody = body.getBrain() == this;
++        int index = 0;
++        for (int group = 0; group < flat.groups.length; group++) {
++            if (this.activitiesChanged || this.activitiesExposed) { // also by the behaviors before
++                this.activitiesChanged = false;
++                for (int i = 0; i < flat.groups.length; i++) {
++                    flat.groupActive[i] = this.activeActivities.contains(flat.groups[i]);
++                }
++            }
++            final int end = flat.groupEnds[group];
++            if (!flat.groupActive[group]) {
++                index = end;
++                continue;
++            }
++            for (; index < end; index++) {
++                final long memories = this.presentMemories;
++                if (isBrainOfBody && ((memories & flat.present[index]) != flat.present[index] || (memories & flat.absent[index]) != 0L)) {
++                    if (BrainBehaviors.CHECK) {
++                        io.papermc.paper.optcheck.OptCheck.count("flatBrain.skipped");
++                        if (behaviors[index].getStatus() == Behavior.Status.STOPPED && behaviors[index].tryStart(level, body, time)) {
++                            io.papermc.paper.optcheck.OptCheck.fail("flatBrain", "skipped " + behaviors[index].debugString() + " of " + body + ", which starts");
++                        }
++                    }
++                    continue;
++                }
++                final BehaviorControl<? super E> behavior = behaviors[index];
++                if (behavior.getStatus() == Behavior.Status.STOPPED) {
++                    behavior.tryStart(level, body, time);
++                    if (behavior.getStatus() == Behavior.Status.RUNNING) {
++                        flat.setMayRun(index);
++                    }
++                    isBrainOfBody = body.getBrain() == this; // a villager gets a new brain with a new profession; behaviors look at the memories of that
++                }
++            }
++        }
++    }
++
++    private void tickEachRunningBehaviorFlat(final ServerLevel level, final E body) {
++        final List<BehaviorControl<? super E>> running = this.flat().running();
++        if (BrainBehaviors.CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("flatBrain.running");
++            if (!running.equals(this.getRunningBehaviors())) {
++                io.papermc.paper.optcheck.OptCheck.fail("flatBrain", "running " + running + ", not " + this.getRunningBehaviors() + " of " + body);
++            }
++        }
++        if (running.isEmpty()) {
++            return;
++        }
++        final long timestamp = level.getGameTime();
++        for (int i = 0; i < running.size(); i++) {
++            running.get(i).tickOrStop(level, body, timestamp);
++        }
++    }
++    // Flat brain end
++
+     private void registerMemory(final MemoryModuleType<?> memoryType) {
++        // Flat brain start
++        if (BrainBehaviors.ENABLED && !this.memories.containsKey(memoryType)) {
++            final int index = this.memories.size();
++            final MemorySlot<?> slot = MemorySlot.create(this, index < Long.SIZE ? 1L << index : 0L);
++            if (index < Long.SIZE) {
++                if (index == this.slots.length) {
++                    this.slots = java.util.Arrays.copyOf(this.slots, Math.min(index * 2, Long.SIZE));
++                }
++                this.slots[index] = slot;
++            } else {
++                this.slotsWithoutBit.add(slot);
++            }
++            this.memories.put(memoryType, slot);
++            return;
++        }
++        // Flat brain end
+         this.memories.putIfAbsent(memoryType, MemorySlot.create());
+     }
+ 
+@@ -260,6 +381,7 @@ public class Brain<E extends LivingEntity> {
+     @Deprecated
+     @VisibleForDebug
+     public Set<Activity> getActiveActivities() {
++        this.activitiesExposed = true; // Flat brain
+         return this.activeActivities;
+     }
+ 
+@@ -309,6 +431,7 @@ public class Brain<E extends LivingEntity> {
+             this.activeActivities.clear();
+             this.activeActivities.addAll(this.coreActivities);
+             this.activeActivities.add(activity);
++            this.activitiesChanged = true; // Flat brain
+         }
+     }
+ 
+@@ -354,6 +477,7 @@ public class Brain<E extends LivingEntity> {
+         final Set<Pair<MemoryModuleType<?>, MemoryStatus>> conditions,
+         final Set<MemoryModuleType<?>> memoriesToEraseWhenStopped
+     ) {
++        this.flat = null; // Flat brain
+         this.activityRequirements.put(activity, conditions);
+         if (!memoriesToEraseWhenStopped.isEmpty()) {
+             this.activityMemoriesToEraseWhenStopped.put(activity, memoriesToEraseWhenStopped);
+@@ -375,6 +499,7 @@ public class Brain<E extends LivingEntity> {
+ 
+     @VisibleForTesting
+     public void removeAllBehaviors() {
++        this.flat = null; // Flat brain
+         this.availableBehaviorsByPriority.clear();
+     }
+ 
+@@ -383,6 +508,15 @@ public class Brain<E extends LivingEntity> {
+     }
+ 
+     public void tick(final ServerLevel level, final E body) {
++        // Flat brain start
++        if (BrainBehaviors.ENABLED) {
++            this.forgetOutdatedMemoriesFlat();
++            this.tickSensors(level, body);
++            this.startEachNonRunningBehaviorFlat(level, body);
++            this.tickEachRunningBehaviorFlat(level, body);
++            return;
++        }
++        // Flat brain end
+         this.forgetOutdatedMemories();
+         this.tickSensors(level, body);
+         this.startEachNonRunningBehavior(level, body);
+diff --git a/net/minecraft/world/entity/ai/BrainBehaviors.java b/net/minecraft/world/entity/ai/BrainBehaviors.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..84c137a0486103fd0246fbe9c694bf54f3ffccc7
+--- /dev/null
++++ b/net/minecraft/world/entity/ai/BrainBehaviors.java
+@@ -0,0 +1,111 @@
++package net.minecraft.world.entity.ai;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.entity.ai.behavior.Behavior;
++import net.minecraft.world.entity.ai.behavior.BehaviorControl;
++import net.minecraft.world.entity.ai.behavior.StartConditions;
++import net.minecraft.world.entity.ai.memory.MemoryModuleType;
++import net.minecraft.world.entity.schedule.Activity;
++
++/**
++ * The behaviors of a brain in one array, in the order in which the maps of the brain are walked, and beside each the memories without which it can not
++ * start. A brain has many behaviors and few of them can start at any time, so most are skipped without looking at the behavior, its conditions and the
++ * memories.
++ * <p>
++ * Made anew when the brain gets or loses behaviors. Which behaviors run is only a hint: a bit is set when a behavior runs after it was asked to start,
++ * and a behavior with a bit is asked itself. Nothing but the brain starts the behaviors of the server. Behaviors of plugins are always asked.
++ */
++final class BrainBehaviors<E extends LivingEntity> {
++
++    static final boolean ENABLED = !Boolean.getBoolean("opt.flatBrain.off");
++    static final boolean CHECK = Boolean.getBoolean("opt.flatBrain.check");
++
++    final BehaviorControl<? super E>[] behaviors;
++    final long[] present;
++    final long[] absent;
++    // behaviors of one priority and activity
++    final Activity[] groups;
++    final int[] groupEnds;
++    final boolean[] groupActive;
++    private final long[] mayRun;
++
++    @SuppressWarnings("unchecked")
++    BrainBehaviors(final Brain<E> brain, final Map<Integer, Map<Activity, Set<BehaviorControl<? super E>>>> byPriority) {
++        final List<BehaviorControl<? super E>> behaviors = new ArrayList<>();
++        final List<Activity> groups = new ArrayList<>();
++        final List<Integer> groupEnds = new ArrayList<>();
++        for (final Map<Activity, Set<BehaviorControl<? super E>>> byActivity : byPriority.values()) {
++            for (final Map.Entry<Activity, Set<BehaviorControl<? super E>>> group : byActivity.entrySet()) {
++                behaviors.addAll(group.getValue());
++                groups.add(group.getKey());
++                groupEnds.add(behaviors.size());
++            }
++        }
++        this.behaviors = behaviors.toArray(new BehaviorControl[0]);
++        this.groups = groups.toArray(new Activity[0]);
++        this.groupEnds = groupEnds.stream().mapToInt(Integer::intValue).toArray();
++        this.groupActive = new boolean[this.groups.length];
++
++        final int size = this.behaviors.length;
++        this.present = new long[size];
++        this.absent = new long[size];
++        this.mayRun = new long[(size + 63) >> 6];
++        final Set<BehaviorControl<? super E>> distinct = Collections.newSetFromMap(new IdentityHashMap<>());
++        distinct.addAll(behaviors);
++        final boolean askAll = distinct.size() != size; // one that is there twice runs in both places
++        for (int i = 0; i < size; i++) {
++            final BehaviorControl<? super E> behavior = this.behaviors[i];
++            if (askAll || !isOfServer(behavior) || behavior.getStatus() == Behavior.Status.RUNNING) {
++                this.setMayRun(i);
++            }
++            if (isOfServer(behavior)) {
++                final StartConditions conditions = new StartConditions();
++                behavior.addStartConditions(conditions);
++                for (final MemoryModuleType<?> memory : conditions.present) {
++                    this.present[i] |= brain.memoryBit(memory);
++                }
++                for (final MemoryModuleType<?> memory : conditions.absent) {
++                    this.absent[i] |= brain.memoryBit(memory);
++                }
++            }
++        }
++        this.askAll = askAll;
++    }
++
++    private final boolean askAll;
++
++    /** A class of a plugin may override what the server does not. */
++    private static boolean isOfServer(final BehaviorControl<?> behavior) {
++        return behavior.getClass().getClassLoader() == BrainBehaviors.class.getClassLoader();
++    }
++
++    void setMayRun(final int index) {
++        this.mayRun[index >> 6] |= 1L << index;
++    }
++
++    /** Those that run, in order. */
++    List<BehaviorControl<? super E>> running() {
++        List<BehaviorControl<? super E>> running = List.of();
++        for (int word = 0; word < this.mayRun.length; word++) {
++            for (long bits = this.mayRun[word]; bits != 0L; bits &= bits - 1L) {
++                final int index = (word << 6) + Long.numberOfTrailingZeros(bits);
++                final BehaviorControl<? super E> behavior = this.behaviors[index];
++                if (behavior.getStatus() == Behavior.Status.RUNNING) {
++                    if (running.isEmpty()) {
++                        running = new ArrayList<>();
++                    }
++                    running.add(behavior);
++                } else if (!this.askAll && isOfServer(behavior)) {
++                    this.mayRun[word] &= ~(1L << index);
++                }
++            }
++        }
++        return running;
++    }
++}
+diff --git a/net/minecraft/world/entity/ai/behavior/Behavior.java b/net/minecraft/world/entity/ai/behavior/Behavior.java
+index f78464bcbf82fdc7cbf43c2ee586586b2cdfa552..2a0b33e2e0baf3b496241289877d004868cf0430 100644
+--- a/net/minecraft/world/entity/ai/behavior/Behavior.java
++++ b/net/minecraft/world/entity/ai/behavior/Behavior.java
+@@ -49,6 +49,13 @@ public abstract class Behavior<E extends LivingEntity> implements BehaviorContro
+         return this.entryCondition.keySet();
+     }
+ 
++    // Flat brain start
++    @Override
++    public final void addStartConditions(final StartConditions conditions) {
++        this.entryCondition.forEach(conditions::add);
++    }
++    // Flat brain end
++
+     @Override
+     public final boolean tryStart(final ServerLevel level, final E body, final long timestamp) {
+         // Paper start - configurable behavior tick rate and timings
+diff --git a/net/minecraft/world/entity/ai/behavior/BehaviorControl.java b/net/minecraft/world/entity/ai/behavior/BehaviorControl.java
+index e8d41e9ec02de957f6b745582c239048e079580a..7a92d24e133f49755c15ef5a72549b2527c959e9 100644
+--- a/net/minecraft/world/entity/ai/behavior/BehaviorControl.java
++++ b/net/minecraft/world/entity/ai/behavior/BehaviorControl.java
+@@ -10,6 +10,12 @@ public interface BehaviorControl<E extends LivingEntity> {
+ 
+     Set<MemoryModuleType<?>> getRequiredMemories();
+ 
++    // Flat brain start
++    /** Adds memories without which {@link #tryStart} has no effect. It does not have to name all of them. */
++    default void addStartConditions(final StartConditions conditions) {
++    }
++    // Flat brain end
++
+     boolean tryStart(ServerLevel level, E body, long timestamp);
+ 
+     void tickOrStop(ServerLevel level, E body, long timestamp);
+diff --git a/net/minecraft/world/entity/ai/behavior/GateBehavior.java b/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+index 3adfb334068d3722329f91011c41d5e59b1956c9..5abf4ad1118d3bdf32ae0d523108c4b682eaaf3a 100644
+--- a/net/minecraft/world/entity/ai/behavior/GateBehavior.java
++++ b/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+@@ -64,6 +64,13 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+         return true;
+     }
+ 
++    // Flat brain start
++    @Override
++    public final void addStartConditions(final StartConditions conditions) {
++        this.entryCondition.forEach(conditions::add);
++    }
++    // Flat brain end
++
+     @Override
+     public final boolean tryStart(final ServerLevel level, final E body, final long timestamp) {
+         if (this.hasRequiredMemories(body)) {
+diff --git a/net/minecraft/world/entity/ai/behavior/StartConditions.java b/net/minecraft/world/entity/ai/behavior/StartConditions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ce14fe4c57d031478f90a3427f1b5448df5aab4
+--- /dev/null
++++ b/net/minecraft/world/entity/ai/behavior/StartConditions.java
+@@ -0,0 +1,24 @@
++package net.minecraft.world.entity.ai.behavior;
++
++import java.util.ArrayList;
++import java.util.List;
++import net.minecraft.world.entity.ai.memory.MemoryModuleType;
++import net.minecraft.world.entity.ai.memory.MemoryStatus;
++
++/**
++ * Memories that must be present or absent for {@link BehaviorControl#tryStart} to do anything at all: if one is not as it has to be, tryStart returns
++ * false and has no effect, not even a draw from a random source.
++ */
++public final class StartConditions {
++
++    public final List<MemoryModuleType<?>> present = new ArrayList<>();
++    public final List<MemoryModuleType<?>> absent = new ArrayList<>();
++
++    public void add(final MemoryModuleType<?> memory, final MemoryStatus status) {
++        if (status == MemoryStatus.VALUE_PRESENT) {
++            this.present.add(memory);
++        } else if (status == MemoryStatus.VALUE_ABSENT) {
++            this.absent.add(memory);
++        }
++    }
++}
+diff --git a/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java b/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+index b3f11434b1ce5a6b74c9f47b300f811c6bb55655..4b2ed0ac8db413626368c143e6efce417779976b 100644
+--- a/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
++++ b/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+@@ -46,6 +46,13 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                 return trigger != null && trigger.trigger(level, body, timestamp);
+             }
+ 
++            // Flat brain start
++            @Override
++            public void addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                resolvedBuilder.addStartConditions(conditions);
++            }
++            // Flat brain end
++
+             @Override
+             public Set<MemoryModuleType<?>> getRequiredMemories() {
+                 return resolvedBuilder.memories();
+@@ -71,6 +78,13 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                 return wrapped.trigger(level, body, timestamp);
+             }
+ 
++            // Flat brain start
++            @Override
++            public void addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                wrapped.addStartConditions(conditions);
++            }
++            // Flat brain end
++
+             @Override
+             public Set<MemoryModuleType<?>> getRequiredMemories() {
+                 Set<MemoryModuleType<?>> memories = new HashSet<>();
+@@ -122,6 +136,13 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+ 
+         private Constant(final A a, final Supplier<String> debugString) {
+             super(new BehaviorBuilder.TriggerWithResult<E, A>() {
++                // Flat brain start
++                @Override
++                public boolean addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                    return true;
++                }
++                // Flat brain end
++
+                 @Override
+                 public A tryTrigger(final ServerLevel level, final E body, final long timestamp) {
+                     return a;
+@@ -196,6 +217,15 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                         return (R)(rf == null ? null : rf.apply(ra));
+                     }
+ 
++                    // Flat brain start
++                    @Override
++                    public boolean addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                        // in the order of tryTrigger
++                        final boolean ignored = aTrigger.addStartConditions(conditions) && fTrigger.addStartConditions(conditions);
++                        return false;
++                    }
++                    // Flat brain end
++
+                     @Override
+                     public Set<MemoryModuleType<?>> memories() {
+                         Set<MemoryModuleType<?>> memories = new HashSet<>();
+@@ -227,6 +257,14 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                     return (R)(t == null ? null : func.apply(t));
+                 }
+ 
++                // Flat brain start
++                @Override
++                public boolean addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                    tTrigger.addStartConditions(conditions);
++                    return false;
++                }
++                // Flat brain end
++
+                 @Override
+                 public Set<MemoryModuleType<?>> memories() {
+                     return tTrigger.memories();
+@@ -268,6 +306,15 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                     return fr == null ? null : fr.apply(ra, rb);
+                 }
+ 
++                // Flat brain start
++                @Override
++                public boolean addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                    // in the order of tryTrigger
++                    final boolean ignored = aTrigger.addStartConditions(conditions) && bTrigger.addStartConditions(conditions) && fTrigger.addStartConditions(conditions);
++                    return false;
++                }
++                // Flat brain end
++
+                 @Override
+                 public Set<MemoryModuleType<?>> memories() {
+                     Set<MemoryModuleType<?>> memories = new HashSet<>();
+@@ -322,6 +369,15 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                     return rf == null ? null : rf.apply(r1, r2, r3);
+                 }
+ 
++                // Flat brain start
++                @Override
++                public boolean addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                    // in the order of tryTrigger
++                    final boolean ignored = t1Trigger.addStartConditions(conditions) && t2Trigger.addStartConditions(conditions) && t3Trigger.addStartConditions(conditions) && fTrigger.addStartConditions(conditions);
++                    return false;
++                }
++                // Flat brain end
++
+                 @Override
+                 public Set<MemoryModuleType<?>> memories() {
+                     Set<MemoryModuleType<?>> memories = new HashSet<>();
+@@ -385,6 +441,15 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                         return rf == null ? null : rf.apply(r1, r2, r3, r4);
+                     }
+ 
++                    // Flat brain start
++                    @Override
++                    public boolean addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                        // in the order of tryTrigger
++                        final boolean ignored = t1Trigger.addStartConditions(conditions) && t2Trigger.addStartConditions(conditions) && t3Trigger.addStartConditions(conditions) && t4Trigger.addStartConditions(conditions) && fTrigger.addStartConditions(conditions);
++                        return false;
++                    }
++                    // Flat brain end
++
+                     @Override
+                     public Set<MemoryModuleType<?>> memories() {
+                         Set<MemoryModuleType<?>> memories = new HashSet<>();
+@@ -434,6 +499,14 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                     return value == null ? null : condition.createAccessor(brain, value);
+                 }
+ 
++                // Flat brain start
++                @Override
++                public boolean addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                    conditions.add(condition.memory(), condition.condition());
++                    return true;
++                }
++                // Flat brain end
++
+                 @Override
+                 public Set<MemoryModuleType<?>> memories() {
+                     return Set.of(condition.memory());
+@@ -457,12 +530,29 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+ 
+         Set<MemoryModuleType<?>> memories();
+ 
++        // Flat brain start
++        /** Adds memories without which tryTrigger returns null and has no effect. False if it may have one, so that what is asked after it does not count. */
++        default boolean addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++            return false;
++        }
++        // Flat brain end
++
+         String debugString();
+     }
+ 
+     private static final class TriggerWrapper<E extends LivingEntity> extends BehaviorBuilder<E, Unit> {
+         private TriggerWrapper(final Trigger<? super E> dependentTrigger) {
+             super(new BehaviorBuilder.TriggerWithResult<E, Unit>() {
++                // Flat brain start
++                @Override
++                public boolean addStartConditions(final net.minecraft.world.entity.ai.behavior.StartConditions conditions) {
++                    if (dependentTrigger instanceof final OneShot<?> oneShot) {
++                        oneShot.addStartConditions(conditions);
++                    }
++                    return false;
++                }
++                // Flat brain end
++
+                 @Override
+                 public @Nullable Unit tryTrigger(final ServerLevel level, final E body, final long timestamp) {
+                     return dependentTrigger.trigger(level, body, timestamp) ? Unit.INSTANCE : null;
+diff --git a/net/minecraft/world/entity/ai/memory/MemorySlot.java b/net/minecraft/world/entity/ai/memory/MemorySlot.java
+index 88a89b4c72cc99dc89d3f3cc928b2dfda4125759..27ee185688c5e247ab6a7982d00b405f25052cfd 100644
+--- a/net/minecraft/world/entity/ai/memory/MemorySlot.java
++++ b/net/minecraft/world/entity/ai/memory/MemorySlot.java
+@@ -8,6 +8,29 @@ public class MemorySlot<T> {
+     private @Nullable T value;
+     private long timeToLive;
+ 
++    // Flat brain start - the brain has a bit for every memory that is present, and one for every memory that is present and expires. All changes of
++    // the two fields go through set and clear, except for counting down
++    private @Nullable Brain<?> brain;
++    private long bit;
++
++    public static <T> MemorySlot<T> create(final Brain<?> brain, final long bit) {
++        final MemorySlot<T> slot = create();
++        slot.brain = brain;
++        slot.bit = bit;
++        return slot;
++    }
++
++    public long bit() {
++        return this.bit;
++    }
++
++    private void changed() {
++        if (this.brain != null) {
++            this.brain.memoryChanged(this.bit, this.hasValue(), this.canExpire());
++        }
++    }
++    // Flat brain end
++
+     private MemorySlot(final @Nullable T value, final long timeToLive) {
+         this.value = value;
+         this.timeToLive = timeToLive;
+@@ -30,6 +53,7 @@ public class MemorySlot<T> {
+     public void set(final T value, final long timeToLive) {
+         this.value = value;
+         this.timeToLive = timeToLive;
++        this.changed(); // Flat brain
+     }
+ 
+     public void set(final T value) {
+@@ -39,6 +63,7 @@ public class MemorySlot<T> {
+     public void clear() {
+         this.value = null;
+         this.timeToLive = Long.MAX_VALUE;
++        this.changed(); // Flat brain
+     }
+ 
+     public boolean hasValue() {
