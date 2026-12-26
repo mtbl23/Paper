@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:35:45 -0500
+Subject: [PATCH] Mobs forget an entity that was teleported to another region
+
+A teleport to another region or dimension replaces the entity with a copy. A mob
+that remembered it keeps the old object, whose position is still close. The
+Bukkit handle of it is the copy, which belongs to another region, so the thread
+check throws, and an exception in the tick of an entity deletes that entity.
+
+A baby that follows an adult, an allay that goes to an item and a dolphin that
+swims with a player now treat an entity that is removed or that the region does
+not own as gone: they stop, and the next search finds another one.
+
+diff --git a/net/minecraft/world/entity/ai/behavior/BabyFollowAdult.java b/net/minecraft/world/entity/ai/behavior/BabyFollowAdult.java
+index 801ba5da1fa5fb8b2fc6e76053cf150c040f455a..cbda1f178e05517766a9d6751a1c9dc531da1fea 100644
+--- a/net/minecraft/world/entity/ai/behavior/BabyFollowAdult.java
++++ b/net/minecraft/world/entity/ai/behavior/BabyFollowAdult.java
+@@ -27,6 +27,12 @@ public class BabyFollowAdult {
+                             return false;
+                         } else {
+                             LivingEntity adult = i.get(nearestAdult);
++                            // Remembered entities start - a teleport leaves the old object here, and the handle of the event is the copy in the other region
++                            if (adult.isRemoved() || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(adult)) {
++                                nearestAdult.erase();
++                                return false;
++                            }
++                            // Remembered entities end
+                             if (body.closerThan(adult, followRange.maxInclusive() + 1) && !body.closerThan(adult, followRange.minInclusive())) {
+                                 // CraftBukkit start
+                                 org.bukkit.event.entity.EntityTargetLivingEntityEvent event = org.bukkit.craftbukkit.event.CraftEventFactory.callEntityTargetLivingEvent(body, adult, org.bukkit.event.entity.EntityTargetEvent.TargetReason.FOLLOW_LEADER);
+diff --git a/net/minecraft/world/entity/ai/behavior/GoToWantedItem.java b/net/minecraft/world/entity/ai/behavior/GoToWantedItem.java
+index aff2db230f992b1cd139de0997497322f0efc419..febc61de969c9f40c131b2dc6a4b08f9cd1faa55 100644
+--- a/net/minecraft/world/entity/ai/behavior/GoToWantedItem.java
++++ b/net/minecraft/world/entity/ai/behavior/GoToWantedItem.java
+@@ -32,6 +32,12 @@ public class GoToWantedItem {
+                         i,
+                         (lookTarget, walkTarget, wantedItem, cooldown) -> (level, body, timestamp) -> {
+                             ItemEntity item = i.get(wantedItem);
++                            // Remembered entities start - a teleport leaves the old object here, and the handle of the event is the copy in the other region
++                            if (body instanceof net.minecraft.world.entity.animal.allay.Allay && (item.isRemoved() || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(item))) {
++                                wantedItem.erase();
++                                return false;
++                            }
++                            // Remembered entities end
+                             if (i.tryGet(cooldown).isEmpty()
+                                 && predicate.test(body)
+                                 && item.closerThan(body, maxDistToWalk)
+diff --git a/net/minecraft/world/entity/animal/dolphin/Dolphin.java b/net/minecraft/world/entity/animal/dolphin/Dolphin.java
+index 13e38d0c9b28c2a8ba10ac146e0fd62494fb6ffb..f6636a74a132b9f82fc49ab9fa34774a1db7b996 100644
+--- a/net/minecraft/world/entity/animal/dolphin/Dolphin.java
++++ b/net/minecraft/world/entity/animal/dolphin/Dolphin.java
+@@ -496,6 +496,11 @@ public class Dolphin extends AgeableWaterCreature {
+ 
+         @Override
+         public boolean canContinueToUse() {
++            // Remembered entities start - the player can be in another region or dimension by now, effects can not be added to it there
++            if (this.player != null && (this.player.isRemoved() || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.player))) {
++                return false;
++            }
++            // Remembered entities end
+             return this.player != null && this.player.isSwimming() && this.dolphin.distanceToSqr(this.player) < 256.0;
+         }
+ 
