@@ -200,7 +200,7 @@ class CipherLanesTest {
         final List<ChannelPromise> promises = new ArrayList<>();
         final CompletableFuture<byte[]> received = new CompletableFuture<>();
         final Socket socket;
-        boolean encrypted, xor, closed, broken;
+        boolean encrypted, xor, closed, broken, removed;
 
         Player(final Random random) throws Exception {
             this.key = CipherLanesTest.bytes(random, 16);
@@ -604,15 +604,16 @@ class CipherLanesTest {
             case 3 -> {
                 if (player.encrypted && random.nextInt(4) == 0) {
                     player.encrypted = false; // before: listeners run in there, and what they write comes after what waits
+                    player.removed = true; // a second cipher would start a new stream
                     player.channel.pipeline().remove("encrypt");
-                    player.closed = true; // a second cipher would start a new stream
+                    player.closed = true;
                     player.packet(this.direct(bytes(random, 77)));
                     player.channel.flush();
                     player.channel.close();
                 }
             }
             case 4, 5, 6, 7 -> {
-                if (!player.encrypted && player.channel.isActive()) {
+                if (!player.encrypted && !player.removed && player.channel.isActive()) {
                     player.encrypt();
                 }
             }
