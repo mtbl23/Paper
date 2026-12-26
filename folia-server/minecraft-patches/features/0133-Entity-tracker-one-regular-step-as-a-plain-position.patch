@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:59:12 -0500
+Subject: [PATCH] Entity tracker: one regular step as a plain position
+
+Nearly every position of a player or mob is one step that took the update
+interval of its type. A client takes exactly that time for a position without
+steps, so the step list, its length and its time say nothing: 1 byte less in a
+relative move, 2 in a whole position.
+
+EXACT: the client's interpolation gets the same position, turn and time.
+
+-Dopt.plainStep.off=true sends the step. .check=true decodes both.
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index fbd1e513bbebdf8c27970bce04b3cb498e1313b6..e0c3b36a52c200e0e3a4deace4508641325c8a37 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -454,6 +454,28 @@ public class ServerEntity {
+     }
+     // push velocity end
+ 
++    // plain step start
++    private static final boolean PLAIN_STEP = !Boolean.getBoolean("opt.plainStep.off");
++    private static final boolean PLAIN_STEP_CHECK = Boolean.getBoolean("opt.plainStep.check");
++
++    /** One step that took as long as a client takes for a position without steps (SteppedInterpolationHandler): the same without the number and time of steps. */
++    private PositionPath plainStep(final PositionPath path) {
++        if (!PLAIN_STEP || !(path instanceof PositionPath.Stepped stepped) || stepped.steps().size() != 1
++            || stepped.steps().getFirst().tickOffset() != this.entity.getType().updateInterval()) {
++            return path;
++        }
++        final PositionPath plain = PositionPath.of(stepped.endPosition());
++        if (PLAIN_STEP_CHECK) {
++            io.papermc.paper.optcheck.OptCheck.count("plainStep");
++            final VecDelta before = this.positionCodec.tryEncode(path), after = this.positionCodec.tryEncode(plain);
++            if ((before == null) != (after == null) || before != null && !before.decode(this.positionCodec).endPosition().equals(after.decode(this.positionCodec).endPosition())) {
++                io.papermc.paper.optcheck.OptCheck.fail("plainStep", path + " of " + this.entity + ": " + before + " " + after);
++            }
++        }
++        return plain;
++    }
++    // plain step end
++
+     public void sendChanges() {
+         this.syncTick++; // parked sync
+         // Paper start - optimise collisions
+@@ -529,7 +551,7 @@ public class ServerEntity {
+                 this.handleMinecartPosRot(newMinecartBehavior, yRotn, xRotn, shouldSendRotation);
+             } else {
+                 this.teleportDelay++;
+-                PositionPath position = this.interpolationTracker.getPositionPath(currentPosition);
++                PositionPath position = this.plainStep(this.interpolationTracker.getPositionPath(currentPosition)); // plain step
+                 this.interpolationTracker.clear();
+                 MovementPacket<ClientGamePacketListener> packet;
+                 if (this.entity instanceof AbstractArrow) {
