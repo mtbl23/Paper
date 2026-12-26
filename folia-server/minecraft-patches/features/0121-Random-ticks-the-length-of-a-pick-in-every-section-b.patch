@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:27:49 -0500
+Subject: [PATCH] Random ticks: the length of a pick in every section beside
+ each other
+
+A chunk that is looked at for random ticks only loads the sections that are hit. The others are passed with their length from an array of the chunk, which a section clears when its number of ticking blocks changes. Same arithmetic, same random numbers.
+Switches: -Dopt.randomTickLengths.off=true, -Dopt.randomTickLengths.check=true.
+
+diff --git a/net/minecraft/world/level/chunk/RandomTickIndex.java b/net/minecraft/world/level/chunk/RandomTickIndex.java
+index 00d67204f21c586a3eb6c25647af1f47105e753b..862fa0f4f6111edc43076982445acc69adfe0d6d 100644
+--- a/net/minecraft/world/level/chunk/RandomTickIndex.java
++++ b/net/minecraft/world/level/chunk/RandomTickIndex.java
+@@ -135,6 +135,13 @@ public final class RandomTickIndex {
+         final LevelChunkSection[] sections = chunk.getSections();
+         // the next section is looked up after the previous one ticked, which may have changed the sections above it
+         for (int sectionIndex = tickSections.next(0); sectionIndex < sections.length; sectionIndex = tickSections.next(sectionIndex + 1)) {
++            // Random tick lengths start - the first look of the loop below: most sections are not hit
++            final double known = tickSections.knownLength(sectionIndex);
++            if (known != 0.0 && distance / known >= tickSpeed) {
++                distance -= tickSpeed * known;
++                continue;
++            }
++            // Random tick lengths end
+             final LevelChunkSection section = sections[sectionIndex];
+             if (!section.isRandomlyTickingBlocks()) {
+                 continue;
+@@ -148,6 +155,7 @@ public final class RandomTickIndex {
+                     break;
+                 }
+                 final double length = LENGTHS[tickingBlocks];
++                tickSections.setKnownLength(sectionIndex, length); // Random tick lengths
+                 final double misses = distance / length;
+                 if (misses >= picks) {
+                     distance -= picks * length;
+diff --git a/net/minecraft/world/level/chunk/RandomTickSections.java b/net/minecraft/world/level/chunk/RandomTickSections.java
+index 3c3f8d65de26a76c40028ece04a888a1e85ab6ce..c22b9399300207ba2a8546ec4f05ffed507b22a6 100644
+--- a/net/minecraft/world/level/chunk/RandomTickSections.java
++++ b/net/minecraft/world/level/chunk/RandomTickSections.java
+@@ -35,10 +35,35 @@ public final class RandomTickSections {
+     // Random tick skip: where the chunk is in the index of its region, to be told when the number of ticking blocks changes
+     private volatile @Nullable RandomTickIndex tickIndex;
+     private int slot;
++    // Random tick lengths: RandomTickIndex#length of every section, 0 if not known. Forgotten whenever the section reports a change or is replaced
++    private static final boolean LENGTHS = !Boolean.getBoolean("opt.randomTickLengths.off");
++    private static final boolean CHECK_LENGTHS = Boolean.getBoolean("opt.randomTickLengths.check");
++    private final double[] lengths;
++
++    /** The length of one pick in the section, or 0 if it has to be looked at. */
++    double knownLength(final int index) {
++        final double length = this.lengths[index];
++        if (CHECK_LENGTHS && length != 0.0) {
++            io.papermc.paper.optcheck.OptCheck.count("randomTickLengths");
++            final double expected = RandomTickIndex.length(this.sections[index].moonrise$getTickingBlockList().size());
++            if (length != expected || !this.sections[index].isRandomlyTickingBlocks()) {
++                io.papermc.paper.optcheck.OptCheck.fail("randomTickLengths", "section " + index + " has length " + length + " instead of " + expected);
++            }
++        }
++        return length;
++    }
++
++    /** Of a section that ticks. */
++    void setKnownLength(final int index, final double length) {
++        if (LENGTHS && !this.unusable) {
++            this.lengths[index] = length;
++        }
++    }
+ 
+     public RandomTickSections(final LevelChunkSection[] sections) {
+         this.sections = sections;
+         this.seen = new LevelChunkSection[sections.length];
++        this.lengths = new double[sections.length]; // Random tick lengths
+         this.unusable = sections.length > Long.SIZE;
+     }
+ 
+@@ -84,8 +109,10 @@ public final class RandomTickSections {
+ 
+         if (section.randomTickSections != null) {
+             section.randomTickSections.unusable = true;
++            java.util.Arrays.fill(section.randomTickSections.lengths, 0.0); // Random tick lengths
+             section.randomTickSections.countChanged();
+             this.unusable = true;
++            java.util.Arrays.fill(this.lengths, 0.0); // Random tick lengths
+             this.countChanged();
+             return;
+         }
+@@ -130,9 +157,18 @@ public final class RandomTickSections {
+     float length() {
+         double length = 0.0;
+         for (int i = this.next(0); i < this.sections.length; i = this.next(i + 1)) {
++            // Random tick lengths start
++            final double known = this.knownLength(i);
++            if (known != 0.0) {
++                length += known;
++                continue;
++            }
++            // Random tick lengths end
+             final LevelChunkSection section = this.sections[i];
+             if (section.isRandomlyTickingBlocks()) {
+-                length += RandomTickIndex.length(section.moonrise$getTickingBlockList().size());
++                final double sectionLength = RandomTickIndex.length(section.moonrise$getTickingBlockList().size());
++                this.setKnownLength(i, sectionLength); // Random tick lengths
++                length += sectionLength;
+             }
+         }
+         return this.unusable ? RandomTickIndex.UNKNOWN : (float)length;
+@@ -140,6 +176,7 @@ public final class RandomTickSections {
+ 
+     // Atomic, because sections that are edited off the main thread by plugins must not lose the bits of other sections
+     void update(final int index, final boolean ticking) {
++        this.lengths[index] = 0.0; // Random tick lengths
+         final long bit = 1L << index;
+         if (((this.mask & bit) != 0L) == ticking) {
+             return;

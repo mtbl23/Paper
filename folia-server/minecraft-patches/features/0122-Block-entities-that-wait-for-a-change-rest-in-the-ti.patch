@@ -1,0 +1,1165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:27:49 -0500
+Subject: [PATCH] Block entities that wait for a change rest in the ticker list
+
+A hopper that is locked or fails again and again, and a furnace without fuel or without ingredient, rests: the loop reads one byte for it until something it depends on changes. It keeps its place in the list, so the order of ticks is the same. BlockEntityRest lists what wakes it up, BlockEntityTickerList what wakes all.
+Switches: -Dopt.restingTickers.off=true restores the old list and loop, -Dopt.restingTickers.check=true ticks everything that rests and fails if that did something.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index 1df4ef81ec3bcb969eff9589fb69aadc112dc372..96539575d91808ac6e371216462a84a8824efc74 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -56,7 +56,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+         this.world = world;
+         this.worldCallback = worldCallback;
+         this.presence = EntityPresence.ENABLED && world instanceof net.minecraft.server.level.ServerLevel
+-            ? new EntityPresence(WorldUtil.getMinSection(world), WorldUtil.getMaxSection(world)) : null; // Entity presence
++            ? new EntityPresence(world, WorldUtil.getMinSection(world), WorldUtil.getMaxSection(world)) : null; // Entity presence
+     }
+ 
+     // Entity presence start
+@@ -73,6 +73,31 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+     }
+     // Entity presence end
+ 
++    /**
++     * Resting tickers: whether no entity of the class is in a chunk that a search in the box looks at. Unlike {@link #isNoneIn} not mistaken about a
++     * chunk that shares its counter with one far away.
++     */
++    public final boolean isNoneInChunksAround(final Class<? extends Entity> type, final AABB box) {
++        if (this.isNoneIn(type, box)) {
++            return true;
++        }
++        final int minX = (net.minecraft.util.Mth.floor(box.minX) - 2) >> 4;
++        final int minZ = (net.minecraft.util.Mth.floor(box.minZ) - 2) >> 4;
++        final int maxX = (net.minecraft.util.Mth.floor(box.maxX) + 2) >> 4;
++        final int maxZ = (net.minecraft.util.Mth.floor(box.maxZ) + 2) >> 4;
++        final AABB chunks = new AABB((minX << 4) - 1, -1.0E6, (minZ << 4) - 1, (maxX << 4) + 17, 1.0E6, (maxZ << 4) + 17);
++        return this.presence != null && this.world.getEntitiesOfClass(type, chunks, entity -> {
++            final int x = entity.moonrise$getSectionX();
++            final int z = entity.moonrise$getSectionZ();
++            return x >= minX && x <= maxX && z >= minZ && z <= maxZ;
++        }).isEmpty();
++    }
++
++    /** Resting tickers: how many block entities rest until an item or a container entity comes to the chunk. Only after {@link #isNoneInChunksAround} said that there is none. */
++    public final void countWaiting(final int chunkX, final int chunkZ, final int change) {
++        this.presence.countWaiting(chunkX, chunkZ, change);
++    }
++
+     protected abstract Boolean blockTicketUpdates();
+ 
+     protected abstract void setBlockTicketUpdates(final Boolean value);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java
+index 087d3a542301e5b0085e2156dda13a5b6d636c54..01d1dcf396a9d005b5f7ef6ff59a74b45a37763c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java
+@@ -164,7 +164,33 @@ public final class EntityPresence {
+     private final AtomicInteger[] byClassTotal = new AtomicInteger[SEARCHED.length];
+     private volatile boolean unusable; // a counter would not fit
+ 
+-    EntityPresence(final int minSection, final int maxSection) {
++    // Resting tickers start - block entities that wait for an item or a container entity in a chunk. Like the other tables: chunks 128 apart share a
++    // counter, which only leads to a look for block entities that are not there
++    private final Level level;
++    private final short[] waiting = new short[SIZE * SIZE];
++
++    void countWaiting(final int chunkX, final int chunkZ, final int change) {
++        COUNTS.getAndAdd(this.waiting, (chunkZ & MASK) << SIZE_SHIFT | chunkX & MASK, (short)change);
++    }
++
++    /** An entity comes to a chunk: called by the region that owns the chunk, so also those next to it. */
++    private void wakeWaiting(final Entity entity, final int chunkX, final int chunkZ) {
++        if (get(this.waiting, (chunkZ & MASK) << SIZE_SHIFT | chunkX & MASK) == 0 || !(entity instanceof ItemEntity || entity instanceof net.minecraft.world.Container)) {
++            return;
++        }
++        for (int z = chunkZ - 1; z <= chunkZ + 1; z++) {
++            for (int x = chunkX - 1; x <= chunkX + 1; x++) {
++                final net.minecraft.world.level.chunk.LevelChunk chunk = this.level.getChunkIfLoaded(x, z);
++                if (chunk != null) {
++                    chunk.wakeBlockEntitiesForEntity(chunkX, chunkZ);
++                }
++            }
++        }
++    }
++    // Resting tickers end
++
++    EntityPresence(final Level level, final int minSection, final int maxSection) {
++        this.level = level; // Resting tickers
+         this.minSection = minSection;
+         this.maxSection = maxSection;
+         Arrays.setAll(this.byClassTotal, i -> new AtomicInteger());
+@@ -176,6 +202,7 @@ public final class EntityPresence {
+ 
+     void add(final Entity entity, final int chunkX, final int sectionY, final int chunkZ) {
+         this.count(entity, chunkX, sectionY, chunkZ, 1);
++        this.wakeWaiting(entity, chunkX, chunkZ); // Resting tickers
+     }
+ 
+     void remove(final Entity entity, final int chunkX, final int sectionY, final int chunkZ) {
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 9b52523643b436575a00a359ef53fa1d31445f18..307de48f748d827e919c246f196de6f842ff2781 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -112,6 +112,7 @@ public final class RegionizedWorldData {
+             from.fluidLevelTicks.merge(into.fluidLevelTicks, fromRedstoneTimeOffset);
+ 
+             // tile entity ticking
++            from.wakeBlockEntities(); // Resting tickers
+             for (final TickingBlockEntity tileEntityWrapped : from.pendingBlockEntityTickers) {
+                 into.pendingBlockEntityTickers.add(tileEntityWrapped);
+                 final BlockEntity tileEntity = tileEntityWrapped.getTileEntity();
+@@ -237,6 +238,7 @@ public final class RegionizedWorldData {
+             from.fluidLevelTicks.split(chunkToRegionShift, levelTicksFluidRegionData);
+ 
+             // tile entity ticking
++            from.wakeBlockEntities(); // Resting tickers
+             for (final TickingBlockEntity tileEntity : from.pendingBlockEntityTickers) {
+                 final BlockPos pos = tileEntity.getPos();
+                 final int chunkX = pos.getX() >> 4;
+@@ -376,7 +378,15 @@ public final class RegionizedWorldData {
+ 
+     // tile entity ticking
+     private final List<TickingBlockEntity> pendingBlockEntityTickers = new ArrayList<>();
+-    private final List<TickingBlockEntity> blockEntityTickers = new ArrayList<>();
++    private final List<TickingBlockEntity> blockEntityTickers = net.minecraft.world.level.block.entity.BlockEntityTickerList.ENABLED ? new net.minecraft.world.level.block.entity.BlockEntityTickerList(this) : new ArrayList<>(); // Resting tickers
++
++    // Resting tickers start
++    private void wakeBlockEntities() {
++        if (this.blockEntityTickers instanceof final net.minecraft.world.level.block.entity.BlockEntityTickerList list) {
++            list.wakeAll();
++        }
++    }
++    // Resting tickers end
+     private boolean tickingBlockEntities;
+ 
+     // time
+@@ -784,6 +794,7 @@ public final class RegionizedWorldData {
+     }
+ 
+     public void removeTickingChunk(final LevelChunk chunk) {
++        chunk.wakeBlockEntities(); // Resting tickers
+         this.tickingChunks.remove(chunk);
+         TickRegions.RegionStats.updateCurrentRegion();
+     }
+diff --git a/net/minecraft/world/item/ContentsWatch.java b/net/minecraft/world/item/ContentsWatch.java
+index 3aaa702606555f5b4ca7f6644fe834d1f68256b3..a5c1f174441321d0caa9ab3e1a6cebb40f7bed94 100644
+--- a/net/minecraft/world/item/ContentsWatch.java
++++ b/net/minecraft/world/item/ContentsWatch.java
+@@ -26,8 +26,51 @@ public final class ContentsWatch {
+     public void mark() {
+         if (!this.changed) {
+             this.changed = true;
++            // Resting tickers start
++            final net.minecraft.world.level.block.entity.BlockEntityRest[] waiting = this.waiting;
++            if (waiting != null) {
++                this.waiting = null;
++                for (final net.minecraft.world.level.block.entity.BlockEntityRest rest : waiting) {
++                    rest.wakeUp();
++                }
++            }
++            // Resting tickers end
++        }
++    }
++
++    // Resting tickers start - block entities that rest until the first change. Few, so a plain array
++    private net.minecraft.world.level.block.entity.BlockEntityRest @org.jspecify.annotations.Nullable [] waiting;
++
++    public void addWaiting(final net.minecraft.world.level.block.entity.BlockEntityRest rest) {
++        final net.minecraft.world.level.block.entity.BlockEntityRest[] waiting = this.waiting;
++        final int length = waiting == null ? 0 : waiting.length;
++        final net.minecraft.world.level.block.entity.BlockEntityRest[] added = new net.minecraft.world.level.block.entity.BlockEntityRest[length + 1];
++        if (length != 0) {
++            System.arraycopy(waiting, 0, added, 0, length);
++        }
++        added[length] = rest;
++        this.waiting = added;
++    }
++
++    public void removeWaiting(final net.minecraft.world.level.block.entity.BlockEntityRest rest) {
++        final net.minecraft.world.level.block.entity.BlockEntityRest[] waiting = this.waiting;
++        if (waiting == null) {
++            return;
++        }
++        for (int i = 0; i < waiting.length; i++) {
++            if (waiting[i] == rest) {
++                if (waiting.length == 1) {
++                    this.waiting = null;
++                    return;
++                }
++                final net.minecraft.world.level.block.entity.BlockEntityRest[] left = java.util.Arrays.copyOf(waiting, waiting.length - 1);
++                System.arraycopy(waiting, i + 1, left, i, left.length - i);
++                this.waiting = left;
++                return;
++            }
+         }
+     }
++    // Resting tickers end
+ 
+     public static ContentsWatch of(final NonNullList<ItemStack> stacks) {
+         final ContentsWatch current = stacks.watch;
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 06ff65eb4dc09bc7fb11c9a23c06a38a3358d973..859845a24286f9fbe474de03d13c0223c22cbaff 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1549,6 +1549,11 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         profiler.startTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.TILE_ENTITY_TICK); try { // Folia - profiler
+         // Paper - Fix MC-117075 use removeAll - remove iterator in favour of indexed for loop, ensuring compile error if something uses iter incorrectly
+         boolean tickBlockEntities = this.tickRateManager().runsNormally();
++        // Resting tickers start
++        if (blockEntityTickers instanceof final net.minecraft.world.level.block.entity.BlockEntityTickerList list) {
++            list.tick((net.minecraft.server.level.ServerLevel)this, tickBlockEntities);
++        } else {
++        // Resting tickers end
+ 
+         int tickedEntities = 0; // Paper - rewrite chunk system
+         // Paper start - Fix MC-117075 use removeAll
+@@ -1577,6 +1582,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         if (toRemove != null || !TickingBlockEntity.FAST_LOOP) { // Ticker loop
+             blockEntityTickers.removeAll(toRemove == null ? java.util.Set.of() : toRemove); // Paper - Fix MC-117075 use removeAll // Folia - regionised ticking
+         } // Ticker loop
++        } // Resting tickers
+         } finally { profiler.stopTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.TILE_ENTITY_TICK); } // Folia - profiler
+         regionizedWorldData.setTickingBlockEntities(false); // Folia - regionised ticking
+     }
+diff --git a/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java b/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
+index f72a3c3a0a7a012608a1748388dec651ca813da0..ba8ca25b36e277a57e3aad0a45526aa8db93b0cc 100644
+--- a/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
+@@ -89,6 +89,7 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+ 
+         @Override
+         public void set(final int dataId, final int value) {
++            AbstractFurnaceBlockEntity.this.wakeUp(); // Resting tickers
+             switch (dataId) {
+                 case 0:
+                     AbstractFurnaceBlockEntity.this.litTimeRemaining = value;
+@@ -151,6 +152,7 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+ 
+     @Override
+     public void setMaxStackSize(int size) {
++        this.onDisturbed(); // Resting tickers
+         this.maxStack = size;
+     }
+     // CraftBukkit end
+@@ -284,6 +286,15 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+         if (changed) {
+             setChanged(level, pos, state);
+         }
++
++        // Resting tickers start - not burning, nothing cooked, and without fuel or without ingredient: nothing happens until a stack changes
++        if (BlockEntityTickerList.ENABLED && !changed && !isLit && entity.cookingTimer == 0 && !(hasFuel && hasIngredient)) {
++            final BlockEntityRest rest = entity.makeRest();
++            if (rest.isDue() && rest.begin(level)) {
++                rest.waitForContents(net.minecraft.world.item.ContentsWatch.of(entity.items));
++            }
++        }
++        // Resting tickers end
+     }
+ 
+     private static void consumeFuel(final ServerLevel level, final BlockPos pos, final NonNullList<ItemStack> items, final ItemStack fuel) {
+@@ -417,6 +428,7 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+ 
+     @Override
+     protected void setItems(final NonNullList<ItemStack> items) {
++        this.onDisturbed(); // Resting tickers
+         this.items = items;
+     }
+ 
+diff --git a/net/minecraft/world/level/block/entity/BarrelBlockEntity.java b/net/minecraft/world/level/block/entity/BarrelBlockEntity.java
+index 5ddfc7c9df08e9abedcb0fbaa0f614a804ee4059..a44cb2eeda9211402bfd51e0062a829093198e6f 100644
+--- a/net/minecraft/world/level/block/entity/BarrelBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/BarrelBlockEntity.java
+@@ -54,6 +54,7 @@ public class BarrelBlockEntity extends RandomizableContainerBlockEntity {
+ 
+     @Override
+     public void setMaxStackSize(int size) {
++        this.onDisturbed(); // Resting tickers
+         this.maxStack = size;
+     }
+     // CraftBukkit end
+@@ -127,6 +128,7 @@ public class BarrelBlockEntity extends RandomizableContainerBlockEntity {
+ 
+     @Override
+     protected void setItems(final NonNullList<ItemStack> items) {
++        this.onDisturbed(); // Resting tickers
+         this.items = items;
+     }
+ 
+diff --git a/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java b/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
+index c2f8479eef826efca3ed2993973b2cfc2c51ed00..79c8376d9f56d7be4f13a3a22e4853440cdfda5a 100644
+--- a/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
+@@ -96,6 +96,17 @@ public abstract class BaseContainerBlockEntity extends BlockEntity implements Co
+ 
+     protected abstract void setItems(NonNullList<ItemStack> items);
+ 
++    // Resting tickers start - the hoppers around look at more than the stacks. Their memos ask for all of it, so marking the stacks changes nothing for them
++    @Override
++    protected void onDisturbed() {
++        super.onDisturbed();
++        final NonNullList<ItemStack> items = this.getItems();
++        if (items != null && items.watch != null) {
++            items.watch.mark();
++        }
++    }
++    // Resting tickers end
++
+     @Override
+     public boolean isEmpty() {
+         for (ItemStack itemStack : this.getItems()) {
+diff --git a/net/minecraft/world/level/block/entity/BlockEntity.java b/net/minecraft/world/level/block/entity/BlockEntity.java
+index 60f11c7e3e4d6a38fc8f7a75ecfad4aff3474e84..9ebd7a89d803e97e0e8c132353673926d8d80a3e 100644
+--- a/net/minecraft/world/level/block/entity/BlockEntity.java
++++ b/net/minecraft/world/level/block/entity/BlockEntity.java
+@@ -54,6 +54,37 @@ public abstract class BlockEntity implements DebugValueSource, TypedInstance<Blo
+     private DataComponentMap components = DataComponentMap.EMPTY;
+     public boolean real = true; // Paper - mark block entities that aren't actually in the level
+ 
++    // Resting tickers start
++    @Nullable BlockEntityRest rest; // made when it rests for the first time
++
++    /** Something changed that its tick may depend on, see {@link BlockEntityRest}. */
++    public final void wakeUp() {
++        if (this.rest != null) {
++            this.rest.wakeUp();
++        }
++    }
++
++    public final @Nullable BlockEntityRest getRest() {
++        return this.rest;
++    }
++
++    final BlockEntityRest makeRest() {
++        if (this.rest == null) {
++            this.rest = new BlockEntityRest(this);
++        }
++        return this.rest;
++    }
++
++    /** @param lastTick the redstone time of the last tick that it would have had */
++    protected void onWakeUp(final long lastTick) {
++    }
++
++    /** Something about it changed other than the stacks in it: called before the change. */
++    protected void onDisturbed() {
++        this.wakeUp();
++    }
++    // Resting tickers end
++
+     // Folia start - region ticking
+     public void updateTicks(final long fromTickOffset, final long fromRedstoneTimeOffset) {
+ 
+@@ -117,11 +148,13 @@ public abstract class BlockEntity implements DebugValueSource, TypedInstance<Blo
+     }
+ 
+     public final void loadWithComponents(final ValueInput input) {
++        this.onDisturbed(); // Resting tickers
+         this.loadAdditional(input);
+         this.components = input.read("components", DataComponentMap.CODEC).orElse(DataComponentMap.EMPTY);
+     }
+ 
+     public final void loadCustomOnly(final ValueInput input) {
++        this.onDisturbed(); // Resting tickers
+         this.loadAdditional(input);
+     }
+ 
+@@ -250,6 +283,7 @@ public abstract class BlockEntity implements DebugValueSource, TypedInstance<Blo
+     }
+ 
+     public void setRemoved() {
++        this.onDisturbed(); // Resting tickers
+         this.remove = true;
+     }
+ 
+@@ -293,6 +327,7 @@ public abstract class BlockEntity implements DebugValueSource, TypedInstance<Blo
+ 
+     @Deprecated
+     public void setBlockState(final BlockState blockState) {
++        this.onDisturbed(); // Resting tickers
+         this.validateBlockState(blockState);
+         this.blockState = blockState;
+     }
+diff --git a/net/minecraft/world/level/block/entity/BlockEntityRest.java b/net/minecraft/world/level/block/entity/BlockEntityRest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac785e382a398454d3b527fe85992594c76ee6cb
+--- /dev/null
++++ b/net/minecraft/world/level/block/entity/BlockEntityRest.java
+@@ -0,0 +1,165 @@
++package net.minecraft.world.level.block.entity;
++
++import io.papermc.paper.threadedregions.RegionizedWorldData;
++import net.minecraft.util.Mth;
++import net.minecraft.world.item.ContentsWatch;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.chunk.LevelChunk;
++import net.minecraft.world.phys.AABB;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * A block entity that rests in the {@link BlockEntityTickerList} of its region, and what it waits for. These wake it up:
++ * <ul>
++ * <li>itself: another block state, removed or unloaded, loaded from NBT, another item list, another ticker, a cooldown (hopper), container data
++ * set by a plugin (furnace)</li>
++ * <li>a change in one of the item lists it looks at ({@link ContentsWatch}); a container marks its list as well when it is removed or gets another
++ * block state, item list, stack size or loot table</li>
++ * <li>a block change next to it, if it looks at a block that is no container ({@link LevelChunk#setBlockState})</li>
++ * <li>an item or container entity that comes to a chunk in which it looks for some</li>
++ * <li>its chunk no longer ticks blocks</li>
++ * <li>its list: see there</li>
++ * </ul>
++ * Waking up is always allowed. It only means that the next tick is a normal one, in the same place of the loop as ever.
++ */
++public final class BlockEntityRest {
++
++    private static final int QUIET_TICKS = 8; // before it is worth to rest
++    private static final int BACK_OFF = 32; // when it could not
++
++    final BlockEntity blockEntity;
++    int slot;
++    private @Nullable BlockEntityTickerList list; // null while awake
++    private int quiet;
++
++    private @Nullable LevelChunk chunk;
++    private final @Nullable ContentsWatch[] watches = new ContentsWatch[5]; // a hopper with two double chests
++    private int watchCount;
++    private @Nullable LevelChunk blocksOfOwnChunk;
++    private @Nullable LevelChunk blocksOfFrontChunk;
++    private boolean entities;
++    private int minChunkX;
++    private int minChunkZ;
++    private int maxChunkX;
++    private int maxChunkZ;
++
++    BlockEntityRest(final BlockEntity blockEntity) {
++        this.blockEntity = blockEntity;
++    }
++
++    boolean isResting() {
++        return this.list != null;
++    }
++
++    /** Counts a tick that did nothing. True if there were enough of them. */
++    boolean isDue() {
++        return ++this.quiet >= QUIET_TICKS;
++    }
++
++    void backOff() {
++        this.quiet = -BACK_OFF;
++    }
++
++    /** The last thing in a tick. The caller adds what to wait for. */
++    boolean begin(final Level level) {
++        final RegionizedWorldData region = level.getCurrentWorldData();
++        final LevelChunk chunk = level.getChunkIfLoaded(this.blockEntity.getBlockPos());
++        if (this.list != null || region == null || chunk == null || !(region.getBlockEntityTickers() instanceof final BlockEntityTickerList list) || !list.rest(this)) {
++            return false;
++        }
++        this.list = list;
++        this.chunk = chunk;
++        chunk.restingBlockEntities++;
++        return true;
++    }
++
++    void waitForContents(final ContentsWatch watch) {
++        this.watches[this.watchCount++] = watch;
++        watch.addWaiting(this);
++    }
++
++    void waitForBlocks(final LevelChunk chunk, final boolean front) {
++        if (front) {
++            this.blocksOfFrontChunk = chunk;
++        } else {
++            this.blocksOfOwnChunk = chunk;
++        }
++        chunk.restingBlockNeighbours++;
++    }
++
++    void waitForEntities(final AABB box) {
++        // as far as EntityLookup searches for a box
++        final int minX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxZ = (Mth.floor(box.maxZ) + 2) >> 4;
++        if (this.entities) {
++            this.countEntityChunks(-1);
++            this.minChunkX = Math.min(this.minChunkX, minX);
++            this.minChunkZ = Math.min(this.minChunkZ, minZ);
++            this.maxChunkX = Math.max(this.maxChunkX, maxX);
++            this.maxChunkZ = Math.max(this.maxChunkZ, maxZ);
++        } else {
++            this.entities = true;
++            this.minChunkX = minX;
++            this.minChunkZ = minZ;
++            this.maxChunkX = maxX;
++            this.maxChunkZ = maxZ;
++        }
++        this.countEntityChunks(1);
++    }
++
++    private void countEntityChunks(final int change) {
++        for (int z = this.minChunkZ; z <= this.maxChunkZ; z++) {
++            for (int x = this.minChunkX; x <= this.maxChunkX; x++) {
++                this.chunk.getLevel().moonrise$getEntityLookup().countWaiting(x, z, change);
++            }
++        }
++    }
++
++    public boolean isWaitingForEntitiesIn(final int chunkX, final int chunkZ) {
++        return this.entities && chunkX >= this.minChunkX && chunkX <= this.maxChunkX && chunkZ >= this.minChunkZ && chunkZ <= this.maxChunkZ;
++    }
++
++    /** While it rests: when it would have ticked last. */
++    long lastTick() {
++        return this.list.lastTick(this.slot);
++    }
++
++    public void wakeUp() {
++        final BlockEntityTickerList list = this.list;
++        if (list != null && list.canWake()) {
++            this.end(false);
++        }
++    }
++
++    /** @param soon whether to rest again after the next tick if that does nothing */
++    void end(final boolean soon) {
++        final long lastTick = this.lastTick();
++        this.list.woken(this.slot);
++        this.list = null;
++        this.quiet = soon ? QUIET_TICKS : 0;
++
++        for (int i = 0; i < this.watchCount; i++) {
++            this.watches[i].removeWaiting(this);
++            this.watches[i] = null;
++        }
++        this.watchCount = 0;
++        if (this.blocksOfOwnChunk != null) {
++            this.blocksOfOwnChunk.restingBlockNeighbours--;
++            this.blocksOfOwnChunk = null;
++        }
++        if (this.blocksOfFrontChunk != null) {
++            this.blocksOfFrontChunk.restingBlockNeighbours--;
++            this.blocksOfFrontChunk = null;
++        }
++        if (this.entities) {
++            this.countEntityChunks(-1);
++            this.entities = false;
++        }
++        this.chunk.restingBlockEntities--;
++        this.chunk = null;
++
++        this.blockEntity.onWakeUp(lastTick);
++    }
++}
+diff --git a/net/minecraft/world/level/block/entity/BlockEntityTickerList.java b/net/minecraft/world/level/block/entity/BlockEntityTickerList.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4b4c6625a8db8e82f4027bcd02745256576f287
+--- /dev/null
++++ b/net/minecraft/world/level/block/entity/BlockEntityTickerList.java
+@@ -0,0 +1,259 @@
++package net.minecraft.world.level.block.entity;
++
++import io.papermc.paper.optcheck.OptCheck;
++import io.papermc.paper.threadedregions.RegionizedWorldData;
++import io.papermc.paper.threadedregions.TickRegionScheduler;
++import java.util.AbstractList;
++import java.util.Arrays;
++import java.util.RandomAccess;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.level.border.WorldBorder;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The block entity tickers of one region, with one byte beside each that says whether it rests. A block entity rests when every further tick would
++ * do nothing until something around it changes (a hopper that is locked or fails again and again, a furnace without fuel or ingredient). It keeps
++ * its place in the list, so the order of the ticks stays the same, but the loop reads only its byte.
++ * <p>
++ * See {@link BlockEntityRest} for what wakes a block entity up. The loop itself wakes all of them when something changes that all of them depend
++ * on: the world border, the hopper settings, or a plugin starting to listen to the hopper events. A thread that does not own the region can not
++ * touch the bytes; it asks for all to be woken at the next tick.
++ * <p>
++ * In case something changes a block or a container without any of the usual methods (plugins that write to chunk sections), every resting block
++ * entity still gets a normal tick once in {@link #SWEEP_INTERVAL} ticks.
++ * <p>
++ * Regions: before a merge or a split everything in the old lists is woken, so nothing of this is ever moved to another region.
++ */
++public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity> implements RandomAccess {
++
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.restingTickers.off") && TickingBlockEntity.FAST_LOOP;
++    static final boolean CHECK = Boolean.getBoolean("opt.restingTickers.check");
++    private static final int SWEEP_INTERVAL = 64;
++
++    private static final byte AWAKE = 0;
++    private static final byte RESTING = 1;
++    private static final byte REMOVED = 2; // only within a loop
++
++    private final RegionizedWorldData region;
++    private @Nullable TickingBlockEntity[] tickers = new TickingBlockEntity[16];
++    private byte[] states = new byte[16];
++    private int size;
++    private int resting;
++    private volatile boolean wakeAll; // asked for by another thread
++
++    private int current = -1; // the ticker that is ticking
++    private int done = Integer.MAX_VALUE; // all before this one had their turn in the loop that runs; all, if none runs
++    private long time; // redstone time of the last loop, or of the one that runs
++    private long timeBefore; // of the one before
++    private int sweep;
++
++    // what all resting block entities depend on
++    private long hopperConfig;
++    private boolean hopperListeners;
++    private double borderMinX;
++    private double borderMinZ;
++    private double borderMaxX;
++    private double borderMaxZ;
++
++    public BlockEntityTickerList(final RegionizedWorldData region) {
++        this.region = region;
++    }
++
++    // the list
++
++    @Override
++    public TickingBlockEntity get(final int index) {
++        return this.tickers[java.util.Objects.checkIndex(index, this.size)];
++    }
++
++    @Override
++    public int size() {
++        return this.size;
++    }
++
++    @Override
++    public boolean add(final TickingBlockEntity ticker) {
++        java.util.Objects.requireNonNull(ticker);
++        if (this.size == this.tickers.length) {
++            this.tickers = Arrays.copyOf(this.tickers, this.size * 2);
++            this.states = Arrays.copyOf(this.states, this.size * 2);
++        }
++        this.tickers[this.size] = ticker;
++        this.states[this.size++] = AWAKE;
++        this.modCount++;
++        return true;
++    }
++
++    // the server only adds at the end and removes in the loop; the rest is for others who get hold of the list
++
++    @Override
++    public void add(final int index, final TickingBlockEntity ticker) {
++        java.util.Objects.checkIndex(index, this.size + 1);
++        this.wakeAll();
++        this.add(ticker);
++        System.arraycopy(this.tickers, index, this.tickers, index + 1, this.size - 1 - index);
++        this.tickers[index] = ticker;
++    }
++
++    @Override
++    public TickingBlockEntity set(final int index, final TickingBlockEntity ticker) {
++        java.util.Objects.requireNonNull(ticker);
++        final TickingBlockEntity previous = this.get(index);
++        this.wakeAll();
++        this.tickers[index] = ticker;
++        return previous;
++    }
++
++    @Override
++    public TickingBlockEntity remove(final int index) {
++        final TickingBlockEntity previous = this.get(index);
++        this.wakeAll();
++        System.arraycopy(this.tickers, index + 1, this.tickers, index, this.size - 1 - index);
++        this.tickers[--this.size] = null;
++        this.modCount++;
++        return previous;
++    }
++
++    // resting
++
++    /** Called by the block entity that is ticking, as the last thing in its tick. False if it is not ticked by the loop of this list. */
++    boolean rest(final BlockEntityRest rest) {
++        if (this.current < 0 || this.region != TickRegionScheduler.getCurrentRegionizedWorldData()
++            || this.tickers[this.current].getTileEntity() != rest.blockEntity) {
++            return false;
++        }
++        rest.slot = this.current;
++        this.states[this.current] = RESTING;
++        this.resting++;
++        return true;
++    }
++
++    /** The redstone time of the last tick that the block entity had, or would have had if it did not rest. */
++    long lastTick(final int slot) {
++        return slot < this.done ? this.time : this.timeBefore;
++    }
++
++    boolean canWake() {
++        if (this.region == TickRegionScheduler.getCurrentRegionizedWorldData()) {
++            return true;
++        }
++        this.wakeAll = true;
++        return false;
++    }
++
++    void woken(final int slot) {
++        this.states[slot] = AWAKE;
++        this.resting--;
++    }
++
++    /** Only by the thread that owns the region, or that merges or splits it. */
++    public void wakeAll() {
++        this.wakeAll = false;
++        for (int i = 0; i < this.size && this.resting != 0; i++) {
++            if (this.states[i] == RESTING) {
++                this.tickers[i].getTileEntity().rest.end(false);
++            }
++        }
++    }
++
++    /** Whether something changed that all resting block entities depend on. */
++    private boolean isWorldChanged(final ServerLevel level) {
++        final WorldBorder border = level.getWorldBorder();
++        final double minX = border.getMinX();
++        final double minZ = border.getMinZ();
++        final double maxX = border.getMaxX();
++        final double maxZ = border.getMaxZ();
++        final long config = HopperMemo.config(level);
++        final boolean hopperListeners = HopperMemo.hasListeners(level); // a hopper with a memo does not start to rest while there are some
++        if (config == this.hopperConfig && hopperListeners == this.hopperListeners && minX == this.borderMinX && minZ == this.borderMinZ && maxX == this.borderMaxX && maxZ == this.borderMaxZ) {
++            return false;
++        }
++        this.hopperConfig = config;
++        this.hopperListeners = hopperListeners;
++        this.borderMinX = minX;
++        this.borderMinZ = minZ;
++        this.borderMaxX = maxX;
++        this.borderMaxZ = maxZ;
++        return true;
++    }
++
++    /** The loop of Level#tickBlockEntities. */
++    public void tick(final ServerLevel level, final boolean runsNormally) {
++        if (this.wakeAll || this.isWorldChanged(level)) {
++            this.wakeAll();
++        }
++
++        int removed = 0;
++        int ticked = 0;
++        final int sweep = this.sweep = (this.sweep + 1) & (SWEEP_INTERVAL - 1);
++        if (runsNormally) {
++            this.timeBefore = this.time;
++            this.time = level.getRedstoneGameTime();
++        }
++        try {
++            for (int i = 0; i < this.size; i++) {
++                if (runsNormally) {
++                    this.done = i;
++                }
++                boolean mustRest = false;
++                if (this.states[i] != AWAKE) {
++                    if (!runsNormally || !CHECK && (i & (SWEEP_INTERVAL - 1)) != sweep) {
++                        continue;
++                    }
++                    this.tickers[i].getTileEntity().rest.end(true); // to rest again right after this tick
++                    mustRest = CHECK;
++                }
++
++                final TickingBlockEntity ticker = this.tickers[i];
++                if (ticker.isRemoved()) {
++                    this.states[i] = REMOVED;
++                    removed++;
++                } else if (runsNormally && ticker.isInTickingChunk(level)) {
++                    this.current = i;
++                    ticker.tick();
++                    this.current = -1;
++                    if (mustRest) {
++                        OptCheck.count("restingTickers");
++                    }
++                    if (mustRest && this.states[i] != RESTING) {
++                        OptCheck.fail("restingTickers", ticker.getType() + " at " + ticker.getPos() + " rested, but its tick would have done something");
++                    }
++                    if ((++ticked & 7) == 0) {
++                        this.done = i + 1;
++                        level.moonrise$midTickTasks();
++                    }
++                }
++                if (mustRest && this.states[i] != RESTING) {
++                    OptCheck.fail("restingTickers", ticker.getType() + " at " + ticker.getPos() + " rested, but is removed or its chunk does not tick");
++                }
++            }
++        } finally {
++            this.current = -1;
++            this.done = Integer.MAX_VALUE;
++            if (removed != 0) {
++                this.compact();
++            }
++        }
++    }
++
++    private void compact() {
++        int to = 0;
++        for (int i = 0; i < this.size; i++) {
++            final byte state = this.states[i];
++            if (state == REMOVED) {
++                continue;
++            }
++            if (to != i) {
++                this.tickers[to] = this.tickers[i];
++                this.states[to] = state;
++                if (state == RESTING) {
++                    this.tickers[to].getTileEntity().rest.slot = to;
++                }
++            }
++            to++;
++        }
++        Arrays.fill(this.tickers, to, this.size, null);
++        this.size = to;
++        this.modCount++;
++    }
++}
+diff --git a/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java b/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java
+index bc59b6e738f28666f561118399c0a028ba6c95e6..b49b05d459b3359d4ee45a7115127b2e23b002d4 100644
+--- a/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java
+@@ -126,6 +126,7 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+ 
+     @Override
+     public void setMaxStackSize(int size) {
++        this.onDisturbed(); // Resting tickers
+         this.maxStack = size;
+     }
+     // CraftBukkit end
+@@ -152,6 +153,7 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+ 
+     @Override
+     protected void setItems(final NonNullList<ItemStack> items) {
++        this.onDisturbed(); // Resting tickers
+         this.items = items;
+     }
+ 
+diff --git a/net/minecraft/world/level/block/entity/ChestBlockEntity.java b/net/minecraft/world/level/block/entity/ChestBlockEntity.java
+index fcf53c938d985c14c775a84e48ed29291fc410b9..5c55ce89089e4ca6c2932b944bde8541db041f04 100644
+--- a/net/minecraft/world/level/block/entity/ChestBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/ChestBlockEntity.java
+@@ -99,6 +99,7 @@ public class ChestBlockEntity extends RandomizableContainerBlockEntity implement
+     }
+ 
+     public void setMaxStackSize(int size) {
++        this.onDisturbed(); // Resting tickers
+         this.maxStack = size;
+     }
+     // CraftBukkit end
+@@ -199,6 +200,7 @@ public class ChestBlockEntity extends RandomizableContainerBlockEntity implement
+ 
+     @Override
+     protected void setItems(final NonNullList<ItemStack> items) {
++        this.onDisturbed(); // Resting tickers
+         this.items = items;
+     }
+ 
+diff --git a/net/minecraft/world/level/block/entity/DispenserBlockEntity.java b/net/minecraft/world/level/block/entity/DispenserBlockEntity.java
+index 736f5fd76f4a86ab16740904b5c0823413d65cd2..8a1707300404590bf965a681d5813e50d8f7fb5c 100644
+--- a/net/minecraft/world/level/block/entity/DispenserBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/DispenserBlockEntity.java
+@@ -49,6 +49,7 @@ public class DispenserBlockEntity extends RandomizableContainerBlockEntity {
+ 
+     @Override
+     public void setMaxStackSize(int size) {
++        this.onDisturbed(); // Resting tickers
+         this.maxStack = size;
+     }
+     // CraftBukkit end
+@@ -134,6 +135,7 @@ public class DispenserBlockEntity extends RandomizableContainerBlockEntity {
+ 
+     @Override
+     protected void setItems(final NonNullList<ItemStack> items) {
++        this.onDisturbed(); // Resting tickers
+         this.items = items;
+     }
+ 
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index 88d722dfcd34c7fe9d0abf0d2c9a211c505e1c5e..44b866fa3383f059aff3cfae3e0c024723c506dc 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -69,6 +69,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+ 
+     public void setMaxStackSize(int size) {
++        this.onDisturbed(); // Resting tickers
+         this.maxStack = size;
+     }
+     // CraftBukkit end
+@@ -151,6 +152,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                 final int cooldown = memo.cooldown();
+                 memo.repeatSideEffects();
+                 entity.setCooldown(cooldown);
++                entity.tryToRest(level, memo); // Resting tickers
+                 return;
+             }
+             if (canRemember && !failsAgain) {
+@@ -170,8 +172,47 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                 entity.remember(level, memo, result);
+             }
+             // Hopper memo end
++            // Resting tickers start
++            if (failsAgain) {
++                entity.tryToRest(level, memo);
++            } else if (!state.getValue(HopperBlock.ENABLED)) {
++                entity.tryToRest(level, null);
++            }
++            // Resting tickers end
++        }
++    }
++
++    // Resting tickers start
++    /** At the end of a tick that did nothing. The memo says what the hopper saw; without one it is locked, which only its block state can change. */
++    private void tryToRest(final Level level, final @Nullable HopperMemo memo) {
++        if (!BlockEntityTickerList.ENABLED || this.cooldownTime != 0 || this.isRemoved()) {
++            return;
++        }
++        final BlockEntityRest rest = this.makeRest();
++        if (!rest.isDue()) {
++            return;
++        }
++        if (memo != null && !memo.canRest(level) || !rest.begin(level)) {
++            rest.backOff();
++            return;
+         }
++        if (memo != null) {
++            memo.waitForChange(level, rest);
++        }
++    }
++
++    @Override
++    protected void onWakeUp(final long lastTick) {
++        if (BlockEntityTickerList.CHECK && this.tickedGameTime != lastTick) { // the check ticks resting hoppers as well
++            io.papermc.paper.optcheck.OptCheck.fail("restingTickers", this.worldPosition + " ticked at " + this.tickedGameTime + ", not at " + lastTick);
++        }
++        this.tickedGameTime = lastTick;
++    }
++
++    private long lastTickedGameTime() {
++        return this.rest != null && this.rest.isResting() ? this.rest.lastTick() : this.tickedGameTime;
+     }
++    // Resting tickers end
+ 
+     // Hopper memo start
+     private static final int FAILURES_BEFORE_MEMO = 2; // one that fails now and then moves the next item is not worth it
+@@ -724,7 +765,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             if (success) {
+                 if (wasEmpty && container instanceof HopperBlockEntity hopperBlockEntity && !hopperBlockEntity.isOnCustomCooldown()) {
+                     int skipTickCount = 0;
+-                    if (from instanceof HopperBlockEntity fromHopper && hopperBlockEntity.tickedGameTime >= fromHopper.tickedGameTime) {
++                    if (from instanceof HopperBlockEntity fromHopper && hopperBlockEntity.lastTickedGameTime() >= fromHopper.lastTickedGameTime()) {
+                         skipTickCount = 1;
+                     }
+ 
+@@ -868,6 +909,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+ 
+     public void setCooldown(final int time) {
++        this.wakeUp(); // Resting tickers
+         this.cooldownTime = time;
+     }
+ 
+@@ -886,6 +928,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+ 
+     @Override
+     protected void setItems(final NonNullList<ItemStack> items) {
++        this.onDisturbed(); // Resting tickers
+         this.items = items;
+     }
+ 
+diff --git a/net/minecraft/world/level/block/entity/HopperMemo.java b/net/minecraft/world/level/block/entity/HopperMemo.java
+index 5a3756c0d4b4e2afe3b6ac86b572c80756c7441e..299ab2364dae3bcc9d825fbdb0dba8ccbbab1599 100644
+--- a/net/minecraft/world/level/block/entity/HopperMemo.java
++++ b/net/minecraft/world/level/block/entity/HopperMemo.java
+@@ -229,7 +229,7 @@ final class HopperMemo {
+         return !level.getEntitiesOfClass(ItemEntity.class, box, EntitySelector.ENTITY_STILL_ALIVE).isEmpty();
+     }
+ 
+-    private static boolean hasListeners(final Level level) {
++    static boolean hasListeners(final Level level) {
+         return !level.getCurrentWorldData().skipHopperEvents
+             || org.bukkit.event.inventory.HopperInventorySearchEvent.getHandlerList().getRegisteredListeners().length != 0
+             || io.papermc.paper.event.inventory.PrepareHopperTransferEvent.getHandlerList().getRegisteredListeners().length != 0;
+@@ -241,7 +241,7 @@ final class HopperMemo {
+     }
+ 
+     /** The settings that a failed try depends on; they can be reloaded. */
+-    private static long config(final Level level) {
++    static long config(final Level level) {
+         final io.papermc.paper.configuration.WorldConfiguration.Hopper paper = level.paperConfig().hopper;
+         return (long)level.spigotConfig.hopperTransfer << 32
+             | (level.spigotConfig.hopperCheck & 0xFFFFFFL) << 8
+@@ -250,6 +250,49 @@ final class HopperMemo {
+             | (level.spigotConfig.hopperAmount > 0 ? 4L : 0L); // with 0, nothing ever moves
+     }
+ 
++    // Resting tickers start
++    /** Whether everything that this memo depends on would wake up the hopper. */
++    boolean canRest(final Level level) {
++        if (!this.valid || (this.sources[0].takeableSlots | this.sources[1].takeableSlots) != 0) {
++            return false; // a failed try has an effect
++        }
++        final ca.spottedleaf.moonrise.patches.chunk_system.level.entity.EntityLookup entities = level.moonrise$getEntityLookup();
++        if (this.pulled && this.sourceCount == 0
++            && !(entities.isNoneInChunksAround((Class)Container.class, this.aboveBox) && (this.suckBox == null || entities.isNoneInChunksAround(ItemEntity.class, this.suckBox)))) {
++            return false;
++        }
++        return !this.pushed || this.targetCount != 0
++            || (this.frontBox == null || entities.isNoneInChunksAround((Class)Container.class, this.frontBox)) && level.getChunkIfLoaded(this.frontPos) != null;
++    }
++
++    void waitForChange(final Level level, final BlockEntityRest rest) {
++        rest.waitForContents(this.own.watch);
++        if (this.pulled) {
++            for (int i = 0; i < this.sourceCount; i++) {
++                rest.waitForContents(this.sources[i].watch);
++            }
++            if (this.sourceCount == 0) {
++                rest.waitForBlocks(this.chunk, false);
++                rest.waitForEntities(this.aboveBox);
++                if (this.suckBox != null) {
++                    rest.waitForEntities(this.suckBox);
++                }
++            }
++        }
++        if (this.pushed) {
++            for (int i = 0; i < this.targetCount; i++) {
++                rest.waitForContents(this.targets[i].watch);
++            }
++            if (this.targetCount == 0) {
++                rest.waitForBlocks(level.getChunkIfLoaded(this.frontPos), true);
++                if (this.frontBox != null) {
++                    rest.waitForEntities(this.frontBox);
++                }
++            }
++        }
++    }
++    // Resting tickers end
++
+     void check(final Level level, final HopperBlockEntity hopper, final boolean moved, final int cooldown) {
+         OptCheck.count("hopperMemo." + (this.pulled ? this.sourceCount != 0 ? "container-" : "nothing-" : "full-") + (this.pushed ? this.targetCount != 0 ? "container" : "nothing" : "empty"));
+         final boolean isUntouched = hasPhysicsListeners() || this.stillHolds(level, hopper); // a listener may change things during the try
+diff --git a/net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity.java b/net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity.java
+index faf981df98da55923e0ff3282b28082022c7753e..620b3085d0c4e6643a0f14b9743e7fd4c1d6c6e1 100644
+--- a/net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity.java
+@@ -32,6 +32,7 @@ public abstract class RandomizableContainerBlockEntity extends BaseContainerBloc
+ 
+     @Override
+     public void setLootTable(final @Nullable ResourceKey<LootTable> lootTable) {
++        this.onDisturbed(); // Resting tickers
+         this.lootTable = lootTable;
+     }
+ 
+@@ -99,6 +100,7 @@ public abstract class RandomizableContainerBlockEntity extends BaseContainerBloc
+         super.applyImplicitComponents(components);
+         SeededContainerLoot loot = components.get(DataComponents.CONTAINER_LOOT);
+         if (loot != null) {
++            this.onDisturbed(); // Resting tickers
+             this.lootTable = loot.lootTable();
+             this.lootTableSeed = loot.seed();
+         }
+diff --git a/net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.java b/net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.java
+index 0723a7bb0338c6fd3475f60a1e5938e813c31f98..b98bb73a53d3bf656636dd6a421a76d868697dbb 100644
+--- a/net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.java
+@@ -81,6 +81,7 @@ public class ShulkerBoxBlockEntity extends RandomizableContainerBlockEntity impl
+ 
+     @Override
+     public void setMaxStackSize(int size) {
++        this.onDisturbed(); // Resting tickers
+         this.maxStack = size;
+     }
+     // CraftBukkit end
+@@ -255,6 +256,7 @@ public class ShulkerBoxBlockEntity extends RandomizableContainerBlockEntity impl
+     }
+ 
+     public void loadFromTag(final ValueInput input) {
++        this.onDisturbed(); // Resting tickers
+         this.itemStacks = NonNullList.withSize(this.getContainerSize(), ItemStack.EMPTY);
+         if (!this.tryLoadLootTable(input)) {
+             ContainerHelper.loadAllItems(input, this.itemStacks);
+@@ -268,6 +270,7 @@ public class ShulkerBoxBlockEntity extends RandomizableContainerBlockEntity impl
+ 
+     @Override
+     protected void setItems(final NonNullList<ItemStack> items) {
++        this.onDisturbed(); // Resting tickers
+         this.itemStacks = items;
+     }
+ 
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 07e5502198299e115254d18ced99560df4251ace..ba48f30e2bfa34fc386462883f287d4afb74f82e 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -110,6 +110,43 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     boolean loadedTicketLevel;
+     // Paper end
+     public net.minecraft.server.level.SharedChunkPackets.@Nullable Entry sharedPacket; // shared chunk packets
++    // Resting tickers start - see BlockEntityRest; only used by the region that owns the chunk
++    public int restingBlockEntities; // in this chunk
++    public int restingBlockNeighbours; // here or next to this chunk, waiting for a block of this chunk to change
++
++    public void wakeBlockEntities() {
++        if (this.restingBlockEntities != 0) {
++            for (final BlockEntity blockEntity : this.blockEntities.values()) {
++                blockEntity.wakeUp();
++            }
++        }
++    }
++
++    public void wakeBlockEntitiesForEntity(final int chunkX, final int chunkZ) {
++        if (this.restingBlockEntities != 0) {
++            for (final BlockEntity blockEntity : this.blockEntities.values()) {
++                final net.minecraft.world.level.block.entity.BlockEntityRest rest = blockEntity.getRest();
++                if (rest != null && rest.isWaitingForEntitiesIn(chunkX, chunkZ)) {
++                    rest.wakeUp();
++                }
++            }
++        }
++    }
++
++    private void wakeBlockEntitiesNextTo(final BlockPos pos) {
++        for (final net.minecraft.core.Direction direction : net.minecraft.core.Direction.values()) {
++            final BlockPos next = pos.relative(direction);
++            final boolean isHere = next.getX() >> 4 == this.chunkPos.x() && next.getZ() >> 4 == this.chunkPos.z();
++            final LevelChunk chunk = isHere ? this : this.level.getChunkIfLoaded(next.getX() >> 4, next.getZ() >> 4);
++            if (chunk != null && chunk.restingBlockEntities != 0) {
++                final BlockEntity blockEntity = chunk.blockEntities.get(next);
++                if (blockEntity != null) {
++                    blockEntity.wakeUp();
++                }
++            }
++        }
++    }
++    // Resting tickers end
+     // Paper start - rewrite chunk system
+     private boolean postProcessingDone;
+     private ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder chunkAndHolder;
+@@ -447,6 +484,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         if (oldState == state) {
+             return null;
+         }
++        // Resting tickers start
++        if (this.restingBlockNeighbours != 0) {
++            this.wakeBlockEntitiesNextTo(pos);
++        }
++        // Resting tickers end
+ 
+         Block newBlock = state.getBlock();
+         this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).update(localX, y, localZ, state);
+@@ -1130,6 +1172,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+ 
+         private void rebind(final TickingBlockEntity ticker) {
++            // Resting tickers start
++            final BlockEntity blockEntity = this.ticker.getTileEntity();
++            if (blockEntity != null) {
++                blockEntity.wakeUp();
++            }
++            // Resting tickers end
+             this.ticker = ticker;
+         }
+ 
