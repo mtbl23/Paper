@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:59:11 -0500
+Subject: [PATCH] Entity tracker: the whole position only to the new viewer
+
+When a player starts to see an entity, everybody who sees it is sent its whole
+position (about 40 bytes) instead of a step (15) or nothing. Paper added this so
+that the new client is in step with the server. The others are already. Now they
+get what they would get without the new viewer, in the same tick as before, and
+the new viewer alone gets the whole position. It is the position that the others
+have after this update, so that the next step means the same to all, and it takes
+the ticks that have passed, as before: a client plays positions one after the other,
+so one that takes longer would delay all that follow.
+
+Entities that need whole positions anyway (minecarts, items at a wall, after
+riding, take-off and landing) send them to everybody as before.
+
+SAME LOOK: the others get the same precision as from all other updates of the
+entity: a step is in units of 1/4096 block and an angle in units of 1/256 turn, and
+a way under 0.003 blocks waits for the next larger one or for the update of every
+60th tick.
+
+-Dopt.newViewerSync.off=true sends it to everybody. .check=true follows the base
+and ground flag of every client through all packets and compares after each
+update.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 68f3608f4f5d04b24ea36a6bd72f91dc95984dc3..caaa03f3cb35f52e085cfaa3a5de631a6c3e6fb3 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1677,7 +1677,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                         ChunkMap.this.level.debugSynchronizers().startTrackingEntity(player, this.entity);
+                         }
+                         // Paper end - entity tracking events
+-                        this.serverEntity.onPlayerAdd(); // Paper - fix desync when a player is added to the tracker
++                        this.serverEntity.onPlayerAdd(player); // Paper - fix desync when a player is added to the tracker
+                     }
+                 } else {
+                     this.removePlayer(player);
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 9fb7f9b4110f69f787f5acc576d987181f859817..fbd1e513bbebdf8c27970bce04b3cb498e1313b6 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -110,11 +110,100 @@ public class ServerEntity {
+ 
+     // Paper start - fix desync when a player is added to the tracker
+     private boolean forceStateResync;
+-    public void onPlayerAdd() {
++    public void onPlayerAdd(final ServerPlayer player) { // new viewer sync
+         this.forceStateResync = true;
++        // new viewer sync start
++        if (NEW_VIEWER_SYNC) {
++            if (this.newViewers == null) {
++                this.newViewers = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(2);
++            }
++            this.newViewers.add(player);
++        }
++        final CheckedBase known = NEW_VIEWER_SYNC_CHECK ? this.checkedBases.get(player.connection) : null;
++        if (known != null) {
++            known.onGround = false; // the packet that adds an entity does not tell
++            known.synced = false;
++        }
++        // new viewer sync end
+     }
+     // Paper end - fix desync when a player is added to the tracker
+ 
++    // new viewer sync start
++    private static final boolean NEW_VIEWER_SYNC = !Boolean.getBoolean("opt.newViewerSync.off");
++    private static final boolean NEW_VIEWER_SYNC_CHECK = Boolean.getBoolean("opt.newViewerSync.check");
++    private java.util.@Nullable Set<ServerPlayer> newViewers; // those who the next update sends the whole position, whatever the others get
++
++    /**
++     * The others have the entity already, so they get what they would have got without the new viewers. The new ones get the whole position. It has to be the
++     * same base for the next steps as here: the current position if the others are sent a position now, else the one that everybody was sent last.
++     */
++    private void sendWithNewViewers(final @Nullable MovementPacket<ClientGamePacketListener> packet, final PositionPath position) {
++        final java.util.Set<ServerPlayer> added = this.newViewers;
++        if (packet != null) {
++            this.synchronizer.sendToTrackingPlayersFiltered(packet, player -> !added.contains(player));
++            if (NEW_VIEWER_SYNC_CHECK) this.noteMove(packet, player -> !added.contains(player));
++        }
++        final ClientboundEntityPositionSyncPacket sync = ClientboundEntityPositionSyncPacket.of(
++            this.entity, packet != null && packet.hasPosition() ? position : this.standingFor(position)
++        );
++        this.synchronizer.sendToTrackingPlayersFiltered(sync, added::contains);
++        if (NEW_VIEWER_SYNC_CHECK) this.noteMove(sync, added::contains);
++    }
++
++    /** The last sent position, for as many ticks as this path took. A client plays one position after the other, so a longer time would delay all that follow. */
++    private PositionPath standingFor(final PositionPath path) {
++        final Vec3 base = this.positionCodec.getBase();
++        if (!(path instanceof PositionPath.Stepped stepped)) {
++            return PositionPath.of(base); // the update interval of the type
++        }
++        int ticks = 0;
++        for (final net.minecraft.world.entity.PositionStep step : stepped.steps()) {
++            ticks += step.tickOffset();
++        }
++        return PositionPath.stepped(List.of(new net.minecraft.world.entity.PositionStep(base, ticks)));
++    }
++
++    // only for the check: the base for the next steps and the ground flag that each client has
++    private static final class CheckedBase {
++        private final VecDeltaCodec codec = new VecDeltaCodec();
++        private boolean onGround;
++        private boolean synced; // was sent a whole position
++    }
++
++    private final java.util.Map<Object, CheckedBase> checkedBases = NEW_VIEWER_SYNC_CHECK ? new java.util.WeakHashMap<>() : java.util.Map.of();
++
++    private void noteMove(final MovementPacket<ClientGamePacketListener> packet, final Predicate<ServerPlayer> to) {
++        for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
++            final CheckedBase known = this.checkedBases.get(connection);
++            if (known == null || !to.test(connection.getPlayer())) {
++                continue;
++            }
++            if (packet instanceof ClientboundEntityPositionSyncPacket sync) {
++                known.codec.setBase(sync.position().endPosition());
++                known.onGround = sync.onGround();
++                known.synced = true;
++            } else if (packet instanceof ClientboundMoveEntityPacket move) {
++                if (move.hasPosition()) {
++                    known.codec.setBase(move.getPositionDelta().decode(known.codec).endPosition());
++                }
++                known.onGround = move.isOnGround();
++            }
++        }
++    }
++
++    private void checkBases() {
++        final Vec3 base = this.positionCodec.getBase();
++        for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
++            final CheckedBase known = this.checkedBases.get(connection);
++            io.papermc.paper.optcheck.OptCheck.count(known == null ? "newViewerSync viewer without the entity" : "newViewerSync"); // a plugin cancelled PlayerTrackEntityEvent
++            if (known != null && (known.codec.encodeX(base) != 0L || known.codec.encodeY(base) != 0L || known.codec.encodeZ(base) != 0L || !known.synced || known.onGround != this.wasOnGround)) {
++                io.papermc.paper.optcheck.OptCheck.fail("newViewerSync", connection.getPlayer() + " has " + known.codec.getBase() + " on ground " + known.onGround + " synced " + known.synced
++                    + " instead of " + base + " on ground " + this.wasOnGround + " of " + this.entity);
++            }
++        }
++    }
++    // new viewer sync end
++
+     // parked sync start
+     private static final boolean PARKED_SYNC = !Boolean.getBoolean("opt.parkedSync.off");
+     private static final boolean PARKED_SYNC_CHECK = Boolean.getBoolean("opt.parkedSync.check");
+@@ -453,7 +542,8 @@ public class ServerEntity {
+                     double dz = currentPosition.z - base.z;
+                     boolean positionChanged = (dx * dx + dy * dy + dz * dz) >= 7.62939453125E-6D;
+                     // Paper end - reduce allocation of Vec3 here
+-                    boolean shouldSendPosition = positionChanged || this.tickCount % 60 == 0;
++                    boolean shouldSendPosition = positionChanged || this.tickCount % 60 == 0
++                        || NEW_VIEWER_SYNC && this.newViewers != null && shouldSendRotation && position instanceof PositionPath.Stepped; // new viewer sync - a turn alone takes a client the whole update interval
+                     packet = this.createMovePacket(position, yRotn, xRotn, shouldSendPosition, shouldSendRotation);
+                 }
+ 
+@@ -486,7 +576,22 @@ public class ServerEntity {
+                     if (PUSH_VELOCITY) this.sendOtherMovements(movement); // push velocity
+                 }
+ 
++                // new viewer sync start
++                if (NEW_VIEWER_SYNC && this.newViewers != null && !(packet instanceof ClientboundEntityPositionSyncPacket)) {
++                    this.sendWithNewViewers(packet, position);
++                    this.sendDirtyEntityData();
++                    if (packet != null && packet.hasPosition()) {
++                        this.positionCodec.setBase(currentPosition);
++                    }
++
++                    if (packet != null && packet.hasRotation()) {
++                        this.lastSentYRot = yRotn;
++                        this.lastSentXRot = xRotn;
++                    }
++                } else
++                // new viewer sync end
+                 if (packet != null) {
++                    if (NEW_VIEWER_SYNC_CHECK && !(this.entity instanceof AbstractMinecart)) this.noteMove(packet, player -> true); // new viewer sync
+                     // parked sync start
+                     final boolean repeated = PARKED_SYNC && this.isRepeatedSync(packet);
+                     if (PARKED_SYNC_CHECK) this.checkSync(packet, repeated);
+@@ -507,6 +612,7 @@ public class ServerEntity {
+                 }
+ 
+                 this.wasRiding = false;
++                if (NEW_VIEWER_SYNC_CHECK && !(this.entity instanceof AbstractMinecart)) this.checkBases(); // new viewer sync
+             }
+ 
+             byte yHeadRot = Mth.packDegrees(this.entity.getYHeadRot());
+@@ -517,6 +623,7 @@ public class ServerEntity {
+ 
+             this.entity.needsSync = false;
+             this.forceStateResync = false; // Paper - fix desync when a player is added to the tracker
++            this.newViewers = null; // new viewer sync
+         }
+ 
+         this.tickCount++;
+@@ -551,7 +658,13 @@ public class ServerEntity {
+     private @Nullable MovementPacket<ClientGamePacketListener> createMovePacket(
+         final PositionPath position, final byte yRotn, final byte xRotn, final boolean shouldSendPosition, final boolean shouldSendRotation
+     ) {
+-        if (this.forceStateResync || this.entity.getRequiresPrecisePosition() || this.teleportDelay > 400 || this.wasRiding || this.wasOnGround != this.entity.onGround()) { // Paper - fix desync when a player is added to the tracker
++        // new viewer sync start - an item frame always asks for whole positions, but nothing moves it on a client
++        if (NEW_VIEWER_SYNC && this.newViewers != null && this.entity instanceof ItemFrame && !shouldSendRotation && this.wasOnGround == this.entity.onGround()
++            && position.endPosition().equals(this.positionCodec.getBase())) {
++            return null;
++        }
++        // new viewer sync end
++        if (this.forceStateResync && !NEW_VIEWER_SYNC || this.entity.getRequiresPrecisePosition() || this.teleportDelay > 400 || this.wasRiding || this.wasOnGround != this.entity.onGround()) { // Paper - fix desync when a player is added to the tracker
+             this.wasOnGround = this.entity.onGround();
+             this.teleportDelay = 0;
+             return ClientboundEntityPositionSyncPacket.of(this.entity, position);
+@@ -627,6 +740,8 @@ public class ServerEntity {
+     public void removePairing(final ServerPlayer player) {
+         if (this.entity instanceof AbstractMinecart) this.syncViewerRemoved(player); // parked sync
+         this.movementViewerRemoved(player); // push velocity
++        if (this.newViewers != null) this.newViewers.remove(player); // new viewer sync
++        if (NEW_VIEWER_SYNC_CHECK) this.checkedBases.remove(player.connection); // new viewer sync
+         if (this.checkedAttributes != null) this.checkedAttributes.remove(player.connection); // same attributes
+         // Paper start - Rework map holder tracking
+         if (this.mapFrameViewers.remove(player)) {
+@@ -710,6 +825,15 @@ public class ServerEntity {
+         Packet<ClientGamePacketListener> packet = this.entity.getAddEntityPacket(this);
+         broadcast.accept(packet);
+         this.movementViewerAdded(player); // push velocity
++        // new viewer sync start
++        if (NEW_VIEWER_SYNC_CHECK) {
++            final CheckedBase known = new CheckedBase();
++            known.codec.setBase(this.positionCodec.getBase());
++            known.onGround = this.wasOnGround; // sent anew to a client that has it
++            known.synced = true;
++            this.checkedBases.put(player.connection, known);
++        }
++        // new viewer sync end
+         this.syncViewerAdded(player); // parked sync - here, because a client can also be sent an entity anew that it already sees
+         if (this.trackedDataValues != null) {
+             broadcast.accept(new ClientboundSetEntityDataPacket(this.entity.getId(), this.trackedDataValues));
