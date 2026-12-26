@@ -26,7 +26,22 @@ final class Clients implements Runnable {
         void position(int id, double x, double y, double z, float yRot, float xRot);
 
         void chunkBatchFinished();
+
+        /** With load.verify: the connection ended; whether the last packet said why, and whether bytes were left over. */
+        default void ended(boolean disconnectPacket, boolean leftOver) {
+        }
     }
+
+    /** Looks at every byte, see Verify. Called on the client thread with a whole frame: position to limit. */
+    interface Frames {
+        void frame(Object client, ByteBuffer frame);
+    }
+
+    private static final int AHEAD = 1024; // bytes decrypted at once
+    final AtomicLong encryptedBytes = new AtomicLong(), decryptedBytes = new AtomicLong(), decryptNanos = new AtomicLong();
+    private final Frames frames; // null: look at small packets only
+    private long bufferAddress, rawAddress;
+    private int limitDecrypted; // of the buffer that is being read
 
     private static final int SMALL = 256; // the packets of Answers are far below the compression threshold
 
@@ -36,8 +51,11 @@ final class Clients implements Runnable {
         final Answers answers;
         byte[] left = new byte[0]; // start of a frame whose end has not arrived
         int skip; // bytes of a big frame still to come
+        final Decrypt decrypt; // null: not encrypted
+        boolean disconnected; // the last frame was a disconnect message
 
-        Client(final SocketChannel socket, final AtomicLong bytes, final AtomicLong packets, final Answers answers) {
+        Client(final SocketChannel socket, final AtomicLong bytes, final AtomicLong packets, final Answers answers, final Decrypt decrypt) {
+            this.decrypt = decrypt;
             this.socket = socket;
             this.bytes = bytes;
             this.packets = packets;
@@ -47,19 +65,22 @@ final class Clients implements Runnable {
 
     private final Selector selector;
     private final ConcurrentLinkedQueue<Client> joining = new ConcurrentLinkedQueue<>();
-    private int keepAlive = -1, position = -1, chunkBatchFinished = -1;
+    private int disconnect = -1, keepAlive = -1, position = -1, chunkBatchFinished = -1;
 
-    Clients() throws IOException {
+    Clients(final Frames frames) throws IOException {
+        this.frames = frames;
         GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> {
             if (type == CommonPacketTypes.CLIENTBOUND_KEEP_ALIVE) {
                 this.keepAlive = id;
+            } else if (type == CommonPacketTypes.CLIENTBOUND_DISCONNECT) {
+                this.disconnect = id;
             } else if (type == GamePacketTypes.CLIENTBOUND_PLAYER_POSITION) {
                 this.position = id;
             } else if (type == GamePacketTypes.CLIENTBOUND_CHUNK_BATCH_FINISHED) {
                 this.chunkBatchFinished = id;
             }
         });
-        if (this.keepAlive < 0 || this.position < 0 || this.chunkBatchFinished < 0) {
+        if (this.keepAlive < 0 || this.position < 0 || this.chunkBatchFinished < 0 || this.disconnect < 0) {
             throw new IllegalStateException("packet ids not found");
         }
         this.selector = Selector.open();
@@ -68,43 +89,82 @@ final class Clients implements Runnable {
         thread.start();
     }
 
+    private final ConcurrentLinkedQueue<Answers> leaving = new ConcurrentLinkedQueue<>();
+
+    /** The client closes its connection, whatever is on the way. */
+    void leave(final Answers answers) {
+        this.leaving.add(answers);
+        this.selector.wakeup();
+    }
+
     /** The server must compress (any threshold of 256 or more) from the first packet on. */
-    void connect(final InetSocketAddress server, final AtomicLong bytes, final AtomicLong packets, final Answers answers) throws IOException {
+    void connect(final InetSocketAddress server, final AtomicLong bytes, final AtomicLong packets, final Answers answers, final byte[] key) throws IOException {
         final SocketChannel socket = SocketChannel.open(server);
         socket.configureBlocking(false);
-        this.joining.add(new Client(socket, bytes, packets, answers));
+        this.joining.add(new Client(socket, bytes, packets, answers, key == null ? null : new Decrypt(key)));
         this.selector.wakeup();
     }
 
     @Override
     public void run() {
-        final ByteBuffer buffer = ByteBuffer.allocateDirect(1 << 20);
+        // a frame can have 2 MB; without load.verify only the start of one is kept
+        final ByteBuffer buffer = ByteBuffer.allocateDirect(this.frames == null ? (1 << 20) + 1024 : 5 << 20);
+        final ByteBuffer raw = ByteBuffer.allocateDirect(1 << 20); // as it came, behind the 16 bytes before it
+        this.bufferAddress = address(buffer);
+        this.rawAddress = address(raw);
         try {
             while (true) {
                 this.selector.select();
                 for (Client c; (c = this.joining.poll()) != null;) {
                     c.socket.register(this.selector, SelectionKey.OP_READ, c);
                 }
+                for (Answers a; (a = this.leaving.poll()) != null;) {
+                    for (final SelectionKey key : this.selector.keys()) {
+                        if (((Client) key.attachment()).answers == a) {
+                            key.cancel();
+                            key.channel().close();
+                        }
+                    }
+                }
                 for (final var it = this.selector.selectedKeys().iterator(); it.hasNext();) {
                     final SelectionKey key = it.next();
                     it.remove();
+                    if (!key.isValid()) {
+                        continue;
+                    }
                     final Client c = (Client) key.attachment();
                     int n;
                     try {
                         buffer.clear();
                         buffer.put(c.left);
-                        n = c.socket.read(buffer);
+                        final int kept = buffer.position();
+                        if (c.decrypt == null) {
+                            n = c.socket.read(buffer);
+                        } else {
+                            raw.clear().put(c.decrypt.before);
+                            n = c.socket.read(raw);
+                            buffer.position(kept + Math.max(n, 0));
+                        }
                         if (n > 0) {
                             c.bytes.addAndGet(n);
                             buffer.flip();
-                            this.read(c, buffer);
+                            if (c.decrypt != null) {
+                                this.encryptedBytes.addAndGet(n);
+                                raw.get(n, c.decrypt.before);
+                                this.limitDecrypted = kept;
+                            }
+                            this.read(c, buffer, kept);
                         }
                     } catch (final IOException | RuntimeException e) {
                         System.out.println("load: client failed: " + e);
+                        if (this.frames != null) {
+                            e.printStackTrace();
+                        }
                         n = -1;
                     }
                     if (n < 0) {
                         key.cancel();
+                        c.answers.ended(c.disconnected, c.left.length > 0 || c.skip > 0);
                         c.socket.close(); // the monitor sees the lost player on the server's side
                     }
                 }
@@ -115,7 +175,7 @@ final class Clients implements Runnable {
     }
 
     /** A frame is its length, the length before compression (0: not compressed), the packet id and the packet. */
-    private void read(final Client c, final ByteBuffer in) {
+    private void read(final Client c, final ByteBuffer in, final int kept) {
         long packets = 0L;
         while (true) {
             if (c.skip > 0) {
@@ -124,18 +184,28 @@ final class Clients implements Runnable {
                 c.skip -= n;
             }
             final int start = in.position();
+            this.need(c, in, kept, start + SMALL + 5); // the longest that is looked at
             if (!whole(in)) {
-                keep(c, in, start);
+                keep(c, in, start, this, kept);
                 break;
             }
             final int length = varInt(in);
+            if (this.frames != null) {
+                if (in.remaining() < length) {
+                    keep(c, in, start, this, kept);
+                    break;
+                }
+                final int end = in.position() + length;
+                this.need(c, in, kept, end);
+                this.frames.frame(c.answers, in.duplicate().limit(end));
+            }
             if (length >= SMALL) {
                 c.skip = length;
                 packets++;
                 continue;
             }
             if (in.remaining() < length) {
-                keep(c, in, start);
+                keep(c, in, start, this, kept);
                 break;
             }
             final int end = in.position() + length;
@@ -152,13 +222,34 @@ final class Clients implements Runnable {
                 } else if (id == this.chunkBatchFinished) {
                     c.answers.chunkBatchFinished();
                 }
+                c.disconnected = id == this.disconnect;
+            } else {
+                c.disconnected = false;
             }
             in.position(end);
         }
         c.packets.addAndGet(packets);
     }
 
-    private static void keep(final Client c, final ByteBuffer in, final int start) {
+    /** Decrypts up to there, and some more, if that was not done yet. */
+    private void need(final Client c, final ByteBuffer in, final int kept, final int end) {
+        if (c.decrypt == null || this.limitDecrypted >= Math.min(end, in.limit())) {
+            return;
+        }
+        final int from = Math.max(this.limitDecrypted, in.position()), to = Math.min(in.limit(), Math.max(end, from + AHEAD));
+        final long started = System.nanoTime();
+        c.decrypt.decrypt(this.rawAddress + Decrypt.BEFORE + from - kept, this.bufferAddress + from, to - from);
+        this.decryptNanos.addAndGet(System.nanoTime() - started);
+        this.decryptedBytes.addAndGet(to - from);
+        this.limitDecrypted = to;
+    }
+
+    private static long address(final ByteBuffer direct) {
+        return java.lang.foreign.MemorySegment.ofBuffer(direct).address();
+    }
+
+    private static void keep(final Client c, final ByteBuffer in, final int start, final Clients clients, final int kept) {
+        clients.need(c, in, kept, in.limit());
         c.left = new byte[in.limit() - start];
         in.get(start, c.left);
     }

@@ -94,6 +94,9 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         : java.util.Arrays.stream(System.getProperty("load.crowd").split("\\.")).mapToInt(Integer::parseInt).toArray();
     private static final boolean TCP = !"local".equals(System.getProperty("load.wire")); // local: the old in-process connections, see README
     private static final boolean ENCRYPT = Boolean.getBoolean("load.encrypt"); // the network threads pay for encryption, see PaidCipher
+    private static final boolean REAL = "real".equals(System.getProperty("load.encrypt")); // as with online-mode players; the clients decrypt
+    private static final boolean VERIFY = Boolean.getBoolean("load.verify"); // the clients decode everything, see Verify
+    private static final int CHURN = Integer.getInteger("load.churn", 0); // > 0: every so many seconds one player leaves and joins again
     private static final int PREGEN = Integer.getInteger("load.pregen", 0); // > 0: no players, only generate what the players of this many seconds see
     private static final int PREGEN_RADIUS = Integer.getInteger("load.pregen.radius", 12); // chunks, for view distance 10
 
@@ -126,6 +129,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         volatile double distance, behind; // blocks walked or flown (teleports left out); seconds behind the script
         volatile double x, z;
         volatile String lost;
+        volatile boolean leaving, ended, sawReason, leftOver;
         final AtomicLong bytes = new AtomicLong(), packets = new AtomicLong();
 
         @Override
@@ -143,9 +147,16 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         public void chunkBatchFinished() {
             this.acks.add(new ServerboundChunkBatchReceivedPacket(25.0F));
         }
+
+        @Override
+        public void ended(final boolean disconnectPacket, final boolean leftOver) {
+            this.sawReason = disconnectPacket;
+            this.leftOver = leftOver;
+            this.ended = true;
+        }
     }
 
-    private final List<Bot> bots = new ArrayList<>();
+    private final List<Bot> bots = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final ConcurrentHashMap<ServerPlayer, Bot> byPlayer = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<String> rows = new ConcurrentLinkedQueue<>();
     private final ConcurrentHashMap<Long, long[]> creatures = new ConcurrentHashMap<>(); // region id -> {ticks until the next count, creatures, ticking entities, ticking creatures}
@@ -163,6 +174,8 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     private volatile long measureStart, measureEnd; // nanoTime
     private FarmCheck farm;
     private Clients clients;
+    private Verify verify;
+    private volatile int left, kicked, reasonsSeen; // load.churn
     private final ConcurrentLinkedQueue<Probe> probes = new ConcurrentLinkedQueue<>();
 
     /** One look at a player's outgoing queue. A task put in line behind everything already waiting for the network thread notes when it runs. */
@@ -381,7 +394,8 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             final Bot b = this.role(i);
             this.bots.add(b);
             if (this.clients == null) {
-                this.clients = new Clients();
+                this.verify = VERIFY ? new Verify(GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(this.server.registryAccess())).codec(), client -> ((Bot) client).dim) : null;
+                this.clients = new Clients(this.verify);
             }
             this.join(b);
             // one at a time: the servers never build two players at once, and building one is not thread-safe
@@ -408,6 +422,12 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             this.spawners.clear();
             final long start = System.nanoTime();
             this.measureStart = start;
+            if (CHURN > 0) {
+                final Thread churn = new Thread(this::churn, "load-churn");
+                churn.setDaemon(true);
+                churn.start();
+            }
+            final long[] decrypted = {this.clients.encryptedBytes.get(), this.clients.decryptedBytes.get(), this.clients.decryptNanos.get()};
             for (int s = 1; s <= SECS; s++) {
                 this.sleepUntil(start + s * 1_000_000_000L);
                 for (final Bot b : this.bots) {
@@ -426,9 +446,63 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             final long[] sentAfter = this.sent();
             Thread.sleep(500L); // region ticks that ended inside the window have logged by now
             this.flush(ticks);
+            this.clientDecryption = REAL ? String.format(Locale.ROOT, "client_decryption encrypted_mb %.1f decrypted_mb %.1f seconds %.2f (part of the thread load-clients)%n",
+                (this.clients.encryptedBytes.get() - decrypted[0]) / 1e6, (this.clients.decryptedBytes.get() - decrypted[1]) / 1e6, (this.clients.decryptNanos.get() - decrypted[2]) / 1e9) : "";
             this.summary(secs, process, cpuBefore, cpuAfter, gcMillis() - gcBefore, sentAfter[0] - sent[0], sentAfter[1] - sent[1], before, at, loaded, generated);
         }
         System.out.println("LOAD DONE");
+    }
+
+    private String clientDecryption = "";
+
+    /** Players leave, in turn thrown out by the server and by closing the connection, and the same player joins again. On a thread of its own. */
+    private void churn() {
+        try {
+            for (int n = 0; ; n++) {
+                Thread.sleep(CHURN * 1000L);
+                if (this.measureEnd != 0L) {
+                    return;
+                }
+                final Bot b = this.bots.get(n * 7 % PLAYERS);
+                final boolean kick = n % 2 == 0;
+                if (b.lost != null) {
+                    continue; // reported at the end
+                }
+                b.leaving = true;
+                if (kick) {
+                    b.player.getBukkitEntity().getScheduler().run(this, t -> b.player.getBukkitEntity().kick(net.kyori.adventure.text.Component.text("churn")), null);
+                } else {
+                    this.clients.leave(b);
+                }
+                final long end = System.nanoTime() + 60_000_000_000L;
+                while (this.server.getPlayerList().getPlayer(b.player.getUUID()) != null || kick && !b.ended) {
+                    if (System.nanoTime() > end) {
+                        throw new IllegalStateException("player " + b.index + " did not leave");
+                    }
+                    Thread.sleep(20L);
+                }
+                this.left++;
+                if (kick) {
+                    this.kicked++;
+                    if (b.sawReason && !b.leftOver) {
+                        this.reasonsSeen++;
+                    }
+                }
+                Thread.sleep(500L);
+                final Bot again = this.role(b.index);
+                this.join(again);
+                while (again.player == null) {
+                    if (again.lost != null || System.nanoTime() > end) {
+                        throw new IllegalStateException("player " + b.index + " did not join again: " + again.lost);
+                    }
+                    Thread.sleep(20L);
+                }
+                this.bots.set(b.index, again);
+            }
+        } catch (final Throwable t) {
+            this.errors.incrementAndGet();
+            this.getLogger().log(java.util.logging.Level.SEVERE, "churn", t);
+        }
     }
 
     /** Generate and save every chunk that the scripted players come near in PREGEN seconds, so that a later run on the saved world only loads. */
@@ -500,7 +574,13 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             w.write("players " + PLAYERS + "\nconnected " + connected + "\nseed " + SEED + "\nwarm " + WARM + "\nseconds " + secs + "\ncpus " + Runtime.getRuntime().availableProcessors() + "\n");
             final Map<Object, Integer> perLoop = new java.util.IdentityHashMap<>();
             this.bots.stream().filter(b -> b.channel != null).forEach(b -> perLoop.merge(b.channel.eventLoop(), 1, Integer::sum));
-            w.write("encrypt " + (ENCRYPT ? com.velocitypowered.natives.util.Natives.cipher.getLoadedVariant() + ", bytes since the start " + PaidCipher.BYTES.get() : "off") + "\n");
+            w.write("encrypt " + (ENCRYPT ? com.velocitypowered.natives.util.Natives.cipher.getLoadedVariant() + ", bytes since the start " + PaidCipher.BYTES.get() : REAL ? "real, " + cipher() : "off") + "\n" + this.clientDecryption);
+            if (this.verify != null) {
+                w.write(this.verify.report(this.out));
+            }
+            if (CHURN > 0) {
+                w.write("left_and_joined_again " + this.left + "\nkicked " + this.kicked + "\nkicked_with_the_reason_as_last_packet " + this.reasonsSeen + "\n");
+            }
             w.write("players_per_network_thread " + perLoop.values() + "\n");
             w.write("script_errors " + this.errors.get() + "\nprocess_cpu_seconds " + process / 1e9 + "\ngc_ms " + gc + "\n");
             w.write("bytes_per_player_second " + bytes / secs / PLAYERS + "\npackets_per_player_second " + packets / secs / PLAYERS + "\n");
@@ -527,6 +607,17 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         }
     }
 
+    /** What encrypts the outgoing data: our builds say so themselves, on others it is Velocity's cipher. */
+    private static String cipher() {
+        final String usual = com.velocitypowered.natives.util.Natives.cipher.getLoadedVariant();
+        try {
+            final Class<?> lanes = Class.forName("io.papermc.paper.network.CipherLanes");
+            return lanes.getMethod("describe").invoke(null) + ", since the start: " + lanes.getMethod("statistics").invoke(null) + ", else " + usual;
+        } catch (final ReflectiveOperationException e) {
+            return usual;
+        }
+    }
+
     /** A player's running totals at one moment. */
     private record Mark(long ticks, long steps, long held, long refused, long teleports, long teleportNanos, double distance, double behind) {
         static Mark of(final Bot b) {
@@ -548,7 +639,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     }
 
     private void checkConnected(final Bot b) {
-        if (b.lost == null && (!b.connection.isConnected() || b.player.hasDisconnected())) {
+        if (!b.leaving && b.lost == null && (!b.connection.isConnected() || b.player.hasDisconnected())) {
             b.lost = b.connection.getDisconnectionDetails() == null ? "connection closed" : b.connection.getDisconnectionDetails().reason().getString();
             System.out.println("load: LOST player " + b.index + " (" + b.role + "): " + b.lost);
         }
@@ -661,6 +752,10 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         final java.net.SocketAddress address = TCP ? new java.net.InetSocketAddress("127.0.0.1", 0) : new LocalAddress("load-" + b.index);
         final EventLoopGroupHolder loops = TCP ? EventLoopGroupHolder.remote(address, true) : EventLoopGroupHolder.local();
         b.connection = new Connection(PacketFlow.SERVERBOUND);
+        final byte[] key = REAL ? new byte[16] : null;
+        if (REAL) {
+            java.util.concurrent.ThreadLocalRandom.current().nextBytes(key);
+        }
         final CountDownLatch accepted = new CountDownLatch(1);
         final Channel listening = new ServerBootstrap().channel(loops.serverChannelCls()).group(loops.eventLoopGroup()).childHandler(new ChannelInitializer<Channel>() {
             @Override
@@ -686,7 +781,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             }
         }).bind(address).syncUninterruptibly().channel();
         if (TCP) {
-            this.clients.connect((java.net.InetSocketAddress) listening.localAddress(), b.bytes, b.packets, b);
+            this.clients.connect((java.net.InetSocketAddress) listening.localAddress(), b.bytes, b.packets, b, key);
         } else {
             new Bootstrap().channel(loops.channelCls()).group(loops.eventLoopGroup()).handler(new ChannelInboundHandlerAdapter() {
                 @Override
@@ -714,6 +809,12 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         b.channel.eventLoop().submit(() -> {}).get(); // Connection sets its channel after passing the active event on
         if (ENCRYPT) { // as in a login: before the compression
             b.channel.eventLoop().submit(() -> b.channel.pipeline().addBefore(net.minecraft.network.HandlerNames.PREPENDER, net.minecraft.network.HandlerNames.ENCRYPT, new net.minecraft.network.CipherEncoder(new PaidCipher()))).get();
+        }
+        if (REAL) { // the server's own way, before the first byte is sent
+            b.channel.eventLoop().submit(() -> {
+                b.connection.setEncryptionKey(new javax.crypto.spec.SecretKeySpec(key, "AES"));
+                return null;
+            }).get();
         }
         b.channel.eventLoop().submit(() -> b.connection.setupCompression(this.server.getCompressionThreshold(), true)).get();
         b.connection.setupOutboundProtocol(GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(this.server.registryAccess())));

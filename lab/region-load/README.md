@@ -27,13 +27,32 @@ numbers, and a player in front of a cliff rises 8 blocks per step before moving 
 Every player has a TCP connection over 127.0.0.1, on the server's own event loops with its own socket options. One thread
 (`load-clients`) reads all of them, answers keep-alives, teleports and chunk batches, and throws the rest away; its CPU time is
 reported apart. Nothing of the driver sits in the server's pipeline except an inbound handler: a handler that sees outgoing packets
-switches off shared packet encoding in our builds. A flight recording does that too. `packets` counts frames. No encryption. What players send goes
+switches off shared packet encoding in our builds. A flight recording does that too. `packets` counts frames. No encryption unless asked for, see below. What players send goes
 straight to the server's handlers, not over the socket. `wire=local` brings back the in-process connections used until 2026-12-24. Do
 not use it for crowds: its clients share the server's network threads and have no flow control, so with 200 players in one place their
 inboxes filled the heap, and it doubles the network CPU.
 
 `summary.txt` has `send_delay_ms_*` (once per second and player, how long a new task waits behind the packets already queued for that
 player's network thread) and `unsent_mb_max` (the most that all players together had waiting for their sockets).
+
+## Encryption and checks of the stream
+
+- `encrypt=real`: `Connection.setEncryptionKey` with a key per player at the moment the server does it, before compression is switched on. That is the
+  cipher of an online-mode server, on every jar. The clients decrypt before they read. `native/cfb8_decrypt.c` does that with the AES instructions, many
+  bytes of a stream at once. Of a frame longer than 1 KB only the start and the last 16 bytes are decrypted, because that is all the client looks at.
+  Linux and Macs, x86_64 (not Macs) and arm64; without the instructions the run fails. What players
+  send does not go over the socket, so it is not encrypted, and the server's decryption is not part of the load.
+- `encrypt=true`: Velocity's cipher runs on a copy that is thrown away, the clients get plain bytes (`PaidCipher`). It never uses the server's own batching.
+- `verify=true`: every client unpacks and decodes each frame with the server's codecs, to the last byte, so it also decrypts everything.
+  `chunks.csv` has a hash of each chunk (blocks, biomes, heightmaps, light; not block entities, which count down) to compare runs. Terrain that
+  changes while it is loaded differs between any two runs, so compare with a pair of equal runs as well. Not for measurements: the clients need
+  much more time. `verify.dump=<folder>` keeps the first chunk packets.
+- `churn=<s>`: every so many seconds one player is kicked and joins again. The summary counts those whose last packet was the reason of the kick.
+
+`summary.txt` has `encrypt ...` (which cipher the server used; for our batching also calls, streams and bytes since the start) and
+`client_decryption encrypted_mb .. decrypted_mb .. seconds ..`, which is part of the CPU time of `load-clients`.
+
+`native/build.sh` builds the libraries in `native/lib` in Docker, `native/build.sh check` builds them again and compares the bytes.
 
 ## Output of a run
 

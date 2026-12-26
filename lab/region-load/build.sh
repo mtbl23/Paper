@@ -8,6 +8,7 @@ cp=$(find "$S/versions" "$S/libraries" -name '*.jar' | paste -sd ':' -)
 rm -rf build; mkdir -p build/classes
 "$JAVA_HOME/bin/javac" --release 25 -nowarn -cp "$cp" -d build/classes src/lab/load/*.java
 cp plugin.yml build/classes/
+cp -R native/lib build/classes/native # prebuilt, see native/build.sh
 printf 'paperweight-mappings-namespace: mojang\n' > build/manifest.txt
 "$JAVA_HOME/bin/jar" --create --file build/RegionLoad.jar --manifest build/manifest.txt -C build/classes .
 rm -rf build/classes build/manifest.txt; ls -l build/RegionLoad.jar
