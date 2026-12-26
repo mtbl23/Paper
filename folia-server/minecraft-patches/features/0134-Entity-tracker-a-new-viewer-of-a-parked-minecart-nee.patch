@@ -16,7 +16,7 @@ is left out has the same position, sent long enough after the last move.
 -Dopt.cartSettle.off=true waits 24 ticks.
 
 diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
-index e0c3b36a52c200e0e3a4deace4508641325c8a37..1062bf28ae2893640f0d38bf0452361837316c72 100644
+index 46f7d62425ab1fe197fe8d0fcaa4518a503e8ae6..4bfa72d230fd32bdbf4ab6d3d3cb1a9cf04badef 100644
 --- a/net/minecraft/server/level/ServerEntity.java
 +++ b/net/minecraft/server/level/ServerEntity.java
 @@ -210,6 +210,9 @@ public class ServerEntity {

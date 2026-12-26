@@ -13,7 +13,7 @@ EXACT: a client changes the health of another player only when it is told.
 -Dopt.sameHealth.off=true sends it. .check=true keeps what each viewer was sent.
 
 diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
-index 1062bf28ae2893640f0d38bf0452361837316c72..64d357b4af2971ef331978e80ba7a544c15d9f0c 100644
+index 4bfa72d230fd32bdbf4ab6d3d3cb1a9cf04badef..ccf9ee7f2dc778e7cc6d4e802b64946eb3dd132b 100644
 --- a/net/minecraft/server/level/ServerEntity.java
 +++ b/net/minecraft/server/level/ServerEntity.java
 @@ -106,6 +106,7 @@ public class ServerEntity {
@@ -24,7 +24,7 @@ index 1062bf28ae2893640f0d38bf0452361837316c72..64d357b4af2971ef331978e80ba7a544
      }
  
      // Paper start - fix desync when a player is added to the tracker
-@@ -765,6 +766,7 @@ public class ServerEntity {
+@@ -821,6 +822,7 @@ public class ServerEntity {
      public void removePairing(final ServerPlayer player) {
          if (this.entity instanceof AbstractMinecart) this.syncViewerRemoved(player); // parked sync
          this.movementViewerRemoved(player); // push velocity
@@ -32,7 +32,7 @@ index 1062bf28ae2893640f0d38bf0452361837316c72..64d357b4af2971ef331978e80ba7a544
          if (this.newViewers != null) this.newViewers.remove(player); // new viewer sync
          if (NEW_VIEWER_SYNC_CHECK) this.checkedBases.remove(player.connection); // new viewer sync
          if (this.checkedAttributes != null) this.checkedAttributes.remove(player.connection); // same attributes
-@@ -850,6 +852,7 @@ public class ServerEntity {
+@@ -906,6 +908,7 @@ public class ServerEntity {
          Packet<ClientGamePacketListener> packet = this.entity.getAddEntityPacket(this);
          broadcast.accept(packet);
          this.movementViewerAdded(player); // push velocity
@@ -40,7 +40,7 @@ index 1062bf28ae2893640f0d38bf0452361837316c72..64d357b4af2971ef331978e80ba7a544
          // new viewer sync start
          if (NEW_VIEWER_SYNC_CHECK) {
              final CheckedBase known = new CheckedBase();
-@@ -1015,11 +1018,71 @@ public class ServerEntity {
+@@ -1071,11 +1074,71 @@ public class ServerEntity {
      }
      // same attributes end
  
