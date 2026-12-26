@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:29:58 -0500
+Subject: [PATCH] Statistics: remember which ones have no event
+
+The statistics that change every tick or with every step have no event.
+That was looked up through two registries for each change.
+
+-Dopt.statEvents.off=true, -Dopt.statEvents.check=true
+
+diff --git a/net/minecraft/stats/Stat.java b/net/minecraft/stats/Stat.java
+index f79e702365af3d95ea07df01351d2db643ae699b..681676fec8d2088d00a24d8d3d023abfd90ad05e 100644
+--- a/net/minecraft/stats/Stat.java
++++ b/net/minecraft/stats/Stat.java
+@@ -14,6 +14,7 @@ public class Stat<T> extends ObjectiveCriteria {
+     public static final StreamCodec<RegistryFriendlyByteBuf, Stat<?>> STREAM_CODEC = ByteBufCodecs.registry(Registries.STAT_TYPE)
+         .dispatch(Stat::getType, StatType::streamCodec);
+     private final StatFormatter formatter;
++    public boolean withoutEvent; // Statistics without event - found out at the first change, stays so
+     private final T value;
+     private final StatType<T> type;
+ 
+diff --git a/net/minecraft/stats/StatsCounter.java b/net/minecraft/stats/StatsCounter.java
+index d617739becbad0611974138a2f8f9ff0e17d05c0..4c5bcd8db91fccd5891d6213aa94b39be341aafc 100644
+--- a/net/minecraft/stats/StatsCounter.java
++++ b/net/minecraft/stats/StatsCounter.java
+@@ -12,13 +12,34 @@ public class StatsCounter {
+         this.stats.defaultReturnValue(0);
+     }
+ 
++    // Statistics without event start - the ones that change every tick or with every step have no event, no need to look that up each time
++    private static final boolean SKIP_EVENT_LOOKUP = !Boolean.getBoolean("opt.statEvents.off");
++    private static final boolean CHECK_EVENT_LOOKUP = Boolean.getBoolean("opt.statEvents.check");
++    // Statistics without event end
++
+     public void increment(final Player player, final Stat<?> stat, final int count) {
+         int result = (int)Math.min((long)this.getValue(stat) + count, 2147483647L);
++        // Statistics without event start
++        if (SKIP_EVENT_LOOKUP && stat.withoutEvent) {
++            if (CHECK_EVENT_LOOKUP) {
++                io.papermc.paper.optcheck.OptCheck.count("statEvents.skipped");
++                if (org.bukkit.craftbukkit.event.CraftEventFactory.handleStatisticsIncrease(player, stat, this.getValue(stat), result) != null) {
++                    io.papermc.paper.optcheck.OptCheck.fail("statEvents", stat + " has an event");
++                }
++            }
++            this.setValue(player, stat, result);
++            return;
++        }
++        // Statistics without event end
+         // CraftBukkit start - fire Statistic events
+         org.bukkit.event.Cancellable cancellable = org.bukkit.craftbukkit.event.CraftEventFactory.handleStatisticsIncrease(player, stat, this.getValue(stat), result);
+         if (cancellable != null && cancellable.isCancelled()) {
+             return;
+         }
++        // Statistics without event - no event, and not because Bukkit does not know it (that is reported each time)
++        if (cancellable == null && org.bukkit.craftbukkit.CraftStatistic.getBukkitStatistic(stat) != null) {
++            stat.withoutEvent = true;
++        }
+         // CraftBukkit end
+         this.setValue(player, stat, result);
+     }
