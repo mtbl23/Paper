@@ -93,6 +93,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
     private static final int[] CROWDS = System.getProperty("load.crowd") == null ? null
         : java.util.Arrays.stream(System.getProperty("load.crowd").split("\\.")).mapToInt(Integer::parseInt).toArray();
     private static final boolean TCP = !"local".equals(System.getProperty("load.wire")); // local: the old in-process connections, see README
+    private static final boolean ENCRYPT = Boolean.getBoolean("load.encrypt"); // the network threads pay for encryption, see PaidCipher
     private static final int PREGEN = Integer.getInteger("load.pregen", 0); // > 0: no players, only generate what the players of this many seconds see
     private static final int PREGEN_RADIUS = Integer.getInteger("load.pregen.radius", 12); // chunks, for view distance 10
 
@@ -499,6 +500,7 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             w.write("players " + PLAYERS + "\nconnected " + connected + "\nseed " + SEED + "\nwarm " + WARM + "\nseconds " + secs + "\ncpus " + Runtime.getRuntime().availableProcessors() + "\n");
             final Map<Object, Integer> perLoop = new java.util.IdentityHashMap<>();
             this.bots.stream().filter(b -> b.channel != null).forEach(b -> perLoop.merge(b.channel.eventLoop(), 1, Integer::sum));
+            w.write("encrypt " + (ENCRYPT ? com.velocitypowered.natives.util.Natives.cipher.getLoadedVariant() + ", bytes since the start " + PaidCipher.BYTES.get() : "off") + "\n");
             w.write("players_per_network_thread " + perLoop.values() + "\n");
             w.write("script_errors " + this.errors.get() + "\nprocess_cpu_seconds " + process / 1e9 + "\ngc_ms " + gc + "\n");
             w.write("bytes_per_player_second " + bytes / secs / PLAYERS + "\npackets_per_player_second " + packets / secs / PLAYERS + "\n");
@@ -710,6 +712,9 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             }
         }
         b.channel.eventLoop().submit(() -> {}).get(); // Connection sets its channel after passing the active event on
+        if (ENCRYPT) { // as in a login: before the compression
+            b.channel.eventLoop().submit(() -> b.channel.pipeline().addBefore(net.minecraft.network.HandlerNames.PREPENDER, net.minecraft.network.HandlerNames.ENCRYPT, new net.minecraft.network.CipherEncoder(new PaidCipher()))).get();
+        }
         b.channel.eventLoop().submit(() -> b.connection.setupCompression(this.server.getCompressionThreshold(), true)).get();
         b.connection.setupOutboundProtocol(GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(this.server.registryAccess())));
 
