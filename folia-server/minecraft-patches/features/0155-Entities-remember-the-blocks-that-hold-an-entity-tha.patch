@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:29:59 -0500
+Subject: [PATCH] Entities: remember the blocks that hold an entity that stands
+ still
+
+An entity that stands still falls the same bit onto the same blocks in
+every tick. Remember the result and the supporting block until one of
+the sections around its feet is written to. Other entities, the border
+and the owner of the chunks are still asked every time.
+
+-Dopt.restingCollision.off=true, -Dopt.restingCollision.check=true
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index 96539575d91808ac6e371216462a84a8824efc74..2f768515a4dc9719f1bb9a45ba09f3cec92f09d6 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -68,6 +68,10 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+     }
+ 
+     /** Whether a search for entities of the class certainly finds nothing in the box. */
++    public final boolean isNothingHardIn(final AABB box) { // Resting collision
++        return this.presence != null && this.presence.isNothingHardIn(box);
++    }
++
+     public final boolean isNoneIn(final Class<?> type, final AABB box) {
+         return this.presence != null && this.presence.isNoneIn(type, box);
+     }
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index cef001e851b3090e343184c4065a6374bcb26513..9f552ac4414e4b1c055c64cf7a2b5133579235d1 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1142,7 +1142,7 @@ public abstract class Entity
+         if (onGround) {
+             AABB boundingBox = this.getBoundingBox();
+             AABB testArea = new AABB(boundingBox.minX, boundingBox.minY - 1.0E-6, boundingBox.minZ, boundingBox.maxX, boundingBox.minY, boundingBox.maxZ);
+-            Optional<BlockPos> supportingBlock = this.level.findSupportingBlock(this, testArea);
++            Optional<BlockPos> supportingBlock = this.findSupportingBlock(testArea); // Resting collision
+             if (supportingBlock.isPresent() || this.onGroundNoBlocks) {
+                 this.mainSupportingBlockPos = supportingBlock;
+             } else if (movement != null) {
+@@ -1261,6 +1261,7 @@ public abstract class Entity
+                 this.verticalCollisionBelow = this.verticalCollision && delta.y < 0.0;
+                 this.setOnGroundWithMovement(this.verticalCollisionBelow, this.horizontalCollision, movement);
+             }
++            this.restingHere = false; // Resting collision
+ 
+             if (this.horizontalCollision) {
+                 this.minorHorizontalCollision = this.isHorizontalCollisionMinor(movement);
+@@ -1316,6 +1317,7 @@ public abstract class Entity
+         }
+         // Paper start - detailed watchdog information
+         } finally {
++            this.restingHere = false; // Resting collision
+             synchronized (this.posLock) { // Paper
+                 this.moveVector = null;
+             } // Paper
+@@ -1671,7 +1673,66 @@ public abstract class Entity
+         return colliders.isEmpty() ? maxDistance : -Shapes.collide(Direction.Axis.Y, aabb, colliders, -maxDistance);
+     }
+ 
++    // Resting collision start
++    private @Nullable RestingCollision resting;
++    private boolean restingHere; // from the collision to the search for the supporting block of the same move
++
+     private Vec3 collide(final Vec3 movement) {
++        this.restingHere = false;
++        if (!RestingCollision.ENABLED || movement.x != 0.0 || movement.z != 0.0 || !(movement.y < -1.0E-5) || this.moonrise$isHardColliding()) {
++            return this.collideNow(movement);
++        }
++
++        final AABB box = this.getBoundingBox();
++        RestingCollision resting = this.resting;
++        if (resting != null && resting.isSamePlace(box, this.position, movement.y)) {
++            if (resting.isKnown(this.level)) {
++                if (RestingCollision.CHECK) {
++                    resting.checkCollision(this, this.collideNow(movement));
++                }
++                this.restingHere = true;
++                return resting.collided(movement);
++            }
++
++            if (resting.isPaused()) {
++                return this.collideNow(movement);
++            }
++
++            // the second time at this place: remember the blocks, then look what they do
++            final boolean remembered = resting.remember(this);
++            final Vec3 collided = this.collideNow(movement);
++            this.restingHere = remembered && resting.setCollided(collided);
++            return collided;
++        }
++
++        final Vec3 collided = this.collideNow(movement);
++        if (collided.y == 0.0) {
++            if (resting == null) {
++                this.resting = resting = new RestingCollision();
++            }
++            resting.setPlace(box, this.position, movement.y);
++        }
++        return collided;
++    }
++
++    private Optional<BlockPos> findSupportingBlock(final AABB testArea) {
++        final RestingCollision resting = this.resting;
++        if (!this.restingHere || resting == null || !resting.isSameBox(this.getBoundingBox(), this.position)) {
++            return this.level.findSupportingBlock(this, testArea);
++        }
++
++        Optional<BlockPos> supporting = resting.supporting();
++        if (supporting == null) {
++            supporting = this.level.findSupportingBlock(this, testArea);
++            resting.setSupporting(supporting);
++        } else if (RestingCollision.CHECK) {
++            resting.checkSupporting(this, this.level.findSupportingBlock(this, testArea));
++        }
++        return supporting;
++    }
++    // Resting collision end
++
++    private Vec3 collideNow(final Vec3 movement) { // Resting collision
+         // Paper start - optimise collisions
+         final boolean xZero = movement.x == 0.0;
+         final boolean yZero = movement.y == 0.0;
+diff --git a/net/minecraft/world/entity/RestingCollision.java b/net/minecraft/world/entity/RestingCollision.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..956574f8ed303a02064ff8cd55139c8aa34eca1f
+--- /dev/null
++++ b/net/minecraft/world/entity/RestingCollision.java
+@@ -0,0 +1,275 @@
++package net.minecraft.world.entity;
++
++import ca.spottedleaf.moonrise.common.util.TickThread;
++import ca.spottedleaf.moonrise.common.util.WorldUtil;
++import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel;
++import ca.spottedleaf.moonrise.patches.collisions.CollisionUtil;
++import ca.spottedleaf.moonrise.patches.collisions.block.CollisionBlockState;
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.Optional;
++import java.util.Set;
++import net.minecraft.core.BlockPos;
++import net.minecraft.util.Mth;
++import net.minecraft.world.level.BlockGetter;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.CactusBlock;
++import net.minecraft.world.level.block.ComposterBlock;
++import net.minecraft.world.level.block.CrossCollisionBlock;
++import net.minecraft.world.level.block.FenceGateBlock;
++import net.minecraft.world.level.block.GrindstoneBlock;
++import net.minecraft.world.level.block.HoneyBlock;
++import net.minecraft.world.level.block.LecternBlock;
++import net.minecraft.world.level.block.MudBlock;
++import net.minecraft.world.level.block.SnowLayerBlock;
++import net.minecraft.world.level.block.SoulSandBlock;
++import net.minecraft.world.level.block.WallBlock;
++import net.minecraft.world.level.block.state.BlockBehaviour;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.level.chunk.PalettedContainer;
++import net.minecraft.world.level.chunk.status.ChunkStatus;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.phys.shapes.CollisionContext;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * An entity that stands still falls the same bit onto the same blocks in every tick. This remembers that the blocks held it, and which of them.
++ * <p>
++ * It holds as long as the entity has the same box and position and falls as far, and the sections around its feet are the same ones without a
++ * write since (see {@link PalettedContainer#version}). Only blocks whose collision shape depends on nothing but their state are remembered. What
++ * else can be in the way is asked every time: entities to collide with, the world border, and chunks that are not loaded or belong to another
++ * region.
++ */
++final class RestingCollision {
++
++    static final boolean ENABLED = !Boolean.getBoolean("opt.restingCollision.off");
++    static final boolean CHECK = Boolean.getBoolean("opt.restingCollision.check");
++    private static final int MAX_SECTIONS = 8;
++    private static final int MAX_BLOCKS = 128;
++    private static final int PAUSE = 8;
++
++    // Where the collision shape comes from: these look at nothing but the state and the position. Scaffolding, powder snow and liquids ask the entity
++    private static final Set<Class<?>> OWN_SHAPE = Set.of(
++        BlockBehaviour.class, // the outline or nothing, asked without the entity
++        SoulSandBlock.class, HoneyBlock.class, MudBlock.class, SnowLayerBlock.class, WallBlock.class, CrossCollisionBlock.class, FenceGateBlock.class,
++        CactusBlock.class, ComposterBlock.class, LecternBlock.class, GrindstoneBlock.class
++    );
++    private static final ClassValue<Boolean> HAS_OWN_SHAPE = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            for (Class<?> clazz = type; clazz != null; clazz = clazz.getSuperclass()) {
++                try {
++                    clazz.getDeclaredMethod("getCollisionShape", BlockState.class, BlockGetter.class, BlockPos.class, CollisionContext.class);
++                    return OWN_SHAPE.contains(clazz);
++                } catch (final NoSuchMethodException ex) {
++                    // inherited
++                } catch (final LinkageError error) {
++                    return false; // a class of a plugin with a missing dependency
++                }
++            }
++            return false;
++        }
++    };
++
++    /** Dynamic shapes come from a block entity or the blocks around. */
++    private static boolean hasOwnShape(final BlockState state) {
++        return !state.getBlock().hasDynamicShape() && HAS_OWN_SHAPE.get(state.getBlock().getClass());
++    }
++
++    private @Nullable AABB box;
++    private @Nullable Vec3 position;
++    private double fall;
++
++    private int pause; // falls to wait before the blocks are remembered again: where they change all the time that is only work
++
++    private @Nullable Vec3 collided;
++    private @Nullable Optional<BlockPos> supporting;
++
++    private int minChunkX, minChunkZ, maxChunkX, maxChunkZ;
++    private int minSectionIndex, maxSectionIndex;
++    private @Nullable AABB query;
++    private final PalettedContainer<?>[] containers = new PalettedContainer<?>[MAX_SECTIONS];
++    private final int[] versions = new int[MAX_SECTIONS];
++
++    boolean isSameBox(final AABB box, final Vec3 position) {
++        final AABB own = this.box;
++        return own != null && own.minX == box.minX && own.minY == box.minY && own.minZ == box.minZ
++            && own.maxX == box.maxX && own.maxY == box.maxY && own.maxZ == box.maxZ
++            && this.position.x == position.x && this.position.y == position.y && this.position.z == position.z;
++    }
++
++    boolean isSamePlace(final AABB box, final Vec3 position, final double fall) {
++        return this.fall == fall && this.isSameBox(box, position);
++    }
++
++    void setPlace(final AABB box, final Vec3 position, final double fall) {
++        this.box = box;
++        this.position = position;
++        this.fall = fall;
++        this.pause = 0;
++        this.forget();
++    }
++
++    private void forget() {
++        this.collided = null;
++        this.supporting = null;
++    }
++
++    boolean isKnown(final Level level) {
++        if (this.collided == null) {
++            return false;
++        }
++        if (this.isUnchanged(level)) {
++            return true;
++        }
++        this.forget();
++        this.pause = PAUSE;
++        return false;
++    }
++
++    boolean isPaused() {
++        if (this.pause == 0) {
++            return false;
++        }
++        this.pause--;
++        return true;
++    }
++
++    /** The sideways movement is zero, but may be a negative one, which the collision leaves as it is. */
++    Vec3 collided(final Vec3 movement) {
++        return new Vec3(movement.x, this.collided.y, movement.z);
++    }
++
++    /** Only a fall that the blocks stop at once leaves the entity where it is. */
++    boolean setCollided(final Vec3 collided) {
++        this.collided = collided.x == 0.0 && collided.y == 0.0 && collided.z == 0.0 ? collided : null;
++        return this.collided != null;
++    }
++
++    @Nullable Optional<BlockPos> supporting() {
++        return this.supporting;
++    }
++
++    void setSupporting(final Optional<BlockPos> supporting) {
++        this.supporting = supporting;
++    }
++
++    private boolean isOnlyBlocks(final Level level) {
++        return ((ChunkSystemLevel)level).moonrise$getEntityLookup().isNothingHardIn(this.query)
++            && !CollisionUtil.isCollidingWithBorder(level.getWorldBorder(), this.query);
++    }
++
++    private boolean isUnchanged(final Level level) {
++        if (!this.isOnlyBlocks(level)) {
++            return false;
++        }
++
++        int i = 0;
++        for (int chunkZ = this.minChunkZ; chunkZ <= this.maxChunkZ; chunkZ++) {
++            for (int chunkX = this.minChunkX; chunkX <= this.maxChunkX; chunkX++) {
++                final LevelChunkSection[] sections = sections(level, chunkX, chunkZ);
++                if (sections == null) {
++                    return false;
++                }
++                for (int index = this.minSectionIndex; index <= this.maxSectionIndex; index++, i++) {
++                    final PalettedContainer<BlockState> states = sections[index].getStates();
++                    if (states != this.containers[i] || states.version != this.versions[i]) {
++                        return false;
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    private static LevelChunkSection @Nullable [] sections(final Level level, final int chunkX, final int chunkZ) {
++        if (!TickThread.isTickThreadFor(level, chunkX, chunkZ, 4)) {
++            return null; // a wall for the collision
++        }
++        final ChunkAccess chunk = level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
++        return chunk == null ? null : chunk.getSections();
++    }
++
++    /** Remembers the blocks that the collision and the search for the supporting block look at, the same ones for both. False if that is not enough. */
++    boolean remember(final Entity entity) {
++        this.forget();
++        this.pause = PAUSE;
++        final boolean remembered = this.rememberBlocks(entity);
++        if (remembered) {
++            this.pause = 0;
++        }
++        return remembered;
++    }
++
++    private boolean rememberBlocks(final Entity entity) {
++        final Level level = entity.level();
++        if (CollisionUtil.LazyEntityCollisionContext.useEntityCollisionShape(level, entity)) {
++            return false;
++        }
++
++        this.query = CollisionUtil.cutDownwards(this.box, this.fall);
++        final int minX = Mth.floor(this.query.minX - CollisionUtil.COLLISION_EPSILON) - 1;
++        final int minY = Mth.floor(this.query.minY - CollisionUtil.COLLISION_EPSILON) - 1;
++        final int minZ = Mth.floor(this.query.minZ - CollisionUtil.COLLISION_EPSILON) - 1;
++        final int maxX = Mth.floor(this.query.maxX + CollisionUtil.COLLISION_EPSILON) + 1;
++        final int maxY = Mth.floor(this.query.maxY + CollisionUtil.COLLISION_EPSILON) + 1;
++        final int maxZ = Mth.floor(this.query.maxZ + CollisionUtil.COLLISION_EPSILON) + 1;
++        if (((long)maxX - minX + 1L) * ((long)maxY - minY + 1L) * ((long)maxZ - minZ + 1L) > MAX_BLOCKS
++            || minY >> 4 < WorldUtil.getMinSection(level) || maxY >> 4 > WorldUtil.getMaxSection(level) || !this.isOnlyBlocks(level)) {
++            return false;
++        }
++
++        this.minChunkX = minX >> 4;
++        this.minChunkZ = minZ >> 4;
++        this.maxChunkX = maxX >> 4;
++        this.maxChunkZ = maxZ >> 4;
++        this.minSectionIndex = (minY >> 4) - WorldUtil.getMinSection(level);
++        this.maxSectionIndex = (maxY >> 4) - WorldUtil.getMinSection(level);
++        if ((this.maxChunkX - this.minChunkX + 1) * (this.maxChunkZ - this.minChunkZ + 1) * (this.maxSectionIndex - this.minSectionIndex + 1) > MAX_SECTIONS) {
++            return false;
++        }
++
++        int i = 0;
++        for (int chunkZ = this.minChunkZ; chunkZ <= this.maxChunkZ; chunkZ++) {
++            for (int chunkX = this.minChunkX; chunkX <= this.maxChunkX; chunkX++) {
++                final LevelChunkSection[] sections = sections(level, chunkX, chunkZ);
++                if (sections == null) {
++                    return false;
++                }
++                for (int index = this.minSectionIndex; index <= this.maxSectionIndex; index++, i++) {
++                    final PalettedContainer<BlockState> states = sections[index].getStates();
++                    this.containers[i] = states;
++                    this.versions[i] = states.version; // before the content
++                    final int sectionY = index + WorldUtil.getMinSection(level);
++                    for (int y = Math.max(minY, sectionY << 4), yEnd = Math.min(maxY, (sectionY << 4) + 15); y <= yEnd; y++) {
++                        for (int z = Math.max(minZ, chunkZ << 4), zEnd = Math.min(maxZ, (chunkZ << 4) + 15); z <= zEnd; z++) {
++                            for (int x = Math.max(minX, chunkX << 4), xEnd = Math.min(maxX, (chunkX << 4) + 15); x <= xEnd; x++) {
++                                final BlockState state = states.get((y & 15) << 8 | (z & 15) << 4 | x & 15);
++                                if (!((CollisionBlockState)state).moonrise$emptyContextCollisionShape() && !hasOwnShape(state)) {
++                                    return false;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    void checkCollision(final Entity entity, final Vec3 now) {
++        OptCheck.count("restingCollision.hit");
++        if (now.x != 0.0 || now.z != 0.0 || Double.doubleToRawLongBits(now.y) != Double.doubleToRawLongBits(this.collided.y)) {
++            OptCheck.fail("restingCollision", entity + " moves " + now + " and not " + this.collided);
++        }
++    }
++
++    void checkSupporting(final Entity entity, final Optional<BlockPos> now) {
++        OptCheck.count("restingCollision.supporting");
++        if (!now.equals(this.supporting)) {
++            OptCheck.fail("restingCollision", entity + " stands on " + now + " and not " + this.supporting);
++        }
++    }
++}
