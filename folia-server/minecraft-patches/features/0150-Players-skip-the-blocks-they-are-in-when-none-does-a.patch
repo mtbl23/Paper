@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:29:57 -0500
+Subject: [PATCH] Players: skip the blocks they are in when none does anything
+
+A player is told about every block it is inside of, for the advancements
+that wait for one, so the shortcut for blocks without an effect never
+applied to players. Ask the advancements of the player whether they wait
+for one of the blocks around instead.
+
+-Dopt.playerInsideBlocks.off=true, -Dopt.playerInsideBlocks.check=true
+
+diff --git a/net/minecraft/server/PlayerAdvancements.java b/net/minecraft/server/PlayerAdvancements.java
+index df4f74ccedd50fe50c857128d1cf73b92a64cda1..aa7ad97a1b0d22e2486358ce878b33bf257a88c7 100644
+--- a/net/minecraft/server/PlayerAdvancements.java
++++ b/net/minecraft/server/PlayerAdvancements.java
+@@ -80,6 +80,7 @@ public class PlayerAdvancements {
+ 
+     public void clearTriggers() {
+         this.activeTriggers.clear();
++        this.onListenersChanged(); // Player inside blocks
+     }
+ 
+     public void reload(final ServerAdvancementManager manager) {
+@@ -341,7 +342,38 @@ public class PlayerAdvancements {
+         return (Map<PlayerAdvancements.TriggerInstanceKey, T>)this.activeTriggers.computeIfAbsent(type, var0 -> new HashMap<>());
+     }
+ 
++    // Player inside blocks start
++    private net.minecraft.advancements.triggers.EnterBlockTrigger.TriggerInstance @Nullable [] enterBlock; // what waits for a block, null after a change
++    private net.minecraft.world.level.block.state.@Nullable BlockState notAwaited; // the last state that nothing waits for
++
++    /** Whether being inside such a block can fulfil something. Without that {@link ServerPlayer#onInsideBlock} has no effect. */
++    public boolean isAwaitingBlock(final net.minecraft.world.level.block.state.BlockState state) {
++        if (state == this.notAwaited) {
++            return false;
++        }
++        if (this.enterBlock == null) {
++            final Map<PlayerAdvancements.TriggerInstanceKey, net.minecraft.advancements.triggers.EnterBlockTrigger.TriggerInstance> listeners
++                = this.getTriggerMapForType(net.minecraft.advancements.triggers.CriteriaTriggers.ENTER_BLOCK);
++            this.enterBlock = listeners == null ? new net.minecraft.advancements.triggers.EnterBlockTrigger.TriggerInstance[0]
++                : listeners.values().toArray(new net.minecraft.advancements.triggers.EnterBlockTrigger.TriggerInstance[0]);
++        }
++        for (final net.minecraft.advancements.triggers.EnterBlockTrigger.TriggerInstance instance : this.enterBlock) {
++            if (instance.matches(state)) {
++                return true;
++            }
++        }
++        this.notAwaited = state;
++        return false;
++    }
++
++    private void onListenersChanged() {
++        this.enterBlock = null;
++        this.notAwaited = null;
++    }
++    // Player inside blocks end
++
+     private <T extends CriterionTriggerInstance> void addListener(final Criterion<T> typeAndInstance, final PlayerAdvancements.TriggerInstanceKey criterion) {
++        this.onListenersChanged(); // Player inside blocks
+         this.getOrCreateTriggerMapForType(typeAndInstance.trigger()).put(criterion, typeAndInstance.triggerInstance());
+     }
+ 
+@@ -350,6 +382,7 @@ public class PlayerAdvancements {
+     }
+ 
+     private <T extends CriterionTriggerInstance> void removeListener(final CriterionTrigger<T> type, final PlayerAdvancements.TriggerInstanceKey criterion) {
++        this.onListenersChanged(); // Player inside blocks
+         Map<PlayerAdvancements.TriggerInstanceKey, T> map = this.getTriggerMapForType(type);
+         if (map != null) {
+             map.remove(criterion);
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index b60146e5179e26df2574b2371141de1353d1f745..cef001e851b3090e343184c4065a6374bcb26513 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1865,6 +1865,9 @@ public abstract class Entity
+             try {
+                 for (Class<?> clazz = type; clazz != null && clazz != Entity.class; clazz = clazz.getSuperclass()) {
+                     for (final java.lang.reflect.Method method : clazz.getDeclaredMethods()) {
++                        if (PLAYER_INSIDE_BLOCKS && clazz == net.minecraft.server.level.ServerPlayer.class && method.getName().equals("onInsideBlock")) {
++                            continue; // Player inside blocks
++                        }
+                         if (method.getName().equals("onInsideBlock") || method.getName().equals("makeBoundingBox")) {
+                             return true;
+                         }
+@@ -1878,6 +1881,14 @@ public abstract class Entity
+         }
+     };
+     private final boolean observesInsideBlocks = OBSERVES_INSIDE_BLOCKS.get(this.getClass());
++    // Player inside blocks start - what a player does with the blocks it is in is known: ask whether an advancement waits for one of them
++    private static final boolean PLAYER_INSIDE_BLOCKS = !Boolean.getBoolean("opt.playerInsideBlocks.off");
++    private static final boolean CHECK_PLAYER_INSIDE_BLOCKS = Boolean.getBoolean("opt.playerInsideBlocks.check");
++
++    private boolean isCheckingInertBlocks() {
++        return CHECK_INERT_INSIDE_BLOCKS || CHECK_PLAYER_INSIDE_BLOCKS && this instanceof net.minecraft.server.level.ServerPlayer;
++    }
++    // Player inside blocks end
+ 
+     /**
+      * Whether every block that the boxes of the movements touch is one that does nothing to an entity inside. Usually it is air, grass or the like,
+@@ -1908,6 +1919,7 @@ public abstract class Entity
+             maxZ = Math.max(maxZ, Math.max(from.z, to.z));
+         }
+ 
++        final net.minecraft.server.PlayerAdvancements advancements = this instanceof final net.minecraft.server.level.ServerPlayer player ? player.getAdvancements() : null; // Player inside blocks
+         final double margin = 1.0E-4;
+         final double halfWidth = this.dimensions.width() / 2.0F + margin;
+         final int x0 = Mth.floor(minX - halfWidth);
+@@ -1941,7 +1953,8 @@ public abstract class Entity
+                     for (int y = Math.max(y0, sectionY << 4), yEnd = Math.min(y1, (sectionY << 4) + 15); y <= yEnd; ++y) {
+                         for (int z = Math.max(z0, chunkZ << 4), zEnd = Math.min(z1, (chunkZ << 4) + 15); z <= zEnd; ++z) {
+                             for (int x = Math.max(x0, chunkX << 4), xEnd = Math.min(x1, (chunkX << 4) + 15); x <= xEnd; ++x) {
+-                                if (!states.get((y & 15) << 8 | (z & 15) << 4 | x & 15).hasNoInsideEffect()) {
++                                final BlockState state = states.get((y & 15) << 8 | (z & 15) << 4 | x & 15);
++                                if (!state.hasNoInsideEffect() || advancements != null && !state.isAir() && advancements.isAwaitingBlock(state)) { // Player inside blocks
+                                     return false;
+                                 }
+                             }
+@@ -1960,18 +1973,28 @@ public abstract class Entity
+         return worldData == null || worldData.captureTreeGeneration;
+     }
+ 
++    // Player inside blocks start - for the check, without what isAwaitingBlock remembers
++    private boolean isAwaiting(final BlockState state) {
++        if (!(this instanceof final net.minecraft.server.level.ServerPlayer player) || state.isAir()) {
++            return false;
++        }
++        final var listeners = player.getAdvancements().getTriggerMapForType(net.minecraft.advancements.triggers.CriteriaTriggers.ENTER_BLOCK);
++        return listeners != null && listeners.values().stream().anyMatch(instance -> instance.matches(state));
++    }
++    // Player inside blocks end
++
+     private boolean checkingInertBlocks; // only with opt.insideBlocks.check: the normal path runs although it should find nothing
+ 
+     private void checkInsideBlocks(final List<Entity.Movement> movements, final InsideBlockEffectApplier.StepBasedCollector effectCollector) {
+         if (this.isAffectedByBlocks()) {
+             if (SKIP_INERT_INSIDE_BLOCKS && this.areInsideBlocksInert(movements)) {
+-                if (!CHECK_INERT_INSIDE_BLOCKS) {
++                if (!this.isCheckingInertBlocks()) { // Player inside blocks
+                     return;
+                 }
+ 
+                 this.checkingInertBlocks = true;
+-                io.papermc.paper.optcheck.OptCheck.count("insideBlocks.inert");
+-            } else if (CHECK_INERT_INSIDE_BLOCKS) {
++                io.papermc.paper.optcheck.OptCheck.count(this instanceof net.minecraft.server.level.ServerPlayer ? "playerInsideBlocks.inert" : "insideBlocks.inert"); // Player inside blocks
++            } else if (this.isCheckingInertBlocks()) { // Player inside blocks
+                 this.checkingInertBlocks = false;
+                 io.papermc.paper.optcheck.OptCheck.count("insideBlocks.normal");
+             }
+@@ -2036,7 +2059,7 @@ public abstract class Entity
+                 // Folia end - region threading
+                 iterations.set(iteration);
+                 BlockState state = this.level().getBlockState(blockIntersection);
+-                if (CHECK_INERT_INSIDE_BLOCKS && this.checkingInertBlocks && !state.hasNoInsideEffect()) {
++                if (this.checkingInertBlocks && this.isCheckingInertBlocks() && (!state.hasNoInsideEffect() || this.isAwaiting(state))) { // Player inside blocks
+                     io.papermc.paper.optcheck.OptCheck.fail("insideBlocks", this + " would have skipped " + state + " at " + blockIntersection);
+                 }
+                 if (state.isAir()) {
