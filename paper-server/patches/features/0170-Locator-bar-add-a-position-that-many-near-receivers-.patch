@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:12:05 -0500
+Subject: [PATCH] Locator bar: add a position that many near receivers are told
+ once to the log
+
+At the end of the tick a source that got too far from the place its near
+receivers have told each of them: the same packet, but with the state of the
+connection, the thread and the world looked up again for every one. Now the
+receivers of one source are collected as bits and the packet is added once to
+the packet log that the tracker uses. The log is opened for the end of the tick
+and handed over to the batches of the connections right after it, before the
+players are flushed. Anything else that is sent to a player meanwhile takes what
+the log has for it first, so the order for each player is the same. Fewer than 4
+receivers, those with something in their queue and those the log can not serve
+are sent to one by one as before.
+
+EXACT: the same packets in the same order for every player, and one flush.
+
+Needs opt.waypointLazy, opt.waypointSeen and opt.crowdLog.
+-Dopt.waypointShare.off=true sends to each of them. .check=true tests that every
+number is the one of its receiver; .check of crowdLog compares what each player
+gets from the log with a list of its own.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index ad96fb877d0c294656adb038d9f400ee0e7fc63a..035ddd26611c9f7c6a286930e3913835c80a32e6 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -839,6 +839,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+     // waypoint flush end
+ 
++    /** True if what the packet log hands over for this connection is flushed soon, as with sendWithoutHurry. */
++    public boolean canShareWaypoints() { // waypoint share
++        return WAYPOINTS_WAIT && this.isFlushedEveryTick();
++    }
++
+     private void flush() {
+         this.drainBatch(); // sub-track
+         if (this.channel.eventLoop().inEventLoop()) {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 0e5142977e91610bd08e7b8f6f289f329a93f4d7..d1255d4a177fc52f707ab80288d6054d26ec3534 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1351,6 +1351,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         }
+     }
+ 
++    // waypoint share start
++    /** Before the locator bar tells many players the same; null if it has to send to each of them. The numbers of the players hold until endSharing. */
++    public @Nullable CrowdViewers beginSharing() {
++        return this.crowdViewers.beginSharing() ? this.crowdViewers : null;
++    }
++    // waypoint share end
++
+     /** The place of the player in TrackedEntity#viewerBits, -1 without one. */ // waypoint seen
+     public int viewerNumber(final ServerPlayer player) {
+         return this.crowdViewers.slotOf(player.connection);
+diff --git a/net/minecraft/server/level/CrowdViewers.java b/net/minecraft/server/level/CrowdViewers.java
+index 6843464aa13c22ab25ba85227918dc4eed8f5f4f..566b4d5903570c03278dfdff1e40ac6765676c3b 100644
+--- a/net/minecraft/server/level/CrowdViewers.java
++++ b/net/minecraft/server/level/CrowdViewers.java
+@@ -649,6 +649,76 @@ public final class CrowdViewers {
+         return true;
+     }
+ 
++    // waypoint share start
++    /** Opens the packet batches and the log outside of the tracker. Only the numbers and who can take part are read, the tracker reads the rest again. */
++    boolean beginSharing() {
++        final List<ServerPlayer> list = this.level.players();
++        if (!LOG || this.open || list.size() < MIN_PLAYERS || !io.papermc.paper.util.MCUtil.isMainThread()) {
++            return false;
++        }
++        Connection.beginBatch();
++        this.number(list, list.size());
++        this.loggable = new long[this.words];
++        this.allLoggable = true;
++        ++this.loggableRun;
++        for (int slot = 0; slot < this.count; ++slot) {
++            final ServerGamePacketListenerImpl listener = this.players[slot].connection;
++            if (listener != null && listener.canUsePacketLog() && listener.connection.canShareWaypoints()) {
++                this.loggable[slot >> 6] |= 1L << slot;
++            } else {
++                this.allLoggable = false;
++            }
++        }
++        return true;
++    }
++
++    /** Hands over what was shared to the connections, which are flushed later, as always. */
++    public void endSharing() {
++        this.closeLog();
++        this.ready = false;
++        Connection.endBatch();
++    }
++
++    /** Sends a packet that never changes any more to all players with these numbers, after everything that was sent to them before. The bits must not change afterwards. */
++    public void share(final Packet<?> packet, final long[] receivers, final boolean useLog) {
++        if (this.log != null && this.log.takeOvertaking()) {
++            this.dropQueued();
++        }
++        long[] logged = NOBODY;
++        if (useLog && PacketLog.accepts(packet)) {
++            do { // again without those that can not take part after all
++                logged = receivers.clone();
++                for (int word = 0; word < logged.length; ++word) {
++                    logged[word] &= this.loggable[word];
++                }
++            } while (!this.attach(logged));
++        }
++        for (int word = 0; word < receivers.length; ++word) {
++            final long inLog = logged == NOBODY ? 0L : logged[word];
++            if (PacketLog.CHECK) {
++                for (long left = inLog; left != 0L; left &= left - 1L) {
++                    this.players[(word << 6) + Long.numberOfTrailingZeros(left)].connection.connection.expectLogged(this.log, packet);
++                }
++            }
++            for (long left = receivers[word] & ~inLog; left != 0L; left &= left - 1L) {
++                Connection.sendWithoutHurry(this.connections[(word << 6) + Long.numberOfTrailingZeros(left)], packet);
++            }
++        }
++        if (logged != NOBODY) {
++            this.log.add(packet, logged);
++        }
++    }
++
++    public int numbers() {
++        return this.words;
++    }
++
++    /** Only for the check. */
++    public boolean isNumberOf(final int number, final ServerPlayer player) {
++        return number < this.count && this.connections[number] == player.connection && this.players[number] == player;
++    }
++    // waypoint share end
++
+     /** False if some of them have something in their queue: these are not loggable any more, all others take part. */
+     private boolean attach(final long[] recipients) {
+         if (this.log == null) {
+diff --git a/net/minecraft/server/waypoints/WaypointPairs.java b/net/minecraft/server/waypoints/WaypointPairs.java
+index 6195bc0d94140bf9b5ad579d6dd392610a471968..dfd8ffdcf277c57354b86ae54418a7e1c52ec4ee 100644
+--- a/net/minecraft/server/waypoints/WaypointPairs.java
++++ b/net/minecraft/server/waypoints/WaypointPairs.java
+@@ -66,6 +66,16 @@ final class WaypointPairs {
+     private static final boolean SEEN = !Boolean.getBoolean("opt.waypointSeen.off");
+     private static final boolean SEEN_CHECK = Boolean.getBoolean("opt.waypointSeen.check");
+     private static final long[] ASK = new long[0];
++    // waypoint share start
++    private static final boolean SHARE = !Boolean.getBoolean("opt.waypointShare.off");
++    private static final boolean SHARE_CHECK = Boolean.getBoolean("opt.waypointShare.check");
++    private static final int MIN_SHARED = 4; // for fewer receivers of one packet it is cheaper to send to each of them
++    private net.minecraft.server.level.@Nullable CrowdViewers sharing; // within endTick
++    private boolean collecting; // while the near receivers of one source are told
++    private net.minecraft.network.protocol.game.@Nullable ClientboundTrackedWaypointPacket shared; // not sent yet
++    private long @Nullable [] sharedBits; // the numbers of its receivers
++    private int sharedCount;
++    // waypoint share end
+     private boolean ending; // within endTick, where nobody comes, goes or gets another number
+     // waypoint seen end
+ 
+@@ -542,6 +552,13 @@ final class WaypointPairs {
+             this.handleMissed(this.sources.get(i));
+         }
+ 
++        // waypoint share start
++        if (SHARE && LAZY && SEEN && !this.movedNodes.isEmpty()) {
++            final ServerPlayer first = this.receivers.isEmpty() ? null : this.receivers.getFirst().player;
++            this.sharing = first != null && this.isHere(first) ? first.level().getChunkSource().chunkMap.beginSharing() : null;
++        }
++        try {
++        // waypoint share end
+         // waypoint seen start
+         if (LAZY && SEEN) {
+             this.ending = true;
+@@ -567,6 +584,14 @@ final class WaypointPairs {
+             this.tellNearReceivers(node);
+         }
+         this.movedNodes.clear();
++        // waypoint share start
++        } finally {
++            if (this.sharing != null) {
++                this.sharing.endSharing();
++                this.sharing = null;
++            }
++        }
++        // waypoint share end
+         // waypoint due start
+         for (int i = 0; i < this.farMovedNodes.size(); i++) {
+             final Node node = this.farMovedNodes.get(i);
+@@ -726,9 +751,12 @@ final class WaypointPairs {
+         if (node.mixed || node.restartIcon != null || !node.position.equals(node.toldPosition)) {
+             if (LAZY) this.prepareWaiting(node); // waypoint lazy
+             final Links near = node.outNear;
++            this.collecting = this.sharing != null; // waypoint share
+             for (int i = 0; i < near.size; i++) {
+                 tell(near.links[i]);
+             }
++            this.sendShared(); // waypoint share
++            this.collecting = false; // waypoint share
+         }
+         node.moved = false;
+         node.mixed = false;
+@@ -736,7 +764,7 @@ final class WaypointPairs {
+         node.toldPosition = null;
+     }
+ 
+-    private static void tell(final Link link) {
++    private void tell(final Link link) {
+         final Node source = link.source;
+         if (source.moved) {
+             // waypoint lazy start
+@@ -749,17 +777,47 @@ final class WaypointPairs {
+     }
+ 
+     // waypoint lazy start
+-    private static void tellPlace(final Link link, final WaypointTransmitter.EntityBlockConnection connection) {
++    private void tellPlace(final Link link, final WaypointTransmitter.EntityBlockConnection connection) {
+         if (!connection.isBehind()) {
+             setBehind(link, false);
+         } else if (LAZY && mayWait(link, connection)) {
+             setBehind(link, true);
+         } else {
++            if (this.collecting && link.receiver.number >= 0) this.collect(link, connection); else // waypoint share
+             connection.catchUp();
+             setBehind(link, false);
+         }
+     }
+ 
++    // waypoint share start
++    private void collect(final Link link, final WaypointTransmitter.EntityBlockConnection connection) {
++        final int number = link.receiver.number;
++        if (SHARE_CHECK) {
++            OptCheck.count("waypointShare");
++            if (!this.sharing.isNumberOf(number, link.receiver.player)) {
++                OptCheck.fail("waypointShare", number + " is not " + link.receiver.player);
++            }
++        }
++        final net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket packet = connection.takeCatchUp();
++        if (packet != this.shared) { // the same object as long as the place and the icon are the same
++            this.sendShared();
++            this.shared = packet;
++            this.sharedBits = new long[this.sharing.numbers()];
++        }
++        this.sharedBits[number >> 6] |= 1L << number;
++        ++this.sharedCount;
++    }
++
++    private void sendShared() {
++        if (this.shared != null) {
++            this.sharing.share(this.shared, this.sharedBits, this.sharedCount >= MIN_SHARED);
++            this.shared = null;
++            this.sharedBits = null;
++            this.sharedCount = 0;
++        }
++    }
++    // waypoint share end
++
+     private static void setBehind(final Link link, final boolean behind) {
+         if (link.behind != behind) {
+             link.behind = behind;
+@@ -858,7 +916,7 @@ final class WaypointPairs {
+         }
+     }
+ 
+-    private static void lookAtWaiting(final Links near) {
++    private void lookAtWaiting(final Links near) {
+         for (int i = 0; i < near.size; i++) {
+             final Link link = near.links[i];
+             if (link.behind) {
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 7ed5373e25bb6b6b962f785588cfa4e53b20e0fd..9ca11c0e691f12cf4c56c25db1af9c7df5a386e1 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -435,6 +435,17 @@ public interface WaypointTransmitter extends Waypoint {
+             return this.sentIcon.style == net.minecraft.world.waypoints.WaypointStyleAssets.DEFAULT;
+         }
+ 
++        // waypoint share start
++        /** What catchUp sends, for the caller to send it; only if this connection is behind. */
++        public ClientboundTrackedWaypointPacket takeCatchUp() {
++            final ClientboundTrackedWaypointPacket packet = packet(false, this.source, this.icon, this.lastPosition);
++            if (WaypointMirror.ENABLED) WaypointMirror.sent(this.receiver, packet);
++            this.sentPosition = this.lastPosition;
++            this.checkSent();
++            return packet;
++        }
++        // waypoint share end
++
+         /** Tells the receiver where the source is, if it does not have that already. */
+         public void catchUp() {
+             if (this.isBehind()) {
