@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:04:49 -0500
+Subject: [PATCH] Chunk system: unload full chunks behind a player
+
+When a player walks on, the chunks behind stay in memory although nobody
+can access them any more, because their holders are kept for the chunks
+nearby. After a walk these are half of all full chunks. Holders at the
+edge never had a chunk, so a holder without one is nothing new.
+
+A full chunk that has been inaccessible for 10 seconds is now saved and
+unloaded in the three stages of a normal unload, only its holder stays.
+Whoever needs the chunk again loads it, also in the middle of the unload,
+as after any unload. The poi data stays, because searches would load it
+at once and wait for it, but it is saved together with the chunk.
+
+A chunk is kept if any condition of a normal unload keeps it, if it has a
+ticket of its own (players and light have one), and if it is so near that
+light of others can still reach it (level 33 and 34). Those that cannot
+be unloaded yet are tried again after the same time.
+
+Every region has a queue of the holders, that only it uses, and it moves
+with them in merges and splits. No more than 20 chunks for each region
+and tick.
+
+-Dopt.chunksBehind.off=true keeps them, -Dopt.chunksBehind.seconds=N sets
+the time, -Dopt.chunksBehind.check=true compares every chunk that comes
+back with what it was, and counts loads that would not have been needed.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 68a9fda32c09c067c0bdb3436be5a33852392d46..29a4c859bc662ec72009c7c8a918c4c4537dd097 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -95,6 +95,7 @@ public final class ChunkHolderManager {
+     // Folia start - region threading
+     public static final class HolderManagerRegionData {
+         private final ArrayDeque<NewChunkHolder> pendingFullLoadUpdate = new ArrayDeque<>();
++        private final ChunksBehind chunksBehind = new ChunksBehind(); // Chunks behind
+         private final ObjectRBTreeSet<NewChunkHolder> autoSaveQueue = new ObjectRBTreeSet<>((final NewChunkHolder c1, final NewChunkHolder c2) -> {
+             if (c1 == c2) {
+                 return 0;
+@@ -119,6 +120,7 @@ public final class ChunkHolderManager {
+         public void merge(final HolderManagerRegionData into, final long tickOffset) {
+             // Order doesn't really matter for the pending full update...
+             into.pendingFullLoadUpdate.addAll(this.pendingFullLoadUpdate);
++            this.chunksBehind.mergeInto(into.chunksBehind); // Chunks behind
+ 
+             // We need to copy the set to iterate over, because modifying the field used in compareTo while iterating
+             // will destroy the result from compareTo (However, the set is not destroyed _after_ iteration because a constant
+@@ -141,6 +143,15 @@ public final class ChunkHolderManager {
+                 } // else: fullLoadUpdate is an unloaded chunk holder
+             }
+ 
++            // Chunks behind start
++            for (final ChunksBehind.Entry entry : this.chunksBehind.entries()) {
++                final HolderManagerRegionData data = regionToData.get(CoordinateUtils.getChunkKey(entry.holder().chunkX >> chunkToRegionShift, entry.holder().chunkZ >> chunkToRegionShift));
++                if (data != null) {
++                    data.chunksBehind.addSplit(entry);
++                } // else: an unloaded chunk holder
++            }
++            // Chunks behind end
++
+             for (final NewChunkHolder autoSave : this.autoSaveQueue) {
+                 final int regionCoordinateX = autoSave.chunkX >> chunkToRegionShift;
+                 final int regionCoordinateZ = autoSave.chunkZ >> chunkToRegionShift;
+@@ -1336,6 +1347,85 @@ public final class ChunkHolderManager {
+         this.chunkHolders.remove(CoordinateUtils.getChunkKey(holder.chunkX, holder.chunkZ));
+     }
+ 
++    // Chunks behind start
++    void addBehind(final NewChunkHolder holder) {
++        if (ChunksBehind.ENABLED) {
++            this.getCurrentRegionData().chunksBehind.add(holder);
++        }
++    }
++
++    /** Unloads the full chunks that have been inaccessible for a while but whose holder is still needed. As processUnloads, in the same three stages. */
++    public void unloadChunksBehind() {
++        final ChunksBehind chunksBehind = this.getCurrentRegionData().chunksBehind;
++        if (chunksBehind.isEmpty()) {
++            return;
++        }
++        if (BLOCK_TICKET_UPDATES.get() == Boolean.TRUE) {
++            throw new IllegalStateException("Cannot unload chunks recursively");
++        }
++
++        final long now = System.nanoTime();
++        NewChunkHolder holder = chunksBehind.next(now);
++        if (holder == null) {
++            return;
++        }
++        // so that no ticket goes missed that was added before this call, see processUnloads
++        this.processTicketUpdates();
++        for (int i = 0; holder != null; holder = ++i < ChunksBehind.MAX_PER_TICK ? chunksBehind.next(now) : null) {
++            this.unloadChunkBehind(holder, chunksBehind);
++        }
++    }
++
++    private void unloadChunkBehind(final NewChunkHolder holder, final ChunksBehind chunksBehind) {
++        if (holder.getChunkStatus() != FullChunkStatus.INACCESSIBLE) {
++            return; // it gets a new time when it is inaccessible again
++        }
++
++        final NewChunkHolder.UnloadState state;
++        ReentrantAreaLock.Node ticketLock = this.ticketLockArea.lock(holder.chunkX, holder.chunkZ);
++        try {
++            final ReentrantAreaLock.Node scheduleLock = this.taskScheduler.schedulingLockArea.lock(holder.chunkX, holder.chunkZ);
++            try {
++                String blockedBy = holder.isSafeToDropChunk();
++                if (blockedBy == null) {
++                    // A ticket right here means that somebody uses this chunk: players keep those they have loaded, light its work
++                    final TicketSet tickets = this.tickets.get(CoordinateUtils.getChunkKey(holder.chunkX, holder.chunkZ));
++                    blockedBy = tickets == null || tickets.isEmpty() ? null : "ticket";
++                }
++                if (blockedBy != null) {
++                    if (!blockedBy.equals("no_full_chunk")) {
++                        chunksBehind.add(holder); // later
++                    }
++                    return;
++                }
++                if (ChunksBehind.CHECK) {
++                    ChunksBehind.checkDrop(holder, holder.getCurrentChunk());
++                }
++                state = holder.unloadStage1(true);
++            } finally {
++                this.taskScheduler.schedulingLockArea.unlock(scheduleLock);
++            }
++        } finally {
++            this.ticketLockArea.unlock(ticketLock);
++        }
++
++        final Boolean before = this.blockTicketUpdates();
++        try {
++            holder.unloadStage2(state);
++            holder.savePoiOfDroppedChunk(state.chunk());
++        } finally {
++            this.unblockTicketUpdates(before);
++        }
++
++        final ReentrantAreaLock.Node scheduleLock = this.taskScheduler.schedulingLockArea.lock(holder.chunkX, holder.chunkZ);
++        try {
++            holder.afterDroppedChunk();
++        } finally {
++            this.taskScheduler.schedulingLockArea.unlock(scheduleLock);
++        }
++    }
++    // Chunks behind end
++
+     // note: never call while inside the chunk system, this will absolutely break everything
+     public void processUnloads() {
+         TickThread.ensureTickThread("Cannot unload chunks off-main");
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunksBehind.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunksBehind.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c78c07952155b97fe109adce48ee06bbc03729b
+--- /dev/null
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunksBehind.java
+@@ -0,0 +1,133 @@
++package ca.spottedleaf.moonrise.patches.chunk_system.scheduling;
++
++import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.ArrayDeque;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.TimeUnit;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.ListTag;
++import net.minecraft.nbt.Tag;
++import net.minecraft.server.level.ChunkLevel;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.status.ChunkStatus;
++import net.minecraft.world.level.chunk.storage.SerializableChunkData;
++
++/**
++ * Full chunks that nobody can access any more, but whose holder stays because of the chunks nearby: after some time they are saved and
++ * unloaded like any other chunk, and the holder goes on without a chunk, as those at the edge of the loaded area do.
++ * <p>
++ * Every region has a queue of the holders that became inaccessible, oldest first. Only the region that owns the holder uses it, and the
++ * field {@link NewChunkHolder#behind}: an entry counts as long as that field points to it.
++ */
++public final class ChunksBehind {
++
++    static final boolean ENABLED = !Boolean.getBoolean("opt.chunksBehind.off");
++    public static final boolean CHECK = Boolean.getBoolean("opt.chunksBehind.check");
++    private static final long DELAY = TimeUnit.MILLISECONDS.toNanos((long)(1000.0 * Double.parseDouble(System.getProperty("opt.chunksBehind.seconds", "10"))));
++    /** For each region and tick. A few ticks more do not matter, a long tick after somebody teleported away does. */
++    static final int MAX_PER_TICK = 20;
++    /**
++     * A chunk can be lit as soon as its level allows that, and light goes into the chunks next to it. Those further away than that cannot
++     * get any until their level changes.
++     */
++    static final int MIN_LEVEL = ChunkLevel.byStatus(ChunkStatus.LIGHT) + 2;
++
++    record Entry(NewChunkHolder holder, long due) {}
++
++    private final ArrayDeque<Entry> queue = new ArrayDeque<>();
++
++    void add(final NewChunkHolder holder) {
++        final Entry entry = new Entry(holder, System.nanoTime() + DELAY);
++        holder.behind = entry;
++        this.queue.addLast(entry);
++    }
++
++    /** The next holder whose time has come, or null. */
++    NewChunkHolder next(final long now) {
++        for (Entry entry; (entry = this.queue.peekFirst()) != null && (entry.holder.behind != entry || entry.due - now <= 0L);) {
++            this.queue.removeFirst();
++            if (entry.holder.behind == entry) {
++                entry.holder.behind = null;
++                return entry.holder;
++            }
++        }
++        return null;
++    }
++
++    boolean isEmpty() {
++        return this.queue.isEmpty();
++    }
++
++    /** All have the same delay, so both queues are sorted. */
++    void mergeInto(final ChunksBehind into) {
++        final ArrayDeque<Entry> other = new ArrayDeque<>(into.queue);
++        into.queue.clear();
++        while (!this.queue.isEmpty() || !other.isEmpty()) {
++            final Entry ours = this.queue.peekFirst(), theirs = other.peekFirst();
++            into.queue.addLast(theirs == null || ours != null && ours.due - theirs.due < 0L ? this.queue.removeFirst() : other.removeFirst());
++        }
++    }
++
++    Iterable<Entry> entries() {
++        return this.queue;
++    }
++
++    void addSplit(final Entry entry) {
++        this.queue.addLast(entry);
++    }
++
++    // Only for the check: what a chunk was when it was dropped has to come back when it is loaded the next time.
++
++    private record Dropped(NewChunkHolder holder, boolean saved, Map<String, Integer> content) {}
++
++    private static final Map<ServerLevel, ConcurrentHashMap<Long, Dropped>> DROPPED = new ConcurrentHashMap<>();
++
++    private static Map<String, Integer> content(final CompoundTag tag) {
++        final Map<String, Integer> ret = new HashMap<>();
++        for (final Map.Entry<String, Tag> entry : tag.entrySet()) {
++            if (!entry.getKey().equals("LastUpdate") && !entry.getKey().equals("InhabitedTime")) { // these alone are no reason to save a chunk
++                // block entities come from a hash set that is made anew at every save, their order may change
++                ret.put(entry.getKey(), entry.getValue() instanceof ListTag list && entry.getKey().equals("block_entities")
++                    ? list.stream().mapToInt(Object::hashCode).sum() : entry.getValue().hashCode());
++            }
++        }
++        return ret;
++    }
++
++    static void checkDrop(final NewChunkHolder holder, final ChunkAccess chunk) {
++        OptCheck.count(chunk.isUnsaved() ? "chunksBehind.dropAndSave" : "chunksBehind.drop");
++        DROPPED.computeIfAbsent(holder.world, key -> new ConcurrentHashMap<>()).put(
++            CoordinateUtils.getChunkKey(holder.chunkX, holder.chunkZ),
++            new Dropped(holder, chunk.isUnsaved(), content(SerializableChunkData.copyOf(holder.world, chunk).write()))
++        );
++    }
++
++    public static void checkLoad(final ServerLevel world, final int chunkX, final int chunkZ, final CompoundTag tag) {
++        final Map<Long, Dropped> inWorld = DROPPED.get(world);
++        final Dropped dropped = inWorld == null ? null : inWorld.remove(CoordinateUtils.getChunkKey(chunkX, chunkZ));
++        if (dropped == null) {
++            return;
++        }
++        OptCheck.count("chunksBehind.loaded");
++        if (!dropped.holder.isGone()) { // it would still have been there
++            OptCheck.count("chunksBehind.extraLoad");
++            if (dropped.saved) {
++                OptCheck.count("chunksBehind.extraSave");
++            }
++        }
++        final Map<String, Integer> now = tag == null ? Map.of() : content(tag);
++        if (!now.equals(dropped.content)) {
++            final StringBuilder other = new StringBuilder();
++            for (final String key : dropped.content.keySet()) {
++                if (!dropped.content.get(key).equals(now.get(key))) {
++                    other.append(' ').append(key);
++                }
++            }
++            OptCheck.fail("chunksBehind", "chunk " + chunkX + " " + chunkZ + " was dropped, saved " + dropped.saved + ", and comes back with other" + other + ", tags " + now.size() + " of " + dropped.content.size());
++        }
++    }
++}
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 96ac37e91d02d032328b5c8079be495ef053ab11..f52f66b062409c71097f7d9ed54a43f30340a4d6 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -765,6 +765,37 @@ public final class NewChunkHolder {
+             return "ticket_level";
+         }
+ 
++        // Chunks behind start - split
++        return this.isUnused();
++    }
++
++    /** Unlike the rest, only used by the region: the time at which the chunk may be dropped although the holder stays. */
++    ChunksBehind.Entry behind;
++
++    /** Whether the chunk can be unloaded while the holder stays. Must hold the ticket and the scheduling lock. */
++    String isSafeToDropChunk() {
++        if (this.unloaded || this.currentGenStatus != ChunkStatus.FULL || !(this.currentChunk instanceof LevelChunk)) {
++            return "no_full_chunk";
++        }
++        if (this.oldTicketLevel > ChunkHolderManager.MAX_TICKET_LEVEL) {
++            return "unloading"; // as a whole
++        }
++        if (Math.min(this.oldTicketLevel, this.currentTicketLevel) < ChunksBehind.MIN_LEVEL) {
++            return "ticket_level";
++        }
++        if (this.pendingFullChunkStatus != FullChunkStatus.INACCESSIBLE) {
++            return "pendingfullchunkstatus";
++        }
++        return this.isUnused();
++    }
++
++    boolean isGone() {
++        return this.unloaded;
++    }
++
++    // must hold scheduling lock
++    private String isUnused() {
++        // Chunks behind end
+         // are we being used by another chunk for generation?
+         if (this.totalNeighboursUsingThisChunk != 0) {
+             return "neighbours_generating";
+@@ -888,14 +919,21 @@ public final class NewChunkHolder {
+     private UnloadState unloadState;
+ 
+     // holds schedule lock
++    // Chunks behind start
+     UnloadState unloadStage1() {
++        return this.unloadStage1(false);
++    }
++
++    /** With keepPoi the poi data stays: searches would load it again right away, and that blocks. */
++    UnloadState unloadStage1(final boolean keepPoi) {
++    // Chunks behind end
+         // because we hold the scheduling lock, we cannot actually unload anything
+         // so, what we do here instead is to null this chunk's state and setup the unload tasks
+         // the unload tasks will ensure that any loads that take place after stage1 (i.e during stage2, in which
+         // we do not hold the lock) do not load old data
+         final ChunkAccess chunk = this.currentChunk;
+         final ChunkEntitySlices entityChunk = this.entityChunk;
+-        final PoiChunk poiChunk = this.poiChunk;
++        final PoiChunk poiChunk = keepPoi ? null : this.poiChunk; // Chunks behind
+         // chunk state
+         this.currentChunk = null;
+         this.currentGenStatus = null;
+@@ -914,6 +952,7 @@ public final class NewChunkHolder {
+         this.pendingEntityChunk = null;
+ 
+         // poi chunk state
++        if (!keepPoi) // Chunks behind
+         this.poiChunk = null;
+ 
+         // priority state
+@@ -1009,6 +1048,21 @@ public final class NewChunkHolder {
+         return this.isSafeToUnload() == null;
+     }
+ 
++    // Chunks behind start
++    /** Saves the poi data at the same time as the chunk, as an unload does, although it stays. */
++    void savePoiOfDroppedChunk(final ChunkAccess chunk) {
++        if (this.poiChunk != null && this.poiChunk.isDirty() && !PlatformHooks.get().forceNoSave(chunk)) {
++            this.savePOI(this.poiChunk, false, null);
++        }
++    }
++
++    // must hold scheduling lock
++    void afterDroppedChunk() {
++        this.unloadStage3();
++        this.checkUnload();
++    }
++    // Chunks behind end
++
+     private void cancelGenTask() {
+         if (this.generationTask != null) {
+             this.generationTask.cancel();
+@@ -1321,6 +1375,7 @@ public final class NewChunkHolder {
+                     // state upgrade
+                     if (!current.isOrAfter(FullChunkStatus.FULL) && pending.isOrAfter(FullChunkStatus.FULL)) {
+                         this.updateCurrentState(FullChunkStatus.FULL);
++                        this.behind = null; // Chunks behind
+                         PlatformHooks.get().onChunkPreBorder(chunk, this.vanillaChunkHolder);
+                         this.scheduler.chunkHolderManager.ensureInAutosave(this);
+                         this.changeEntityChunkStatus(FullChunkStatus.FULL);
+@@ -1367,6 +1422,7 @@ public final class NewChunkHolder {
+                         PlatformHooks.get().onChunkNotBorder(chunk, this.vanillaChunkHolder);
+                         PlatformHooks.get().onChunkPostNotBorder(chunk, this.vanillaChunkHolder);
+                         this.updateCurrentState(FullChunkStatus.INACCESSIBLE);
++                        this.scheduler.chunkHolderManager.addBehind(this); // Chunks behind
+                     }
+                 }
+             }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+index 7463cf5bf871033a0e5f6d54dd0d427c474d7cd4..7edfd02969f95f1279f715962488d3e63f3ce90e 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+@@ -329,6 +329,11 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+ 
+         @Override
+         protected TaskResult<ReadChunk, Throwable> runOffMain(final CompoundTag data, final Throwable throwable) {
++            // Chunks behind start
++            if (ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunksBehind.CHECK && throwable == null) {
++                ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunksBehind.checkLoad(this.world, this.chunkX, this.chunkZ, data);
++            }
++            // Chunks behind end
+             if (throwable != null) {
+                 LOGGER.error("Failed to load chunk data for task: " + this.toString() + ", chunk data will be lost", throwable);
+                 return new TaskResult<>(null, null);
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 7045466b84437f632c30221dab7e3965dfd2b5bf..27e87d1e5fd6521b8c84b42c245ab3fbec9efac2 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -421,6 +421,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+     private void processUnloads(final BooleanSupplier haveTime) {
+         ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler().chunkHolderManager.processUnloads(); // Paper - rewrite chunk system
++        ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler().chunkHolderManager.unloadChunksBehind(); // Chunks behind
+         ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler().chunkHolderManager.autoSave(); // Paper - rewrite chunk system
+     }
+ 
