@@ -21,8 +21,12 @@ at once, so nothing of the same turn follows it. Buffers that somebody else may
 read are copied first. Other promises complete when the turn ends, not inside
 flush().
 
-One by one, as before: when a handler that is not the server's sits between
-"encrypt" and the socket. Velocity's cipher, as before: without AES
+A handler of its own at the start of the pipeline does the same when a handler
+below "encrypt", such as a decoder, closes or flushes from its place. A message
+that cannot be encrypted ends its connection, and only that one.
+
+One by one, as before: when a handler that is not the server's could see the
+encrypted bytes, or was put in front of that first handler. Velocity's cipher, as before: without AES
 instructions, on other systems, or when the native code fails its test at the
 start. Decryption does not change.
 
@@ -32,7 +36,7 @@ All state belongs to one connection or one event loop. Regions do not touch it.
 byte with javax.crypto.
 
 diff --git a/net/minecraft/network/CipherEncoder.java b/net/minecraft/network/CipherEncoder.java
-index fae764ffd6858c920cafd2fba4444793b4a83536..29dc2d162a9f299304d2c78f24ad2cc666875ca8 100644
+index fae764ffd6858c920cafd2fba4444793b4a83536..b405a9e6307e3588df41afb9493ea022bc621968 100644
 --- a/net/minecraft/network/CipherEncoder.java
 +++ b/net/minecraft/network/CipherEncoder.java
 @@ -29,7 +29,63 @@ public class CipherEncoder extends io.netty.handler.codec.MessageToMessageEncode
@@ -40,7 +44,7 @@ index fae764ffd6858c920cafd2fba4444793b4a83536..29dc2d162a9f299304d2c78f24ad2cc6
      @Override
      public void handlerRemoved(final ChannelHandlerContext ctx) {
 +        try { // Cipher lanes
-+            if (this.queue != null) this.queue.finish(); // Cipher lanes
++            if (this.queue != null) this.queue.removed(); // Cipher lanes
 +        } finally { // Cipher lanes
          this.cipher.close();
 +        } // Cipher lanes
@@ -121,6 +125,19 @@ index 6963b7c2e52ecfd47fa9ff325bf140c0930e7295..69a6a46249e1808072e737907277e7a6
  
                  this.encrypted = true;
                  this.channel.pipeline().addBefore(HandlerNames.SPLITTER, HandlerNames.DECRYPT, new CipherDecoder(decryptionCipher));
+diff --git a/net/minecraft/network/SharedPacket.java b/net/minecraft/network/SharedPacket.java
+index 108cf2ef156ce5abb0f0aa9e4b4b588621786b8b..2f3a3e35e3bac70830e44460e7a7ff2c52283b81 100644
+--- a/net/minecraft/network/SharedPacket.java
++++ b/net/minecraft/network/SharedPacket.java
+@@ -230,7 +230,7 @@ final class SharedPacket {
+                 final Class<?> type = handler.getClass();
+                 final int place;
+                 if (type == io.netty.handler.flush.FlushConsolidationHandler.class || type == io.netty.handler.timeout.ReadTimeoutHandler.class
+-                    || type == io.netty.handler.flow.FlowControlHandler.class) { // these pass outgoing data on as it is
++                    || type == io.netty.handler.flow.FlowControlHandler.class || type == io.papermc.paper.network.CipherQueue.Guard.class) { // these pass outgoing data on as it is
+                     place = 0;
+                 } else if (type == CipherEncoder.class) {
+                     place = 1;
 diff --git a/net/minecraft/server/network/ServerConnectionListener.java b/net/minecraft/server/network/ServerConnectionListener.java
 index 4fb5d1e8cf244226b37b70fa004ad0cdaa7dd56b..67bd223098ba4083834c51453660c022efb0acec 100644
 --- a/net/minecraft/server/network/ServerConnectionListener.java

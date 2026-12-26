@@ -401,6 +401,111 @@ class CipherLanesTest {
         assertEquals(player.parts.stream().mapToInt(part -> part.bytes.length).sum(), player.received.get().length);
     }
 
+    /** Another connection waits before and after the one that fails. */
+    @Test
+    void whatCannotBeEncryptedEndsOnlyItsConnection() throws Exception {
+        for (int way = 0; way < 3; ++way) {
+            final int kind = way;
+            final Player[] players = {new Player(new Random(1L)), new Player(new Random(2L)), new Player(new Random(3L))};
+            final Player bad = players[1];
+            final CipherLanes.Stream cipher = new CipherLanes.Stream(bad.key, bad.key);
+            this.onLoop(() -> {
+                players[0].encrypt();
+                bad.channel.pipeline().addBefore("prepender", "encrypt", new CipherEncoder(cipher));
+                bad.encrypted = true;
+                players[2].encrypt();
+                for (final Player player : players) {
+                    player.frame(this.direct(new byte[100]));
+                    if (player == bad) {
+                        final ByteBuf buffer = this.direct(new byte[70]);
+                        player.frame(buffer);
+                        if (kind == 0) {
+                            buffer.release(); // once too often
+                        } else {
+                            cipher.close(); // no row can be made for any of them
+                        }
+                        if (kind == 2) {
+                            player.channel.pipeline().addBefore("prepender", "plugin", new Xor()); // the next one does not wait
+                            player.channel.pipeline().addFirst("below", new Xor());
+                        }
+                        player.frame(this.direct(new byte[60]));
+                    }
+                    player.channel.flush();
+                }
+                return null;
+            });
+            this.onLoop(() -> null);
+            final byte[] received = bad.received.get(60L, TimeUnit.SECONDS);
+            assertArrayEquals(kind == 0 ? java(java(bad.key, bad.key), new byte[100]) : new byte[0], received); // nothing without encryption
+            assertFalse(bad.channel.isOpen());
+            assertTrue(bad.promises.stream().allMatch(ChannelPromise::isDone));
+            assertEquals(kind == 0 ? 1L : 0L, bad.promises.stream().filter(ChannelPromise::isSuccess).count());
+            for (final Player player : new Player[] {players[0], players[2]}) {
+                this.onLoop(() -> {
+                    assertTrue(player.promises.get(0).isSuccess());
+                    player.frame(this.direct(new byte[30])); // still in use
+                    player.channel.flush();
+                    return null;
+                });
+                this.onLoop(() -> {
+                    assertTrue(player.promises.get(1).isSuccess());
+                    return player.channel.close();
+                });
+                player.check(true);
+            }
+        }
+    }
+
+    /** Decoders are nearer to the socket than the cipher, so what they close or flush does not pass it. */
+    @Test
+    void anotherHandlerClosesOrFlushesFromBelow() throws Exception {
+        for (int way = 0; way < 6; ++way) {
+            final int kind = way;
+            final Player player = new Player(new Random(way));
+            this.onLoop(() -> {
+                player.encrypt();
+                final io.netty.channel.ChannelInboundHandlerAdapter plugin = new io.netty.channel.ChannelInboundHandlerAdapter();
+                if (kind < 3) {
+                    player.channel.pipeline().addBefore("encrypt", "plugin", plugin);
+                } else {
+                    player.channel.pipeline().addFirst("plugin", plugin);
+                }
+                final ChannelHandlerContext ctx = player.channel.pipeline().context("plugin");
+                final ChannelPromise first = player.packet(this.direct(new byte[90])), last = player.packet(this.direct(new byte[80]));
+                if (kind % 3 == 0) {
+                    ctx.flush();
+                    assertTrue(first.isSuccess() && last.isSuccess());
+                    player.channel.close();
+                } else {
+                    player.channel.flush();
+                    if (kind % 3 == 1) {
+                        ctx.close();
+                    } else {
+                        ctx.disconnect();
+                    }
+                    assertTrue(first.isSuccess() && last.isSuccess());
+                }
+                return null;
+            });
+            player.check(true);
+        }
+    }
+
+    @Test
+    void theOwnerCompletesThePromiseOfAWaitingMessage() throws Exception {
+        final Player player = new Player(new Random(21L));
+        this.onLoop(() -> {
+            player.encrypt();
+            player.packet(this.direct(new byte[90]));
+            assertTrue(player.packet(this.direct(new byte[80])).trySuccess());
+            player.packet(this.direct(new byte[70]));
+            player.channel.flush();
+            return null;
+        });
+        this.onLoop(() -> player.channel.close());
+        player.check(true);
+    }
+
     @Test
     void lastMessageBeforeTheEnd() throws Exception {
         for (int way = 0; way < 7; ++way) {
@@ -479,6 +584,7 @@ class CipherLanesTest {
         final byte[] text = bytes(random, 700);
         final ByteBuf shared = this.direct(text);
         final ByteBuf heap = Unpooled.copiedBuffer(text), readOnly = this.direct(text);
+        final java.nio.ByteBuffer memory = java.nio.ByteBuffer.allocateDirect(text.length).put(text).flip();
         this.onLoop(() -> {
             for (final boolean below : new boolean[] {false, true}) { // also when it does not wait
                 for (final Player player : players) {
@@ -494,12 +600,15 @@ class CipherLanesTest {
                     player.frame(shared.duplicate().retain());
                     player.frame(heap.retainedDuplicate());
                     player.frame(readOnly.asReadOnly().retain());
+                    player.frame(Unpooled.wrappedBuffer(memory.duplicate()));
+                    player.frame(this.allocator.compositeDirectBuffer().addComponent(true, shared.retain()));
                     player.channel.flush();
                 }
             }
             return null;
         });
         this.onLoop(() -> {
+            assertEquals(java.nio.ByteBuffer.wrap(text), memory);
             for (final ByteBuf buffer : new ByteBuf[] {shared, heap, readOnly}) {
                 assertEquals(1, buffer.refCnt());
                 assertEquals(Unpooled.wrappedBuffer(text), buffer);
@@ -613,7 +722,11 @@ class CipherLanesTest {
             case 1 -> {
                 player.closed = true;
                 player.channel.flush();
-                player.channel.close();
+                if (random.nextBoolean() || player.channel.pipeline().context("timeout") == null) {
+                    player.channel.close();
+                } else {
+                    player.channel.pipeline().context("timeout").close(); // from below the cipher
+                }
             }
             case 2 -> { // the client is gone
                 if (!player.broken) {
@@ -675,6 +788,11 @@ class CipherLanesTest {
                 }
             }
             case 26 -> player.frame(this.direct(bytes(random, 20000 + random.nextInt(110000))));
+            case 27 -> {
+                if (player.channel.pipeline().context("timeout") != null) {
+                    player.channel.pipeline().context("timeout").flush();
+                }
+            }
             default -> {
                 if (random.nextInt(3) == 0) {
                     player.channel.flush();

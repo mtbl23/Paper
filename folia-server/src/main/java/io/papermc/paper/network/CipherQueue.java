@@ -6,11 +6,13 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandler;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.PendingWriteQueue;
 import io.netty.channel.SingleThreadEventLoop;
 import io.netty.handler.codec.EncoderException;
 import io.netty.util.concurrent.FastThreadLocal;
+import io.netty.util.concurrent.PromiseNotifier;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
@@ -27,8 +29,12 @@ import org.slf4j.LoggerFactory;
  * loop has run the tasks of the current turn, and earlier when a flush finds much waiting. Then they go on to the socket, connection by connection.
  * <p>
  * The connection sees the same as with a cipher that encrypts at once: the order of its bytes is that of the writes. What waits counts as unsent
- * ({@code Channel#isWritable}). Before the channel is closed or the handler removed, everything that waits is encrypted and passed on. Nothing
- * waits when another handler could see the bytes after this one, when the channel is closed, or when there is no event loop that knows turns.
+ * ({@code Channel#isWritable}). Before the channel is closed or the handler removed, everything that waits is encrypted and passed on. The
+ * {@link Guard} next to the socket sees to that when another handler closes or flushes from below the cipher. Nothing waits when another handler
+ * could see the bytes after this one or is nearer to the socket than the guard, when the channel is closed, or when there is no event loop that
+ * knows turns.
+ * <p>
+ * A message that cannot be encrypted ends the connection: without it the client could not read what follows.
  * <p>
  * Only used on the event loop of the connection.
  */
@@ -43,6 +49,9 @@ public final class CipherQueue {
     private int bytes; // waiting
     private @Nullable Batch batch; // of the event loop
     private boolean listed; // in the batch
+    private final Guard guard = new Guard(this);
+    private @Nullable Throwable broken; // why something could not be encrypted; nothing more is written
+    private boolean closing; // because of that
 
     private CipherQueue(final CipherLanes.Stream cipher, final ChannelHandlerContext ctx) {
         this.cipher = cipher;
@@ -52,10 +61,72 @@ public final class CipherQueue {
 
     /** For a handler that was just added. Null when the cipher is another one, or a plugin replaced the channel. */
     public static @Nullable CipherQueue of(final VelocityCipher cipher, final ChannelHandlerContext ctx) {
-        return cipher instanceof CipherLanes.Stream stream && ctx.channel().getClass().getName().startsWith("io.netty.channel.") ? new CipherQueue(stream, ctx) : null;
+        if (!(cipher instanceof CipherLanes.Stream stream) || !ctx.channel().getClass().getName().startsWith("io.netty.channel.")) {
+            return null;
+        }
+        final CipherQueue queue = new CipherQueue(stream, ctx);
+        ctx.pipeline().addFirst(queue.guard);
+        return queue;
+    }
+
+    /** The handler was removed. */
+    public void removed() {
+        this.finish();
+        if (this.ctx.pipeline().context(this.guard) != null) {
+            this.ctx.pipeline().remove(this.guard);
+        }
+    }
+
+    /**
+     * The first handler of the pipeline. A handler between the cipher and the socket, a decoder for example, may close or flush from its own place.
+     * That does not pass the cipher, but it passes here, and what waits goes first.
+     */
+    public static final class Guard extends ChannelOutboundHandlerAdapter {
+        private final CipherQueue queue;
+
+        private Guard(final CipherQueue queue) {
+            this.queue = queue;
+        }
+
+        @Override
+        public void flush(final ChannelHandlerContext ctx) {
+            if (!this.queue.waiting.isEmpty() || !this.queue.ready.isEmpty()) {
+                this.queue.flush = true;
+                this.queue.finish();
+            }
+            ctx.flush();
+        }
+
+        @Override
+        public void close(final ChannelHandlerContext ctx, final ChannelPromise promise) {
+            this.queue.finish();
+            ctx.close(promise);
+        }
+
+        @Override
+        public void disconnect(final ChannelHandlerContext ctx, final ChannelPromise promise) {
+            this.queue.finish();
+            ctx.disconnect(promise);
+        }
+
+        @Override
+        public void deregister(final ChannelHandlerContext ctx, final ChannelPromise promise) {
+            this.queue.leave();
+            ctx.deregister(promise);
+        }
+
+        @Override
+        public void handlerRemoved(final ChannelHandlerContext ctx) {
+            this.queue.finish();
+        }
     }
 
     public void write(final Object msg, final ChannelPromise promise) {
+        if (this.broken != null) {
+            io.netty.util.ReferenceCountUtil.release(msg);
+            promise.tryFailure(new EncoderException(this.broken));
+            return;
+        }
         if (msg instanceof ByteBuf buffer && this.isLast() && this.ctx.channel().isOpen() && (this.listed || this.list())) { // after the end it fails at once
             final int length = buffer.readableBytes();
             this.waiting.add(buffer, promise);
@@ -68,7 +139,12 @@ public final class CipherQueue {
             return;
         }
         this.encrypt(); // what waits comes first, and no listener may run before this message has its place
-        this.ready(msg instanceof ByteBuf buffer ? this.encryptNow(buffer) : msg, promise, this.ctx); // others as MessageToMessageEncoder does
+        if (this.broken != null) {
+            io.netty.util.ReferenceCountUtil.release(msg);
+            this.ready(this.broken, promise, this.ctx);
+        } else {
+            this.ready(msg instanceof ByteBuf buffer ? this.encryptNow(buffer) : msg, promise, this.ctx); // others as MessageToMessageEncoder does
+        }
         this.passOn();
     }
 
@@ -78,7 +154,8 @@ public final class CipherQueue {
             this.cipher.process(buffer);
             return buffer;
         } catch (final Throwable ex) {
-            buffer.release();
+            this.broken = ex;
+            io.netty.util.ReferenceCountUtil.safeRelease(buffer);
             return ex;
         }
     }
@@ -139,14 +216,19 @@ public final class CipherQueue {
         return this.batch.list(this, loop);
     }
 
-    /** Whether the bytes go from here to the socket without passing a handler that is not the server's. */
+    /** Whether the bytes go from here to the socket without passing a handler that is not the server's, and nothing is nearer to it than the guard. */
     private boolean isLast() {
+        ChannelHandler first = null;
         if (PREVIOUS == null) {
             for (final Map.Entry<String, ChannelHandler> entry : this.ctx.pipeline()) {
-                if (entry.getValue() == this.ctx.handler()) {
-                    return true;
+                final ChannelHandler handler = entry.getValue();
+                if (first == null) {
+                    first = handler;
                 }
-                if (!passesOn(entry.getValue())) {
+                if (handler == this.ctx.handler()) {
+                    return first == this.guard;
+                }
+                if (handler != this.guard && !passesOn(handler)) {
                     return false;
                 }
             }
@@ -154,11 +236,12 @@ public final class CipherQueue {
         }
         Object at = (Object)PREVIOUS.getVolatile((Object)this.ctx);
         for (Object next; (next = (Object)PREVIOUS.getVolatile(at)) != null; at = next) { // the last one is netty's own, for the socket
-            if (!passesOn(((ChannelHandlerContext)at).handler())) {
+            first = ((ChannelHandlerContext)at).handler();
+            if (first != this.guard && !passesOn(first)) {
                 return false;
             }
         }
-        return true;
+        return first == this.guard;
     }
 
     /** False when the handler may look at outgoing bytes. */
@@ -183,35 +266,69 @@ public final class CipherQueue {
         }
     }
 
-    /** Moves what waits to {@link #ready} and adds the rows for it, which have to be encrypted before anything else happens. Calls no listeners. */
+    /**
+     * Moves what waits to {@link #ready} and adds the rows for it, which have to be encrypted before anything else happens. Calls no listeners.
+     * What is in there as a buffer has a row. When a message fails, what came before it still goes on, and nothing after it.
+     */
     private void take(final Batch batch) {
         this.bytes = 0;
         for (Object msg; (msg = this.waiting.current()) != null;) {
-            ByteBuf buffer = ((ByteBuf)msg).retain();
+            ByteBuf buffer = null;
+            Throwable failure = this.broken;
+            if (failure == null) {
+                try {
+                    buffer = ((ByteBuf)msg).retain();
+                } catch (final Throwable ex) { // somebody released it once too often
+                    failure = ex;
+                }
+            }
             final ChannelPromise promise = this.waiting.remove(); // releases it once
             if (!promise.setUncancellable()) {
-                buffer.release(); // cancelled before it was encrypted, so the stream goes on without it
+                if (buffer != null) {
+                    buffer.release(); // cancelled before it was encrypted, so the stream goes on without it
+                }
                 continue;
             }
-            Object next;
-            try {
-                buffer = this.own(buffer);
-                batch.row(this.cipher, buffer);
-                next = buffer;
-            } catch (final Throwable ex) {
-                buffer.release();
-                next = ex;
+            if (buffer != null) {
+                boolean added = false;
+                try {
+                    buffer = this.own(buffer);
+                    this.ready(buffer, promise, null);
+                    added = true;
+                    batch.row(this.cipher, buffer);
+                    continue;
+                } catch (final Throwable ex) {
+                    failure = ex;
+                    if (added) {
+                        this.ready.removeLast();
+                    }
+                    io.netty.util.ReferenceCountUtil.safeRelease(buffer);
+                }
             }
-            this.ready(next, promise, null);
+            this.broken = failure;
+            this.ready(failure, promise, null);
+        }
+    }
+
+    /** What is ready is not encrypted, or something before it is missing: none of it may reach the socket. */
+    private void discard(final Throwable cause) {
+        this.broken = cause;
+        for (int i = this.ready.size(); i > 0; --i) {
+            final Ready next = this.ready.poll();
+            this.ready(cause, next.promise, next.from);
+            if (!(next.message instanceof Throwable)) {
+                io.netty.util.ReferenceCountUtil.safeRelease(next.message);
+            }
         }
     }
 
     /**
      * The buffer itself if nobody else can read it, else a copy. The server's own handlers make a new direct buffer for each connection, and the
-     * frames that players share are arrays which are copied into one, so a copy is made only for what a plugin wrote.
+     * frames that players share are arrays which are copied into one, so a copy is made only for what a plugin wrote. Its own memory may also be
+     * behind a buffer that wraps a {@link ByteBuffer} or is composed of others.
      */
     private ByteBuf own(final ByteBuf buffer) {
-        if (buffer.hasMemoryAddress() && !buffer.isReadOnly() && buffer.refCnt() == 1 && !isView(buffer)) {
+        if (buffer.hasMemoryAddress() && !buffer.isReadOnly() && buffer.refCnt() == 1 && !isView(buffer) && !wraps(buffer)) {
             return buffer;
         }
         final ByteBuf copy = this.ctx.alloc().directBuffer(Math.max(1, buffer.readableBytes()));
@@ -231,6 +348,13 @@ public final class CipherQueue {
         return inner != null && (inner.unwrap() != null || !LEAK_AWARE.get(buffer.getClass()));
     }
 
+    /** An allocator never makes exactly these classes; {@code Unpooled.wrappedBuffer} does. */
+    private static boolean wraps(final ByteBuf buffer) {
+        final ByteBuf inner = buffer.unwrap() == null ? buffer : buffer.unwrap();
+        return inner instanceof io.netty.buffer.CompositeByteBuf || inner.getClass() == io.netty.buffer.UnpooledUnsafeDirectByteBuf.class
+            || inner.getClass() == io.netty.buffer.UnpooledDirectByteBuf.class;
+    }
+
     private static final ClassValue<Boolean> LEAK_AWARE = new ClassValue<>() {
         @Override
         protected Boolean computeValue(final Class<?> type) {
@@ -247,15 +371,35 @@ public final class CipherQueue {
             }
             try {
                 final ChannelHandlerContext first = next.from == null ? this.ctx.pipeline().firstContext() : next.from;
-                (first == null ? this.ctx : first).write(next.message, next.promise);
+                (first == null ? this.ctx : first).write(next.message, this.own(next.promise));
             } catch (final Throwable ex) {
                 next.promise.tryFailure(new EncoderException(ex));
+                this.discard(ex); // the client misses these bytes
             }
         }
         if (this.flush) {
             this.flush = !this.waiting.isEmpty(); // written by a listener just now
             this.ctx.flush();
         }
+        if (this.broken != null && !this.closing) {
+            this.closing = true;
+            LOGGER.warn("Cannot encrypt for {}, closing the connection", this.ctx.channel(), this.broken);
+            this.ctx.channel().close();
+        }
+    }
+
+    /**
+     * Whoever made the promise may complete it while the message waits, and netty refuses a write with a promise that is done. The cipher has gone on
+     * by then, so the bytes must be sent. Nobody can complete or cancel the one that is used for it.
+     */
+    private ChannelPromise own(final ChannelPromise promise) {
+        if (promise.isVoid()) {
+            return promise;
+        }
+        final ChannelPromise own = this.ctx.newPromise();
+        own.setUncancellable();
+        own.addListener(new PromiseNotifier<>(false, promise));
+        return own;
     }
 
     /** All connections of one event loop. */
@@ -335,9 +479,18 @@ public final class CipherQueue {
                 for (int i = 0, len = queues.size(); i < len; ++i) {
                     final CipherQueue queue = queues.get(i);
                     queue.listed = false;
-                    queue.take(this);
+                    try {
+                        queue.take(this);
+                    } catch (final Throwable ex) { // out of memory; the rows it has are complete
+                        queue.broken = ex;
+                    }
                 }
-                this.encryptRows();
+                final Throwable failure = this.encryptRows();
+                for (int i = 0, len = queues.size(); failure != null && i < len; ++i) {
+                    if (!queues.get(i).ready.isEmpty()) {
+                        queues.get(i).discard(failure);
+                    }
+                }
                 for (int i = 0, len = queues.size(); i < len; ++i) {
                     try {
                         queues.get(i).passOn();
@@ -355,8 +508,15 @@ public final class CipherQueue {
         /** One connection that cannot wait. It stays in the list, with nothing to do. */
         void encrypt(final CipherQueue queue) {
             this.bytes -= queue.bytes;
-            queue.take(this);
-            this.encryptRows();
+            try {
+                queue.take(this);
+            } catch (final Throwable ex) {
+                queue.broken = ex;
+            }
+            final Throwable failure = this.encryptRows();
+            if (failure != null) {
+                queue.discard(failure);
+            }
         }
 
         void row(final CipherLanes.Stream cipher, final ByteBuf buffer) {
@@ -381,25 +541,27 @@ public final class CipherQueue {
             }
         }
 
-        private void encryptRows() {
+        /** Always leaves an empty table. After a failure nobody knows which rows are encrypted. */
+        private @Nullable Throwable encryptRows() {
             if (this.rowCount == 0) {
-                return;
+                return null;
             }
-            CipherLanes.encrypt(this.rows.memoryAddress(), this.rowCount);
-            CipherLanes.CALLS.increment();
-            CipherLanes.STREAMS.add(this.streamCount);
-            CipherLanes.BYTES.add(this.rowBytes);
-            this.rowCount = this.streamCount = 0;
-            this.rowBytes = 0L;
-            this.lastStream = null;
-            if (!this.expected.isEmpty()) {
-                try {
-                    for (int i = 0; i < this.expected.size(); i += 2) {
-                        CipherLanes.Stream.compare((byte[])this.expected.get(i), (ByteBuf)this.expected.get(i + 1));
-                    }
-                } finally {
-                    this.expected.clear();
+            try {
+                CipherLanes.encrypt(this.rows.memoryAddress(), this.rowCount);
+                CipherLanes.CALLS.increment();
+                CipherLanes.STREAMS.add(this.streamCount);
+                CipherLanes.BYTES.add(this.rowBytes);
+                for (int i = 0; i < this.expected.size(); i += 2) {
+                    CipherLanes.Stream.compare((byte[])this.expected.get(i), (ByteBuf)this.expected.get(i + 1));
                 }
+                return null;
+            } catch (final Throwable ex) {
+                return ex;
+            } finally {
+                this.rowCount = this.streamCount = 0;
+                this.rowBytes = 0L;
+                this.lastStream = null;
+                this.expected.clear();
             }
         }
     }

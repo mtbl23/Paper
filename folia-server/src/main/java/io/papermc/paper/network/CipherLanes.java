@@ -6,9 +6,10 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.Locale;
@@ -87,7 +88,9 @@ public final class CipherLanes {
                 if (in == null) {
                     return "native code not in the jar";
                 }
-                Files.copy(in, file, StandardCopyOption.REPLACE_EXISTING);
+                try (OutputStream out = Files.newOutputStream(file, StandardOpenOption.WRITE)) { // the file made above, which only this user can write
+                    in.transferTo(out);
+                }
                 System.load(file.toAbsolutePath().toString());
             } finally {
                 Files.deleteIfExists(file); // it stays loaded
