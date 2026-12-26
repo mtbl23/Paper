@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:19:29 -0500
+Subject: [PATCH] Synced entity values: the check allows a read while another
+ region writes
+
+A mob reads the health of its remembered attacker, which may tick in another
+region or another world. The read can come between the two writes of
+DataItem.setValue. It gets the old value, a whole one, as upstream does. Only
+our check threw, and the reading mob was removed for it.
+
+After a difference, a thread that does not own the entity now reads both
+places again. If they settle, the read is counted as syncedValues.foreignRead
+and its stack is logged once per call site. If they do not, or if the owner
+sees the difference, the check fails as before. The message names the
+dimension of the entity and the region that read.
+
+diff --git a/net/minecraft/network/syncher/SynchedEntityData.java b/net/minecraft/network/syncher/SynchedEntityData.java
+index 628fd9a9b80ad2e30eccbeeff3fc53151e78592c..725cf6aef76db562785200983dd3d63b193b9112 100644
+--- a/net/minecraft/network/syncher/SynchedEntityData.java
++++ b/net/minecraft/network/syncher/SynchedEntityData.java
+@@ -24,6 +24,7 @@ public class SynchedEntityData {
+     // DataItem#setValue is the only writer of a value and writes here too.
+     private static final boolean FLAT_VALUES = !Boolean.getBoolean("opt.syncedValues.off");
+     private static final boolean CHECK = Boolean.getBoolean("opt.syncedValues.check");
++    private static final java.util.Set<String> FOREIGN_READ_SITES = java.util.concurrent.ConcurrentHashMap.newKeySet();
+     private final Object[] values;
+ 
+     private SynchedEntityData(final SyncedDataHolder entity, final SynchedEntityData.DataItem<?>[] itemsById) {
+@@ -102,10 +103,44 @@ public class SynchedEntityData {
+         final Object expected = this.getItem(accessor).getValue();
+         io.papermc.paper.optcheck.OptCheck.count("syncedValues");
+         if (!Objects.equals(expected, value)) {
+-            io.papermc.paper.optcheck.OptCheck.fail("syncedValues", this.entity + " id " + accessor.id() + " expected " + expected + " but got " + value);
++            this.checkDifference(accessor, expected, value);
+         }
+     }
+ 
++    // A mob reads its last attacker, for example, wherever that one is by now. Such a reader can come between the two writes of
++    // DataItem#setValue: it gets the old value, a whole one, as it could without the array. Only a difference that stays is a fault.
++    // The owner of the entity is the thread that writes, so it must never see one.
++    private void checkDifference(final EntityDataAccessor<?> accessor, final Object expected, final Object value) {
++        final boolean owner = !(this.entity instanceof net.minecraft.world.entity.Entity entity)
++            || ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity);
++        for (int i = 0; !owner && i < 200; i++) {
++            if (i < 20) {
++                Thread.onSpinWait();
++            } else {
++                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L); // the writer may be waiting for a processor
++            }
++            java.lang.invoke.VarHandle.fullFence();
++            if (Objects.equals(this.getItem(accessor).getValue(), this.values[accessor.id()])) {
++                io.papermc.paper.optcheck.OptCheck.count("syncedValues.foreignRead");
++                final String site = StackWalker.getInstance().walk(frames -> frames
++                    .filter(frame -> !frame.getClassName().equals(SynchedEntityData.class.getName()))
++                    .limit(4L).map(StackWalker.StackFrame::toString).collect(java.util.stream.Collectors.joining(" < ")));
++                if (FOREIGN_READ_SITES.add(site)) {
++                    LOGGER.info("syncedValues: read while another region was writing: {}", this.describe(accessor, expected, value), new Throwable("foreign read"));
++                }
++                return;
++            }
++        }
++        io.papermc.paper.optcheck.OptCheck.fail("syncedValues", (owner ? "seen by the owner: " : "seen by another region: ") + this.describe(accessor, expected, value));
++    }
++
++    private String describe(final EntityDataAccessor<?> accessor, final Object expected, final Object value) {
++        final var region = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
++        return this.entity + (this.entity instanceof net.minecraft.world.entity.Entity entity ? " in " + entity.level().dimension().identifier() : "")
++            + " id " + accessor.id() + " expected " + expected + " but got " + value + ", read by "
++            + (region == null ? Thread.currentThread().getName() : "the region at " + region.getCenterChunk() + " in " + region.regioniser.world.dimension().identifier());
++    }
++
+     public <T> void set(final EntityDataAccessor<T> accessor, final T value) {
+         this.set(accessor, value, false);
+     }

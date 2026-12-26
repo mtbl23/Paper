@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:19:29 -0500
+Subject: [PATCH] Connection: a region does not wait for the close of a channel
+
+Connection.disconnect waited until the event loop had closed the channel. A
+caller on a region or global tick thread stood still for as long as that loop
+was behind. The normal ways out (kick, timeout, the client leaves) close on the
+event loop, but a direct call from a plugin does not. Tick threads no longer
+wait. All other threads do, a refused login relies on it.
+
+The reason was stored after the close, so a region could see the closed channel
+without a reason and use the generic one. It is now stored before, and the
+first reason stays.
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 69a6a46249e1808072e737907277e7a63c224e7c..e637f86a50af0beb206e2886f22c0c2e38a4c245 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -74,7 +74,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     // Spigot end
+     private volatile @Nullable PacketListener disconnectListener;
+     private volatile @Nullable PacketListener packetListener;
+-    private @Nullable DisconnectionDetails disconnectionDetails;
++    private final java.util.concurrent.atomic.AtomicReference<DisconnectionDetails> disconnectionDetails = new java.util.concurrent.atomic.AtomicReference<>(); // set before the channel closes, the first reason stays
+     private final java.util.concurrent.atomic.AtomicBoolean disconnectionHandled = new java.util.concurrent.atomic.AtomicBoolean(false); // Folia - region threading - may be called concurrently during configuration stage
+     private int receivedPackets;
+     private int sentPackets;
+@@ -1042,8 +1042,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+ 
+         if (this.isConnected()) {
+-            this.channel.close().awaitUninterruptibly();
+-            this.disconnectionDetails = details;
++            this.disconnectionDetails.compareAndSet(null, details); // before the close: a region that sees the closed channel must find the reason
++            final ChannelFuture closed = this.channel.close();
++            // Off the event loop the close waits behind all work of that loop. A region goes on and handles the disconnection
++            // in a later tick. The login threads still wait: after a refused login they go on as if the channel was closed.
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++                closed.awaitUninterruptibly();
++            }
+         }
+         this.becomeActive = true; // Folia - region threading
+     }
+@@ -1200,7 +1205,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     public @Nullable DisconnectionDetails getDisconnectionDetails() {
+-        return this.disconnectionDetails;
++        return this.disconnectionDetails.get();
+     }
+ 
+     public void setReadOnly() {
