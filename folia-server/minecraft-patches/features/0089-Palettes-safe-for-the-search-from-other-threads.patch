@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:39:47 -0500
+Subject: [PATCH] Palettes: safe for the search from other threads
+
+Anti-Xray searches the palette of a live section for its preset blocks on
+its own thread and without the lock of the container. SmallPalette was not
+made for that: with the seventh entry it set the new table before filling
+it. A search at that moment did not find a preset that exists, added it
+itself, and wrote over the entry the region was adding: the block just
+placed became the preset.
+
+The table is now filled first and set after that. A value and the array
+with it are visible before its id. The search reads the table before the
+array, and reads the array again if it is too short for an id: with a
+longer array set in between, the search for a value that is not in the
+palette ran out of bounds. The copy reads in the same order.
+
+The check no longer compares the entries the region may be adding while
+another thread searches.
+
+diff --git a/ca/spottedleaf/moonrise/patches/fast_palette/SmallPalette.java b/ca/spottedleaf/moonrise/patches/fast_palette/SmallPalette.java
+index 337f1843b46080604f3a6361b882794fc9752324..971874b9153165d37b7f022d135319828ba61572 100644
+--- a/ca/spottedleaf/moonrise/patches/fast_palette/SmallPalette.java
++++ b/ca/spottedleaf/moonrise/patches/fast_palette/SmallPalette.java
+@@ -16,7 +16,14 @@ import net.minecraft.world.level.chunk.PaletteResize;
+  * and the table for the search by value only exists with more than LINEAR_THRESHOLD entries, where it holds ids of one byte.
+  * <p>
+  * One thread writes at a time (the region, or whoever makes the chunk; most callers hold the lock of the container). Others may
+- * read at the same time (light, saving, plugins): they only use {@link #valueFor}, {@link #maybeHas} and the size, never the table.
++ * read at the same time, without that lock: light, saving and plugins with {@link #valueFor}, {@link #maybeHas} and the size, and
++ * the threads of Anti-Xray also search by value, with {@link #idFor}. Those only ask for values that were in here before they
++ * started, and must find them whatever the writer is doing: not finding one means adding it, from the wrong thread. So
++ * <ul>
++ * <li>the table is filled before it is set, and never replaced by another one;</li>
++ * <li>a value is in the array, and that array is set, before its id is in the table or below the size;</li>
++ * <li>the search reads the table before the array, and the array again if it is too short for the id it found.</li>
++ * </ul>
+  */
+ public final class SmallPalette<T> implements Palette<T> {
+ 
+@@ -48,9 +55,13 @@ public final class SmallPalette<T> implements Palette<T> {
+     }
+ 
+     private SmallPalette(final SmallPalette<T> other) {
+-        this.idToValue = other.idToValue.clone();
+-        this.hashToId = other.hashToId == null ? null : other.hashToId.clone();
++        // in this order the array is long enough for the size and for each id in the table, also if other is written to right now
+         this.size = other.size;
++        VarHandle.acquireFence();
++        final byte[] ids = other.hashToId;
++        this.hashToId = ids == null ? null : ids.clone();
++        VarHandle.acquireFence();
++        this.idToValue = other.idToValue.clone();
+         this.bits = other.bits;
+         this.expected = CHECK ? other.expected.copy() : null;
+     }
+@@ -73,15 +84,17 @@ public final class SmallPalette<T> implements Palette<T> {
+         } else {
+             values[id] = value;
+         }
++        VarHandle.releaseFence(); // nor the id, in the table or as the size, without the value
+         if (this.hashToId != null) {
+-            this.addToTable(value, id);
++            addToTable(this.hashToId, values, id);
+         } else if (id >= LINEAR_THRESHOLD) {
+-            this.hashToId = new byte[2 << this.bits];
++            final byte[] ids = new byte[2 << this.bits];
+             for (int i = 1; i <= id; ++i) {
+-                this.addToTable(values[i], i);
++                addToTable(ids, values, i);
+             }
++            VarHandle.releaseFence(); // nor the table before it is complete
++            this.hashToId = ids;
+         }
+-        VarHandle.releaseFence();
+         this.size = id + 1;
+         if (CHECK) {
+             this.expected.addForCheck(value);
+@@ -90,12 +103,11 @@ public final class SmallPalette<T> implements Palette<T> {
+     }
+ 
+     /** Of duplicates only the smallest id gets in, as in FastHashMapPalette. */
+-    private void addToTable(final T value, final int id) {
+-        final T[] values = this.idToValue;
++    private static <T> void addToTable(final byte[] ids, final T[] values, final int id) {
++        final T value = values[id];
+         if (value == values[0]) {
+             return;
+         }
+-        final byte[] ids = this.hashToId;
+         final int mask = ids.length - 1;
+         for (int index = System.identityHashCode(value) & mask;; index = (index + 1) & mask) {
+             final int other = ids[index] & 0xFF;
+@@ -110,10 +122,10 @@ public final class SmallPalette<T> implements Palette<T> {
+     }
+ 
+     private int getEntry(final T value) {
+-        final T[] values = this.idToValue;
+-        final byte[] ids = this.hashToId;
++        final byte[] ids = this.hashToId; // before the array
++        T[] values = this.idToValue;
+         if (ids == null) {
+-            for (int i = 0, len = this.size; i < len; ++i) {
++            for (int i = 0, len = Math.min(this.size, values.length); i < len; ++i) { // another thread may set a longer array right now
+                 if (value == values[i]) {
+                     return i;
+                 }
+@@ -129,6 +141,10 @@ public final class SmallPalette<T> implements Palette<T> {
+             if (id == 0) {
+                 return ENTRY_NOT_FOUND;
+             }
++            if (id >= values.length) { // another thread made the array longer just now
++                VarHandle.acquireFence();
++                values = this.idToValue;
++            }
+             if (value == values[id]) {
+                 return id;
+             }
+@@ -153,7 +169,11 @@ public final class SmallPalette<T> implements Palette<T> {
+     public int idFor(final T value, final PaletteResize<T> onResize) {
+         final int ret = this.getEntry(value);
+         if (CHECK) {
+-            this.check(value);
++            io.papermc.paper.optcheck.OptCheck.count("smallPalettes");
++            final int same = this.expected.getEntryForCheck(value); // only this one: the writer may be busy with the others, see add for those
++            if (ret != same) {
++                io.papermc.paper.optcheck.OptCheck.fail("smallPalettes", "search gives " + ret + " expected " + same + " of " + value);
++            }
+         }
+         if (ret != ENTRY_NOT_FOUND) {
+             return ret;
