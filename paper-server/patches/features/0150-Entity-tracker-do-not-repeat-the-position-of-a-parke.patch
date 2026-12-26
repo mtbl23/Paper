@@ -14,8 +14,8 @@ packet and while somebody rides the minecart.
 The client also changes minecarts itself, and nothing but the repeated position
 corrects that. So the 24 ticks start anew, also if the position is the same
 again at the next update, when a piston, shulker box or shulker moved the
-minecart, when a piston beside it was stopped early, in water and lava, when a
-player hit it and when it mounted or left a vehicle. For what the server cannot
+minecart, when a piston starts to move a block beside it or is stopped early, in
+water and lava, when a player hit it and when it mounted or left a vehicle. For what the server cannot
 know (a client that ran a piston a step further or much later) everybody is
 sent the position again every 100 ticks.
 
@@ -242,10 +242,10 @@ index ab871fbc8d5fdee1e0b1d36849206f6ef807126a..36b278d362792c1c0db7ab92e8c92170
              Entity.RemovalReason removalReason = this.getRemovalReason();
              if (removalReason == null || removalReason.shouldDestroy()) {
 diff --git a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
-index db16f4802235646d3e20eebf417951391f3193e8..83e0ee0e045b07bf8d3f7093de1aa6952a651318 100644
+index db16f4802235646d3e20eebf417951391f3193e8..50a0199a33176d648709bb376b0ac83b2e408ab8 100644
 --- a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
 +++ b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
-@@ -108,6 +108,26 @@ public abstract class AbstractMinecart extends VehicleEntity {
+@@ -108,6 +108,33 @@ public abstract class AbstractMinecart extends VehicleEntity {
      public @Nullable Double maxSpeed;
      public net.kyori.adventure.util.TriState frictionState = net.kyori.adventure.util.TriState.NOT_SET; // Paper - Friction API
      // CraftBukkit end
@@ -262,17 +262,24 @@ index db16f4802235646d3e20eebf417951391f3193e8..83e0ee0e045b07bf8d3f7093de1aa695
 +        }
 +    }
 +
-+    /** A piston was stopped before its end. A client can have run it for a step more, and then moved minecarts that were not moved here. */
-+    public static void pistonStopped(final Level level, final BlockPos pos) {
++    /**
++     * A block that a piston moves starts beside this minecart, or was stopped before its end. A client can run it for a step more than the server and then
++     * move minecarts that were not moved here. So they are sent their position as usual from the start on: only when the piston stops is too late for
++     * the update in between.
++     */
++    public static void pistonBeside(final Level level, final BlockPos pos, final boolean starts) {
 +        for (final AbstractMinecart minecart : level.getEntitiesOfClass(AbstractMinecart.class, new net.minecraft.world.phys.AABB(pos).inflate(1.5))) {
 +            minecart.changedOnClient = true;
++            if (starts) {
++                minecart.checkedMoveTick = net.minecraft.server.MinecraftServer.currentTick;
++            }
 +        }
 +    }
 +    // parked sync end
  
      protected AbstractMinecart(final EntityType<?> type, final Level level) {
          super(type, level);
-@@ -323,6 +343,7 @@ public abstract class AbstractMinecart extends VehicleEntity {
+@@ -323,6 +350,7 @@ public abstract class AbstractMinecart extends VehicleEntity {
          }
          // CraftBukkit end
          this.updateFluidInteraction();
@@ -280,7 +287,7 @@ index db16f4802235646d3e20eebf417951391f3193e8..83e0ee0e045b07bf8d3f7093de1aa695
          if (this.isInLava()) {
              this.lavaIgnite();
              this.lavaHurt();
-@@ -440,6 +461,7 @@ public abstract class AbstractMinecart extends VehicleEntity {
+@@ -440,6 +468,7 @@ public abstract class AbstractMinecart extends VehicleEntity {
  
      @Override
      public void move(final MoverType moverType, final Vec3 delta) {
@@ -289,14 +296,22 @@ index db16f4802235646d3e20eebf417951391f3193e8..83e0ee0e045b07bf8d3f7093de1aa695
              Vec3 toPosition = this.position().add(delta);
              super.move(moverType, delta);
 diff --git a/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java b/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java
-index 2126385a1fb5c89e01920f3a8cc77eb4ac78c87e..dfccedfcbd6735f0b1ebaf0af4a3a85c6f9f6c22 100644
+index 2126385a1fb5c89e01920f3a8cc77eb4ac78c87e..1726e9f529c1c1a1998043bef83d3f8c958505d3 100644
 --- a/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java
 +++ b/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java
 @@ -265,6 +265,7 @@ public class PistonMovingBlockEntity extends BlockEntity {
  
      public void finalTick() {
          if (this.level != null && (this.progressO < 1.0F || this.level.isClientSide())) {
-+            net.minecraft.world.entity.vehicle.minecart.AbstractMinecart.pistonStopped(this.level, this.worldPosition); // parked sync
++            net.minecraft.world.entity.vehicle.minecart.AbstractMinecart.pistonBeside(this.level, this.worldPosition, false); // parked sync
              this.progress = 1.0F;
              this.progressO = this.progress;
              this.level.removeBlockEntity(this.worldPosition);
+@@ -321,6 +322,7 @@ public class PistonMovingBlockEntity extends BlockEntity {
+             }
+         } else {
+             float newProgress = entity.progress + 0.5F;
++            if (entity.progress == 0.0F && !level.isClientSide()) net.minecraft.world.entity.vehicle.minecart.AbstractMinecart.pistonBeside(level, pos, true); // parked sync
+             moveCollidedEntities(level, pos, newProgress, entity);
+             moveStuckEntities(level, pos, newProgress, entity);
+             entity.progress = newProgress;
