@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:57:55 -0500
+Subject: [PATCH] Entity tracker: a pushed player waits for the regular update
+
+When entities push each other, both ask the tracker for an update at once. For a
+player that is a position, a head and a velocity packet to everybody between the
+regular updates, although the push moves nothing on the server: a player moves
+when the own client says so. In a crowd that is every fifth to every third
+position packet. A push now waits for the regular update, which comes every 2
+ticks and says how many ticks the way took, so the client plays the same path.
+
+Only Entity#push(Entity), and only when nothing else asked for an update.
+Knockback, explosions, wind charges, riptide, plugins, vehicles and everything
+else that calls push(x, y, z) or sets needsSync or syncVelocity is as before, and
+so is a player in water, in lava or gliding, or with attributes to send. The player's own client never got
+these packets. Mobs and items are as before.
+
+SAME LOOK: the client gets the position at most a tick later than now, as for a
+player who is not pushed, and shows the player on the same path. Never later than
+the interval that every player has.
+
+-Dopt.pushedPlayers.off=true asks at once. .check=true fails if a push waits for
+longer than the interval.
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 0ea3e3a9817874ca5590d9ffeded3f09b7c968cd..fa82b3b8bff6b4d9e6dcd216e366e15563e66cea 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -232,6 +232,34 @@ public class ServerEntity {
+     }
+     // parked sync end
+ 
++    // pushed players start
++    private static final boolean PUSHED_PLAYERS_CHECK = Boolean.getBoolean("opt.pushedPlayers.check");
++    private int pushWaits; // only for the check: runs since a push that nobody was told of
++
++    /** True if this player was pushed by an entity since the last regular update. In water, lava, while gliding and if attributes wait, a push asks for an update at once, as before. */
++    private boolean takePush() {
++        if (!(this.entity instanceof ServerPlayer player) || !player.pushedByEntity) {
++            return false;
++        }
++        if (player.needsSync || !player.getAttributes().getAttributesToSync().isEmpty() || player.isInWater() || player.isInLava() || player.isFallFlying()) {
++            player.pushedByEntity = false;
++            player.needsSync = true;
++            return false;
++        }
++        return true;
++    }
++
++    /** The regular update follows within the interval, and then the clients are where they would have been: the same place with the ticks it took to get there. */
++    private void checkPush(final boolean updated) {
++        if (updated) {
++            this.pushWaits = 0;
++        } else if (++this.pushWaits >= this.entity.getType().updateInterval()) {
++            io.papermc.paper.optcheck.OptCheck.fail("pushedPlayers", this.entity + " waits for " + this.pushWaits + " ticks, tick " + this.tickCount);
++        }
++        io.papermc.paper.optcheck.OptCheck.count("pushedPlayers");
++    }
++    // pushed players end
++
+     public void sendChanges() {
+         this.syncTick++; // parked sync
+         // Paper start - optimise collisions
+@@ -277,7 +305,15 @@ public class ServerEntity {
+             this.entity.syncPosition = false;
+         }
+ 
+-        if (this.forceStateResync || this.entity.needsSync || this.updateInterval.test(this.tickCount) || this.entity.getEntityData().isDirty()) { // Paper - fix desync when a player is added to the tracker
++        // pushed players start
++        final boolean pushed = this.takePush();
++        final boolean update = this.forceStateResync || this.entity.needsSync || this.updateInterval.test(this.tickCount) || this.entity.getEntityData().isDirty(); // Paper - fix desync when a player is added to the tracker
++        if (PUSHED_PLAYERS_CHECK) {
++            if (pushed) this.checkPush(update); else this.pushWaits = 0;
++        }
++        if (update) {
++            if (pushed) ((ServerPlayer) this.entity).pushedByEntity = false;
++        // pushed players end
+             byte yRotn = Mth.packDegrees(this.entity.getYRot());
+             byte xRotn = Mth.packDegrees(this.entity.getXRot());
+             boolean shouldSendRotation = Math.abs(yRotn - this.lastSentYRot) >= 1 || Math.abs(xRotn - this.lastSentXRot) >= 1;
+@@ -315,7 +351,7 @@ public class ServerEntity {
+                     packet = this.createMovePacket(position, yRotn, xRotn, shouldSendPosition, shouldSendRotation);
+                 }
+ 
+-                if (this.entity.needsSync || this.trackDelta || this.entity instanceof LivingEntity livingEntity && livingEntity.isFallFlying()) {
++                if (pushed || this.entity.needsSync || this.trackDelta || this.entity instanceof LivingEntity livingEntity && livingEntity.isFallFlying()) {
+                     Vec3 movement = this.entity.getDeltaMovement();
+                     double diff = movement.distanceToSqr(this.lastSentMovement);
+                     if (diff > 1.0E-7 || diff > 0.0 && movement.lengthSqr() == 0.0) {
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 170c3e8962404544b94605b762a25c8f87d3638f..ea214d1609156797c362342a27c099eefbb1298c 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -214,6 +214,24 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     private static final Logger LOGGER = LogUtils.getLogger();
+     public @Nullable PlayerPositions playerPositions; // Player positions - those of the region that has this player in its list
+     public long lastSave = System.nanoTime(); // Paper // Folia - threaded regions - changed to nanoTime
++    // pushed players start
++    private static final boolean PUSHED_PLAYERS = !Boolean.getBoolean("opt.pushedPlayers.off");
++    /** Set when another entity pushed this player and nothing else asked the tracker for an update. The tracker clears it. Like needsSync it belongs to the region that owns the player. */
++    public boolean pushedByEntity;
++
++    /**
++     * Entity#push(Entity) for a player. The push only changes a velocity on the server, the player moves when the player's own client says so. So there is no
++     * reason to tell the others at once, as needsSync does. Knockback, explosions and everything else that calls push or sets needsSync directly is not concerned.
++     */
++    public final void pushedBy(final Entity by, final double xa, final double za) {
++        final boolean needsSync = this.needsSync;
++        this.push(xa, 0.0, za);
++        if (PUSHED_PLAYERS && !needsSync && this.needsSync) {
++            this.needsSync = false;
++            this.pushedByEntity = true;
++        }
++    }
++    // pushed players end
+     private static final int NEUTRAL_MOB_DEATH_NOTIFICATION_RADII_XZ = 32;
+     private static final int NEUTRAL_MOB_DEATH_NOTIFICATION_RADII_Y = 10;
+     private static final int FLY_STAT_RECORDING_SPEED = 25;
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index b60146e5179e26df2574b2371141de1353d1f745..381dd6ac958fde819867bd43d9c99b1f5bb5f3ee 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -2618,10 +2618,20 @@ public abstract class Entity
+                     xa *= 0.05F;
+                     za *= 0.05F;
+                     if (!this.isVehicle() && this.isPushable()) {
++                        // pushed players start
++                        if (this instanceof ServerPlayer player) {
++                            player.pushedBy(entity, -xa, -za);
++                        } else
++                        // pushed players end
+                         this.push(-xa, 0.0, -za);
+                     }
+ 
+                     if (!entity.isVehicle() && entity.isPushable()) {
++                        // pushed players start
++                        if (entity instanceof ServerPlayer player) {
++                            player.pushedBy(this, xa, za);
++                        } else
++                        // pushed players end
+                         entity.push(xa, 0.0, za);
+                     }
+                 }
