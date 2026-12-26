@@ -13,10 +13,10 @@ EXACT: the client's interpolation gets the same position, turn and time.
 -Dopt.plainStep.off=true sends the step. .check=true decodes both.
 
 diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
-index db6b30e3d0fee00e85137c44d16739c51afc7077..46f7d62425ab1fe197fe8d0fcaa4518a503e8ae6 100644
+index bf0e783046243650f5d1e75fd85e06c648db416e..dfee658051365d188ccff24d8d1224c9a7173d5d 100644
 --- a/net/minecraft/server/level/ServerEntity.java
 +++ b/net/minecraft/server/level/ServerEntity.java
-@@ -509,6 +509,28 @@ public class ServerEntity {
+@@ -522,6 +522,28 @@ public class ServerEntity {
      }
      // push velocity end
  
@@ -45,7 +45,7 @@ index db6b30e3d0fee00e85137c44d16739c51afc7077..46f7d62425ab1fe197fe8d0fcaa4518a
      public void sendChanges() {
          this.syncTick++; // parked sync
          // Paper start - optimise collisions
-@@ -585,7 +607,7 @@ public class ServerEntity {
+@@ -598,7 +620,7 @@ public class ServerEntity {
                  this.handleMinecartPosRot(newMinecartBehavior, yRotn, xRotn, shouldSendRotation);
              } else {
                  this.teleportDelay++;

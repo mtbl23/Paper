@@ -38,7 +38,7 @@ index 68f3608f4f5d04b24ea36a6bd72f91dc95984dc3..caaa03f3cb35f52e085cfaa3a5de631a
                  } else {
                      this.removePlayer(player);
 diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
-index 5fba65573a6fb862e382d36269981e0fad333ebc..db6b30e3d0fee00e85137c44d16739c51afc7077 100644
+index 4b6102daa935dc46f307fdd6d8545f56977cc02d..bf0e783046243650f5d1e75fd85e06c648db416e 100644
 --- a/net/minecraft/server/level/ServerEntity.java
 +++ b/net/minecraft/server/level/ServerEntity.java
 @@ -110,11 +110,100 @@ public class ServerEntity {
@@ -143,7 +143,7 @@ index 5fba65573a6fb862e382d36269981e0fad333ebc..db6b30e3d0fee00e85137c44d16739c5
      // parked sync start
      private static final boolean PARKED_SYNC = !Boolean.getBoolean("opt.parkedSync.off");
      private static final boolean PARKED_SYNC_CHECK = Boolean.getBoolean("opt.parkedSync.check");
-@@ -509,7 +598,8 @@ public class ServerEntity {
+@@ -522,7 +611,8 @@ public class ServerEntity {
                      double dz = currentPosition.z - base.z;
                      boolean positionChanged = (dx * dx + dy * dy + dz * dz) >= 7.62939453125E-6D;
                      // Paper end - reduce allocation of Vec3 here
@@ -153,7 +153,7 @@ index 5fba65573a6fb862e382d36269981e0fad333ebc..db6b30e3d0fee00e85137c44d16739c5
                      packet = this.createMovePacket(position, yRotn, xRotn, shouldSendPosition, shouldSendRotation);
                  }
  
-@@ -542,7 +632,22 @@ public class ServerEntity {
+@@ -555,7 +645,22 @@ public class ServerEntity {
                      if (PUSH_VELOCITY) this.sendOtherMovements(movement); // push velocity
                  }
  
@@ -176,7 +176,7 @@ index 5fba65573a6fb862e382d36269981e0fad333ebc..db6b30e3d0fee00e85137c44d16739c5
                      // parked sync start
                      final boolean repeated = PARKED_SYNC && this.isRepeatedSync(packet);
                      if (PARKED_SYNC_CHECK) this.checkSync(packet, repeated);
-@@ -563,6 +668,7 @@ public class ServerEntity {
+@@ -576,6 +681,7 @@ public class ServerEntity {
                  }
  
                  this.wasRiding = false;
@@ -184,7 +184,7 @@ index 5fba65573a6fb862e382d36269981e0fad333ebc..db6b30e3d0fee00e85137c44d16739c5
              }
  
              byte yHeadRot = Mth.packDegrees(this.entity.getYHeadRot());
-@@ -573,6 +679,7 @@ public class ServerEntity {
+@@ -586,6 +692,7 @@ public class ServerEntity {
  
              this.entity.needsSync = false;
              this.forceStateResync = false; // Paper - fix desync when a player is added to the tracker
@@ -192,7 +192,7 @@ index 5fba65573a6fb862e382d36269981e0fad333ebc..db6b30e3d0fee00e85137c44d16739c5
          }
  
          this.tickCount++;
-@@ -607,7 +714,13 @@ public class ServerEntity {
+@@ -620,7 +727,13 @@ public class ServerEntity {
      private @Nullable MovementPacket<ClientGamePacketListener> createMovePacket(
          final PositionPath position, final byte yRotn, final byte xRotn, final boolean shouldSendPosition, final boolean shouldSendRotation
      ) {
@@ -207,7 +207,7 @@ index 5fba65573a6fb862e382d36269981e0fad333ebc..db6b30e3d0fee00e85137c44d16739c5
              this.wasOnGround = this.entity.onGround();
              this.teleportDelay = 0;
              return ClientboundEntityPositionSyncPacket.of(this.entity, position);
-@@ -683,6 +796,8 @@ public class ServerEntity {
+@@ -696,6 +809,8 @@ public class ServerEntity {
      public void removePairing(final ServerPlayer player) {
          if (this.entity instanceof AbstractMinecart) this.syncViewerRemoved(player); // parked sync
          this.movementViewerRemoved(player); // push velocity
@@ -216,7 +216,7 @@ index 5fba65573a6fb862e382d36269981e0fad333ebc..db6b30e3d0fee00e85137c44d16739c5
          if (this.checkedAttributes != null) this.checkedAttributes.remove(player.connection); // same attributes
          // Paper start - Rework map holder tracking
          if (this.mapFrameViewers.remove(player)) {
-@@ -766,6 +881,15 @@ public class ServerEntity {
+@@ -779,6 +894,15 @@ public class ServerEntity {
          Packet<ClientGamePacketListener> packet = this.entity.getAddEntityPacket(this);
          broadcast.accept(packet);
          this.movementViewerAdded(player); // push velocity
