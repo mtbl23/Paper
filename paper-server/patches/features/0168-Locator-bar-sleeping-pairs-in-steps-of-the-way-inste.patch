@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:42:12 -0500
+Subject: [PATCH] Locator bar: sleeping pairs in steps of the way instead of a
+ heap
+
+A pair of far players sleeps until one of the two has walked some blocks. Each
+player had its sleeping pairs in a heap by that place, and taking one out and
+putting it back moves others around in two heaps, which was most of the cost
+of a pair that wakes up. Now each player has one list for each quarter of a
+block of the next 16. A pair goes into the list of the quarter its place is in,
+and the whole list wakes up when the player gets there. In and out is one step.
+
+A pair can wake up a quarter of a block early, and one that could sleep for more
+than 16 blocks is looked at once in between. It never wakes up late, and a pair
+that is awake sends only what it would send anyway.
+
+EXACT: the same packets at the same movement.
+
+-Dopt.waypointSteps.off=true uses the heaps, .check=true looks after each step
+whether anybody still sleeps who should not. .check of waypointFar tests with
+every movement that those asleep have nothing to do.
+
+diff --git a/net/minecraft/server/waypoints/WaypointPairs.java b/net/minecraft/server/waypoints/WaypointPairs.java
+index c64c5602b3deecabb1f95316abe0a26b396426cd..e156edc1e9821759fe516e33c41d60664324529e 100644
+--- a/net/minecraft/server/waypoints/WaypointPairs.java
++++ b/net/minecraft/server/waypoints/WaypointPairs.java
+@@ -71,6 +71,12 @@ final class WaypointPairs {
+ 
+     static final boolean FAR = !Boolean.getBoolean("opt.waypointFar.off");
+     private static final boolean FAR_CHECK = Boolean.getBoolean("opt.waypointFar.check");
++    // waypoint steps start
++    private static final boolean STEPS = !Boolean.getBoolean("opt.waypointSteps.off");
++    private static final boolean STEPS_CHECK = Boolean.getBoolean("opt.waypointSteps.check");
++    private static final double STEPS_PER_BLOCK = 4.0;
++    private static final int STEP_LISTS = 64; // a power of 2; a pair that could sleep for longer than these 16 blocks is looked at once in between
++    // waypoint steps end
+     private static final double MIN_SLEEP = 0.5; // blocks for each side; for less it is cheaper to look at the pair with every movement
+ 
+     /**
+@@ -96,6 +102,8 @@ final class WaypointPairs {
+         private boolean restart; // near, and the source got further than one block at once since the receiver was told
+         private int outIndex = -1; // in the list of the source, -1: in no list
+         private int inIndex = -1; // in the list of the receiver
++        private int outStep; // waypoint steps - while asleep: which of the lists of the source, see Links#steps
++        private int inStep; // waypoint steps
+         private boolean behind; // waypoint lazy - near, and the receiver has another place than the current one
+ 
+         private Link(final Node source, final Node receiver) {
+@@ -113,10 +121,50 @@ final class WaypointPairs {
+         private final boolean asleep;
+         private Link[] links = EMPTY;
+         private int size;
++        // waypoint steps start
++        /**
++         * For those that are asleep, instead of the heap: they are in no order, but in one list for each quarter of a block of the way at which they wake up,
++         * used in turn, and the last one for those that no way wakes up. The size is that of all of them.
++         */
++        private final Links @Nullable [] steps;
++        private long step; // the quarter of a block up to which everybody was woken up
++
++        private Links list(final Link link) {
++            return this.steps[this.out ? link.outStep : link.inStep];
++        }
++
++        private void addStep(final Link link, final double walked) {
++            final double wake = this.wake(link);
++            final int index;
++            if (wake == Double.POSITIVE_INFINITY) {
++                index = STEP_LISTS;
++            } else {
++                // Rounded down, so it wakes up early rather than late, and never into a list whose turn is over
++                final long last = Math.max(this.step, (long)(walked * STEPS_PER_BLOCK));
++                index = (int)Math.clamp((long)(wake * STEPS_PER_BLOCK), last + 1, last + STEP_LISTS - 1) & STEP_LISTS - 1;
++            }
++            if (this.out) {
++                link.outStep = index;
++            } else {
++                link.inStep = index;
++            }
++            if (this.steps[index] == null) {
++                this.steps[index] = new Links(this.out, false);
++            }
++            this.steps[index].add(link);
++            ++this.size;
++        }
++
++        private void removeStep(final Link link) {
++            this.list(link).remove(this.out ? link.outIndex : link.inIndex);
++            --this.size;
++        }
++        // waypoint steps end
+ 
+         private Links(final boolean out, final boolean asleep) {
+             this.out = out;
+             this.asleep = asleep;
++            this.steps = asleep && STEPS ? new Links[STEP_LISTS + 1] : null; // waypoint steps
+         }
+ 
+         private double wake(final Link link) {
+@@ -809,13 +857,20 @@ final class WaypointPairs {
+             this.wakeAll(node.outAsleep); // what they wait for is counted from the old start
+             this.wakeAll(node.inAsleep);
+             node.walked = 0.0;
++            node.outAsleep.step = 0L; // waypoint steps
++            node.inAsleep.step = 0L; // waypoint steps
+         }
++        if (STEPS) { // waypoint steps
++            this.wakeSteps(node.outAsleep, node.walked);
++            this.wakeSteps(node.inAsleep, node.walked);
++        } else { // waypoint steps
+         while (node.outAsleep.size > 0 && node.outAsleep.links[0].sourceWake <= node.walked) {
+             this.setKind(node.outAsleep.links[0], Kind.REST);
+         }
+         while (node.inAsleep.size > 0 && node.inAsleep.links[0].receiverWake <= node.walked) {
+             this.setKind(node.inAsleep.links[0], Kind.REST);
+         }
++        } // waypoint steps
+         final ChunkPos chunk = node.player.chunkPosition();
+         if (!chunk.equals(node.chunk)) {
+             node.chunk = chunk;
+@@ -823,8 +878,48 @@ final class WaypointPairs {
+         }
+     }
+ 
++    // waypoint steps start
++    /** Those that have to wake up at any place of the way so far. */
++    private void wakeSteps(final Links asleep, final double walked) {
++        final long step = (long)(walked * STEPS_PER_BLOCK);
++        if (step <= asleep.step) {
++            return;
++        }
++        for (long i = Math.max(asleep.step + 1, step - STEP_LISTS + 1); i <= step && asleep.size > 0; i++) {
++            final Links list = asleep.steps[(int)i & STEP_LISTS - 1];
++            while (list != null && list.size > 0) {
++                this.setKind(list.links[list.size - 1], Kind.REST);
++            }
++        }
++        asleep.step = step;
++        if (STEPS_CHECK) {
++            int size = 0;
++            for (final Links list : asleep.steps) {
++                for (int i = 0; list != null && i < list.size; i++, size++) {
++                    OptCheck.count("waypointSteps");
++                    if (asleep.wake(list.links[i]) <= walked) {
++                        OptCheck.fail("waypointSteps", list.links[i].source.waypoint + " for " + list.links[i].receiver.player + " should be awake since "
++                            + asleep.wake(list.links[i]) + " of " + walked);
++                    }
++                }
++            }
++            if (size != asleep.size) {
++                OptCheck.fail("waypointSteps", size + " are asleep instead of " + asleep.size);
++            }
++        }
++    }
++    // waypoint steps end
++
+     /** Those whose receiver could now see the source and, if asked for, those that know the chunk of the source. */
+     private void wakeInView(final Links asleep, final boolean chunks) {
++        // waypoint steps start
++        if (asleep.steps != null && asleep.size > 0) {
++            for (final Links list : asleep.steps) {
++                if (list != null) this.wakeInView(list, chunks);
++            }
++            return;
++        }
++        // waypoint steps end
+         for (int i = 0; i < asleep.size; i++) {
+             final Link link = asleep.links[i];
+             if (chunks && link.connection instanceof WaypointTransmitter.EntityChunkConnection
+@@ -839,6 +934,14 @@ final class WaypointPairs {
+     }
+ 
+     private void wakeAll(final Links asleep) {
++        // waypoint steps start
++        if (asleep.steps != null && asleep.size > 0) {
++            for (final Links list : asleep.steps) {
++                if (list != null) this.wakeAll(list);
++            }
++            return;
++        }
++        // waypoint steps end
+         for (int i = asleep.size - 1; i >= 0; i--) {
+             this.setKind(asleep.links[i], Kind.REST);
+         }
+@@ -880,6 +983,14 @@ final class WaypointPairs {
+ 
+     /** At a movement: looking at any of these would do nothing. */
+     private static void checkAsleep(final Links asleep) {
++        // waypoint steps start
++        if (asleep.steps != null && asleep.size > 0) {
++            for (final Links list : asleep.steps) {
++                if (list != null) checkAsleep(list);
++            }
++            return;
++        }
++        // waypoint steps end
+         for (int i = 0; i < asleep.size; i++) {
+             final Link link = asleep.links[i];
+             OptCheck.count("waypointFar");
+@@ -978,20 +1089,40 @@ final class WaypointPairs {
+             this.unlink(link);
+         }
+         link.kind = kind;
++        // waypoint steps start
++        if (STEPS && kind == Kind.ASLEEP) {
++            link.source.outAsleep.addStep(link, link.source.walked);
++            link.receiver.inAsleep.addStep(link, link.receiver.walked);
++            return;
++        }
++        // waypoint steps end
+         link.source.out(kind).add(link);
+         link.receiver.in(kind).add(link);
+     }
+ 
+     private void unlink(final Link link) {
+         if (link.outIndex >= 0) {
++            if (STEPS && link.kind == Kind.ASLEEP) { // waypoint steps
++                link.source.outAsleep.removeStep(link);
++                link.receiver.inAsleep.removeStep(link);
++            } else { // waypoint steps
+             link.source.out(link.kind).remove(link.outIndex);
+             link.receiver.in(link.kind).remove(link.inIndex);
++            } // waypoint steps
+             link.outIndex = -1;
+             link.inIndex = -1;
+         }
+     }
+ 
+     private void disconnectAll(final Links links) {
++        // waypoint steps start
++        if (links.steps != null && links.size > 0) {
++            for (final Links list : links.steps) {
++                if (list != null) this.disconnectAll(list);
++            }
++            return;
++        }
++        // waypoint steps end
+         for (int i = links.size - 1; i >= 0; i--) {
+             final Link link = links.links[i];
+             setBehind(link, false); // waypoint lazy
+@@ -1057,6 +1188,17 @@ final class WaypointPairs {
+         final Link[] result = new Link[size];
+         size = 0;
+         for (final Links links : all) {
++            // waypoint steps start
++            if (links.steps != null) {
++                for (final Links list : links.steps) {
++                    if (list != null) {
++                        System.arraycopy(list.links, 0, result, size, list.size);
++                        size += list.size;
++                    }
++                }
++                continue;
++            }
++            // waypoint steps end
+             System.arraycopy(links.links, 0, result, size, links.size);
+             size += links.size;
+         }
