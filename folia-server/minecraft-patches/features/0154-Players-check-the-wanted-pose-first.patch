@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:29:58 -0500
+Subject: [PATCH] Players: check the wanted pose first
+
+Where the box of the wanted pose fits, the smaller one of the swimming
+pose inside of it fits too, so one search is enough for most players.
+
+-Dopt.poseOnce.off=true, -Dopt.poseOnce.check=true
+
+diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
+index d618d2d8bc9036f8d2cf59f7d2bbf78e706d4898..aa5b7f79e59529595dad3389a31688249862ceec 100644
+--- a/net/minecraft/world/entity/player/Player.java
++++ b/net/minecraft/world/entity/player/Player.java
+@@ -366,7 +366,33 @@ public abstract class Player extends Avatar implements ContainerUser {
+         return new ItemCooldowns();
+     }
+ 
++    // Pose once start - where the wanted pose fits, the swimming pose fits too if its box is part of the wanted one
++    private static final boolean POSE_ONCE = !Boolean.getBoolean("opt.poseOnce.off");
++    private static final boolean CHECK_POSE_ONCE = Boolean.getBoolean("opt.poseOnce.check");
++
++    private boolean fitsAsWanted(final Pose wanted) {
++        final net.minecraft.world.entity.EntityDimensions swimming = this.getDimensions(Pose.SWIMMING);
++        final net.minecraft.world.entity.EntityDimensions dimensions = this.getDimensions(wanted);
++        return dimensions.width() >= swimming.width() && dimensions.height() >= swimming.height() && this.canPlayerFitWithinBlocksAndEntitiesWhen(wanted);
++    }
++    // Pose once end
++
+     public void updatePlayerPose() {
++        // Pose once start
++        if (POSE_ONCE && !this.isSpectator() && !this.isPassenger()) {
++            final Pose wanted = this.getDesiredPose();
++            if (this.fitsAsWanted(wanted)) {
++                if (CHECK_POSE_ONCE) {
++                    io.papermc.paper.optcheck.OptCheck.count("poseOnce." + wanted);
++                    if (!this.canPlayerFitWithinBlocksAndEntitiesWhen(Pose.SWIMMING)) {
++                        io.papermc.paper.optcheck.OptCheck.fail("poseOnce", this + " fits as " + wanted + " but not swimming");
++                    }
++                }
++                this.setPose(wanted);
++                return;
++            }
++        }
++        // Pose once end
+         if (this.canPlayerFitWithinBlocksAndEntitiesWhen(Pose.SWIMMING)) {
+             Pose desiredPose = this.getDesiredPose();
+             Pose actualPose;
