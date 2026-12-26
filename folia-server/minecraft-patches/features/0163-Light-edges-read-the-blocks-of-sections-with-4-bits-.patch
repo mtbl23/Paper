@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:00:54 -0500
+Subject: [PATCH] Light edges: read the blocks of sections with 4 bits directly
+
+When a chunk is loaded, the light at its edges is compared with the blocks there.
+Each block was looked up on its own with a division by the number of blocks in a
+long. Most sections have 4 bits for a block: there the 16 blocks along x are one
+long, and those along z are at the same place in 16 longs in a row.
+
+Switch: -Dopt.lightEdgeFourBits.off=true, checked by -Dopt.lightEdgeTables.check=true
+
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/EdgeStates.java b/ca/spottedleaf/moonrise/patches/starlight/light/EdgeStates.java
+index 059812fc1a8b5f6f7e58b55bdca90cc354f5d107..28dada2c14d319cb3f6c08054222febd3e1dbf68 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/EdgeStates.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/EdgeStates.java
+@@ -21,6 +21,16 @@ final class EdgeStates {
+     private final byte[] values = new byte[MAX_PALETTE];
+     private int size;
+     private SimpleBitStorage storage; // null when all blocks are the same
++    // Light edge rows of 4 bits start
++    private static final boolean FOUR_BITS = !Boolean.getBoolean("opt.lightEdgeFourBits.off");
++    /** The raw storage if it has 4 bits per block, as most have: then the 16 blocks along x are one long. */
++    long[] fourBits;
++
++    /** As {@link #get(int)}, for an index in {@link #fourBits}. */
++    int getFourBits(final int id) {
++        return id < this.size ? this.values[id] & 0xFF : UNKNOWN;
++    }
++    // Light edge rows of 4 bits end
+     /** Too many different blocks: ask for every single one. */
+     boolean unknown;
+     /** Whether a block may emit light. */
+@@ -30,6 +40,7 @@ final class EdgeStates {
+ 
+     void set(final LevelChunkSection section, final int emittedLightMask, final BlockGetter world, final BlockPos.MutableBlockPos pos) {
+         this.storage = null;
++        this.fourBits = null; // Light edge rows of 4 bits
+         this.unknown = false;
+         this.emits = false;
+         this.shapes = false;
+@@ -48,6 +59,7 @@ final class EdgeStates {
+         }
+         this.size = size;
+         this.storage = storage instanceof SimpleBitStorage simple ? simple : null;
++        this.fourBits = FOUR_BITS && this.storage != null && this.storage.getBits() == 4 ? this.storage.getRaw() : null; // Light edge rows of 4 bits
+         for (int i = 0; i < size; ++i) {
+             BlockState state;
+             try {
+@@ -75,6 +87,7 @@ final class EdgeStates {
+     }
+ 
+     void clear() {
++        this.fourBits = null; // Light edge rows of 4 bits
+         this.storage = null;
+     }
+ }
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+index 25a0810082e3aa009691f2d6321c12fd461ec394..1adf9d1cdb93e3b1334ff12b409f31b10bbb3395 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+@@ -619,10 +619,17 @@ public abstract class StarLightEngine {
+             || y == 0 && this.getEdgeStates(sectionIndex - 5 * 5).shapes || y == 15 && this.getEdgeStates(sectionIndex + 5 * 5).shapes;
+ 
+         long ret = 0L;
++        // Light edge rows of 4 bits start - x is the lowest part of the index, then z
++        final long[] fourBits = states.fourBits;
++        final long fourBitsAlongX = fourBits == null || alongZ ? 0L : fourBits[start >>> 4];
++        // Light edge rows of 4 bits end
+         for (; candidates != 0L; candidates &= candidates - 1L) {
+             final int shift = Long.numberOfTrailingZeros(candidates);
+             final int i = shift >>> 2;
+-            final int state = states.get(start + i * step);
++            // Light edge rows of 4 bits start
++            final int state = fourBits == null ? states.get(start + i * step)
++                : states.getFourBits((int)(alongZ ? fourBits[(start >>> 4) + i] >>> (border << 2) : fourBitsAlongX >>> shift) & 0xF);
++            // Light edge rows of 4 bits end
+             final int level = (int)(levels >>> shift) & 0xF;
+             final int emitted = state & 0xF;
+             if (state == EdgeStates.UNKNOWN || Math.max(emitted, ((int)(highest >>> shift) & 0xF) - (state >>> 4)) != level

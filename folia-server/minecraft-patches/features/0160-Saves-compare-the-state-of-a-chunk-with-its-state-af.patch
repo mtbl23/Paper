@@ -1,0 +1,776 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:56:34 -0500
+Subject: [PATCH] Saves: compare the state of a chunk with its state after
+ loading
+
+Every loaded chunk is marked as unsaved, and so its data was hashed when it was
+read, created again when it was unloaded, and hashed again to find that nothing
+has changed. Now the state is hashed as it is in memory, right after loading and
+at the save: palettes, block and light arrays. Only the small rest is still
+compared as data. A chunk without changes is not turned into data at all. Nothing
+depends on a change having been marked, as before.
+
+The data of such a save is only created if someone needs it: a load which comes
+before the save is done, or the write itself, if the region file was repaired or
+failed in the meantime.
+
+Switches: -Dopt.sameState.off=true compares the data as before,
+-Dopt.sameState.check=true compares what is not written with the file.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index 882b0ee7809e4f232e7e9a99f9a91a7b4db43d5d..3961597c19905c238903c19ab7a562caac3466a0 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -423,7 +423,7 @@ public final class MoonriseRegionFileIO {
+             world, chunkX, chunkZ,
+             (final BiConsumer<CompoundTag, Throwable> consumer) -> {
+                 consumer.accept(data, null);
+-            }, null, type, priority
++            }, null, type, priority, null // Same state
+         );
+     }
+ 
+@@ -455,7 +455,7 @@ public final class MoonriseRegionFileIO {
+      */
+     public static void scheduleSave(final ServerLevel world, final int chunkX, final int chunkZ, final CallbackCompletable<CompoundTag> completable,
+                                     final PrioritisedExecutor.PrioritisedTask writeTask, final RegionFileType type, final Priority priority) {
+-        scheduleSave(world, chunkX, chunkZ, completable::addWaiter, writeTask, type, priority);
++        scheduleSave(world, chunkX, chunkZ, completable::addWaiter, writeTask, type, priority, null); // Same state
+     }
+ 
+     /**
+@@ -486,15 +486,31 @@ public final class MoonriseRegionFileIO {
+      */
+     public static void scheduleSave(final ServerLevel world, final int chunkX, final int chunkZ, final Completable<CompoundTag> completable,
+                                     final PrioritisedExecutor.PrioritisedTask writeTask, final RegionFileType type, final Priority priority) {
+-        scheduleSave(world, chunkX, chunkZ, completable::whenComplete, writeTask, type, priority);
++        scheduleSave(world, chunkX, chunkZ, completable::whenComplete, writeTask, type, priority, null); // Same state
+     }
+ 
++    // Same state start
++    /** @param save what decides whether there is something to write, or null */
++    public static void scheduleSave(final ServerLevel world, final int chunkX, final int chunkZ, final Completable<CompoundTag> completable,
++                                    final PrioritisedExecutor.PrioritisedTask writeTask, final RegionFileType type, final Priority priority,
++                                    final StoredContents.Save save) {
++        scheduleSave(world, chunkX, chunkZ, completable::whenComplete, writeTask, type, priority, save);
++    }
++
++    /** To be called for the data of every loaded chunk, before anything uses it. Null if it can not be compared with a later save. */
++    public static StoredContents.Loading startLoading(final ServerLevel world, final int chunkX, final int chunkZ, final CompoundTag data) {
++        final StoredContents storedContents = getControllerFor(world, RegionFileType.CHUNK_DATA).storedContents;
++        return storedContents == null || !StoredContents.BY_STATE ? null : storedContents.startLoading(chunkX, chunkZ, data);
++    }
++    // Same state end
++
+     private static void scheduleSave(final ServerLevel world, final int chunkX, final int chunkZ, final Consumer<BiConsumer<CompoundTag, Throwable>> scheduler,
+-                                     final PrioritisedExecutor.PrioritisedTask writeTask, final RegionFileType type, final Priority priority) {
++                                     final PrioritisedExecutor.PrioritisedTask writeTask, final RegionFileType type, final Priority priority,
++                                     final StoredContents.Save save) { // Same state
+         final RegionDataController taskController = getControllerFor(world, type);
+ 
+         final boolean[] created = new boolean[1];
+-        final ChunkIOTask.InProgressWrite write = new ChunkIOTask.InProgressWrite(writeTask);
++        final ChunkIOTask.InProgressWrite write = new ChunkIOTask.InProgressWrite(writeTask, save); // Same state
+         final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
+             (final long keyInMap, final ChunkIOTask taskRunning) -> {
+                 if (taskRunning == null || taskRunning.failedWrite) {
+@@ -808,8 +824,7 @@ public final class MoonriseRegionFileIO {
+ 
+             if (!pendingWrite.addToAsyncWaiters(onComplete)) {
+                 // data is ready now
+-                callbackInfo.data = pendingWrite.value;
+-                callbackInfo.throwable = pendingWrite.throwable;
++                callbackInfo.completedWrite = pendingWrite; // Same state - read below, as it may have to be created
+                 callbackInfo.completeNow = true;
+                 return running;
+             }
+@@ -827,6 +842,13 @@ public final class MoonriseRegionFileIO {
+             ret.scheduleReadIO();
+         } else if (callbackInfo.completeNow) {
+             try {
++                // Same state start
++                if (callbackInfo.completedWrite != null) {
++                    callbackInfo.completedWrite.createData();
++                    callbackInfo.data = callbackInfo.completedWrite.value;
++                    callbackInfo.throwable = callbackInfo.completedWrite.throwable;
++                }
++                // Same state end
+                 final boolean copy = !(onComplete instanceof NoCopyNBTData);
+                 onComplete.accept(callbackInfo.data == null ? null : (copy ? callbackInfo.data.copy() : callbackInfo.data), callbackInfo.throwable);
+             } catch (final Throwable thr) {
+@@ -848,6 +870,7 @@ public final class MoonriseRegionFileIO {
+         private boolean tasksNeedReadScheduling;
+         private ChunkIOTask.InProgressRead read;
+         private ChunkIOTask.InProgressWrite write;
++        private ChunkIOTask.InProgressWrite completedWrite; // Same state
+ 
+     }
+ 
+@@ -1224,7 +1247,7 @@ public final class MoonriseRegionFileIO {
+                 this.currentTask = task;
+             }
+ 
+-            inProgressWrite.addToWaiters(this, (BiConsumer<CompoundTag, Throwable> & NoCopyNBTData) (final CompoundTag data, final Throwable throwable) -> {
++            inProgressWrite.addToWaiters(this, (BiConsumer<CompoundTag, Throwable> & UnusedNBTData) (final CompoundTag data, final Throwable throwable) -> { // Same state
+                 task.queue();
+             });
+         }
+@@ -1270,9 +1293,16 @@ public final class MoonriseRegionFileIO {
+                 try {
+                     // Skip same save start
+                     if (this.regionDataController.storedContents == null
+-                        || !this.regionDataController.storedContents.isStored(this.regionDataController, this.chunkX, this.chunkZ, inProgressWrite.value))
++                        || !this.regionDataController.storedContents.isStored(this.regionDataController, this.chunkX, this.chunkZ, inProgressWrite.value, inProgressWrite.save)) { // Same state
++                    // Same state start
++                    inProgressWrite.createData();
++                    if (inProgressWrite.throwable != null) {
++                        LOGGER.error("Serialization task for chunk data failed: " + this.toString(), inProgressWrite.throwable);
++                    } else
++                    // Same state end
+                     // Skip same save end
+                     writeData = this.regionDataController.startWrite(this.chunkX, this.chunkZ, inProgressWrite.value);
++                    } // Same state
+                 } catch (final Throwable thr) {
+                     failedWrite = thr instanceof IOException;
+                     LOGGER.error("Failed to write chunk data for task: " + this.toString(), thr);
+@@ -1448,9 +1478,33 @@ public final class MoonriseRegionFileIO {
+ 
+             private final PrioritisedExecutor.PrioritisedTask writeTask;
+ 
+-            public InProgressWrite(final PrioritisedExecutor.PrioritisedTask writeTask) {
++            private final StoredContents.Save save; // Same state
++
++            public InProgressWrite(final PrioritisedExecutor.PrioritisedTask writeTask, final StoredContents.Save save) { // Same state
+                 this.writeTask = writeTask;
++                this.save = save; // Same state
++            }
++
++            // Same state start
++            /**
++             * There is no data yet for a chunk that has not changed. To be called by everyone who uses the data, after completion:
++             * a chunk that is loaded again before the write is done, and the write itself if the region file can not be relied on.
++             */
++            private void createData() {
++                if (this.save == null || !this.save.isUnchanged()) {
++                    return;
++                }
++                synchronized (this.save) {
++                    if (this.value == null && this.throwable == null) {
++                        try {
++                            this.value = this.save.create();
++                        } catch (final Throwable thr) {
++                            this.throwable = thr;
++                        }
++                    }
++                }
+             }
++            // Same state end
+ 
+             public boolean isComplete() {
+                 return this.complete;
+@@ -1468,11 +1522,18 @@ public final class MoonriseRegionFileIO {
+ 
+             public void addToWaiters(final ChunkIOTask task, final BiConsumer<CompoundTag, Throwable> consumer) {
+                 if (!this.callbacks.add(consumer)) {
+-                    this.syncAccept(task, consumer, this.value, this.throwable);
++                    this.syncAccept(task, consumer); // Same state
+                 }
+             }
+ 
+-            private void syncAccept(final ChunkIOTask task, final BiConsumer<CompoundTag, Throwable> consumer, final CompoundTag value, final Throwable throwable) {
++            // Same state start
++            private void syncAccept(final ChunkIOTask task, final BiConsumer<CompoundTag, Throwable> consumer) {
++                if (!(consumer instanceof UnusedNBTData)) {
++                    this.createData();
++                }
++                final CompoundTag value = this.value;
++                final Throwable throwable = this.throwable;
++                // Same state end
+                 try {
+                     final boolean copy = !(consumer instanceof NoCopyNBTData);
+                     consumer.accept(value == null ? null : (copy ? value.copy() : value), throwable);
+@@ -1490,7 +1551,7 @@ public final class MoonriseRegionFileIO {
+ 
+                 BiConsumer<CompoundTag, Throwable> consumer;
+                 while ((consumer = this.callbacks.pollOrBlockAdds()) != null) {
+-                    this.syncAccept(task, consumer, value, throwable);
++                    this.syncAccept(task, consumer); // Same state
+                 }
+             }
+ 
+@@ -1506,6 +1567,9 @@ public final class MoonriseRegionFileIO {
+      */
+     public static interface NoCopyNBTData {}
+ 
++    /** For callbacks that only wait for the data. */
++    private static interface UnusedNBTData extends NoCopyNBTData {} // Same state
++
+     public static abstract class RegionDataController {
+ 
+         public final RegionFileType type;
+@@ -1525,6 +1589,12 @@ public final class MoonriseRegionFileIO {
+         }
+ 
+ 
++        // Same state start
++        final StoredContents storedContents() {
++            return this.storedContents;
++        }
++        // Same state end
++
+         public PrioritisedExecutor.PrioritisedTask createRegionIoTask(final int chunkX, final int chunkZ, final Runnable run,
+                                                                       final Priority priority) {
+             return this.regionIoQueue.createTask(chunkX >> 5, chunkZ >> 5, 0, run, priority);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+index 65d60fda773c4ca92821180aba13deae5a8b1a19..52383460c4b5a94d7ecaabd36b10802a72dd2495 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+@@ -21,6 +21,7 @@ import net.minecraft.nbt.StringTag;
+ import net.minecraft.nbt.Tag;
+ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.chunk.storage.RegionFile;
++import net.minecraft.world.level.chunk.storage.SerializableChunkData;
+ 
+ /**
+  * Remembers two independent hashes of what the region file has for the chunks that were read from it, until the first save.
+@@ -34,7 +35,7 @@ import net.minecraft.world.level.chunk.storage.RegionFile;
+  * <p>There is an entry only for data that came from the disk, never for data of a write which is not done, and any
+  * write removes it. The accesses for one chunk are in order, as they are those of its I/O task.</p>
+  */
+-final class StoredContents {
++public final class StoredContents { // Same state - public
+ 
+     static final boolean ENABLED = !Boolean.getBoolean("opt.skipSameSave.off");
+     private static final boolean CHECK = Boolean.getBoolean("opt.skipSameSave.check");
+@@ -43,9 +44,119 @@ final class StoredContents {
+ 
+     private record Entry(long first, long second, long inhabitedTime, long lastRepair) {}
+ 
++    // Same state start
++    /**
++     * Compares the state of the chunk right after it was loaded with its state when it is saved, instead of the data. That
++     * is the same question, as loading the same data gives the same state, but the blocks, biomes and light are compared as they are in
++     * memory, and a chunk without changes is never turned into data. Nothing depends on a change having been marked here either.
++     */
++    public static final boolean BY_STATE = ENABLED && !Boolean.getBoolean("opt.sameState.off");
++    private static final boolean BY_STATE_CHECK = Boolean.getBoolean("opt.sameState.check");
++    private static final int DATA_VERSION = net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version();
++
++    private final ConcurrentChainedLong2ReferenceHashTable<Loading> loaded = new ConcurrentChainedLong2ReferenceHashTable<>();
++
++    /**
++     * What is known about a chunk that was read from the region file. It is created by the I/O task and gets the hashes from the worker
++     * that loads the chunk, before the chunk can be used. Without hashes the next save is written.
++     */
++    public static final class Loading {
++        private final long lastRepair;
++        /** The data that was read. Only who has this very object knows that it is from the file, and that no one else uses it. */
++        private java.lang.ref.WeakReference<CompoundTag> source;
++        private Hash hash; // while loading
++        private long first;
++        private long second;
++        private long inhabitedTime;
++        private volatile boolean finished; // written after the hashes
++
++        private Loading(final CompoundTag tag, final long lastRepair) {
++            this.source = new java.lang.ref.WeakReference<>(tag);
++            this.lastRepair = lastRepair;
++        }
++
++        /** To be called with the result of reading the data, before anything can change it. */
++        public void finish(final SerializableChunkData data) {
++            this.inhabitedTime = data.inhabitedTime();
++            this.hash.sections(data);
++            this.hash.finish();
++            this.first = this.hash.first;
++            this.second = this.hash.second;
++            this.hash = null;
++            this.finished = true;
++        }
++    }
++
++    Loading startLoading(final int chunkX, final int chunkZ, final CompoundTag tag) {
++        final Loading ret = this.loaded.get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
++        if (ret == null || ret.source == null || ret.source.get() != tag) {
++            return null; // the data of a write that is not done, or a copy
++        }
++        ret.source = null;
++        if (net.minecraft.nbt.NbtUtils.getDataVersion(tag) != DATA_VERSION) {
++            return null; // to be written in the current format
++        }
++        ret.hash = new Hash();
++        ret.hash.withoutSections(tag);
++        return ret;
++    }
++
++    /** One save of a chunk. */
++    public static final class Save {
++        private final net.minecraft.server.level.ServerLevel world;
++        private final int chunkX;
++        private final int chunkZ;
++        private final SerializableChunkData data;
++        private volatile Loading unchangedSince;
++
++        public Save(final net.minecraft.server.level.ServerLevel world, final int chunkX, final int chunkZ, final SerializableChunkData data) {
++            this.world = world;
++            this.chunkX = chunkX;
++            this.chunkZ = chunkZ;
++            this.data = data;
++        }
++
++        /** Gives the data to be written, or null if the chunk is as it was when it was read from the region file. */
++        public CompoundTag run() {
++            final StoredContents stored = MoonriseRegionFileIO.getControllerFor(this.world, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA).storedContents();
++            final Loading loading = stored.loaded.get(CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ));
++            final CompoundTag ret = this.data.writeWithoutSections();
++            if (loading != null && loading.finished && loading.inhabitedTime == this.data.inhabitedTime()) {
++                final Hash hash = new Hash();
++                hash.withoutSections(ret);
++                hash.sections(this.data);
++                hash.finish();
++                if (hash.first == loading.first && hash.second == loading.second) {
++                    this.unchangedSince = loading;
++                    return null;
++                }
++            }
++            this.data.writeSections(ret);
++            return ret;
++        }
++
++        boolean isUnchanged() {
++            return this.unchangedSince != null;
++        }
++
++        CompoundTag create() {
++            return this.data.write();
++        }
++    }
++    // Same state end
++
+     private final ConcurrentChainedLong2ReferenceHashTable<Entry> entries = new ConcurrentChainedLong2ReferenceHashTable<>();
+ 
+     void read(final int chunkX, final int chunkZ, final CompoundTag tag, final long lastRepair) {
++        // Same state start
++        if (BY_STATE) {
++            if (this.loaded.size() >= MAX_ENTRIES) {
++                this.loaded.clear();
++            }
++            this.loaded.put(CoordinateUtils.getChunkKey(chunkX, chunkZ), new Loading(tag, lastRepair));
++            return;
++        }
++        // Same state end
+         if (this.entries.size() >= MAX_ENTRIES) {
+             this.entries.clear();
+         }
+@@ -57,7 +168,21 @@ final class StoredContents {
+     }
+ 
+     /** Whether the region file has exactly this already. To be called for every write, before it. */
+-    boolean isStored(final MoonriseRegionFileIO.RegionDataController controller, final int chunkX, final int chunkZ, final CompoundTag tag) throws IOException {
++    boolean isStored(final MoonriseRegionFileIO.RegionDataController controller, final int chunkX, final int chunkZ, final CompoundTag tag, final Save save) throws IOException { // Same state
++        // Same state start
++        if (BY_STATE) {
++            final Loading loading = this.loaded.remove(CoordinateUtils.getChunkKey(chunkX, chunkZ));
++            // another one if there was a write in the meantime, or none
++            if (save == null || !save.isUnchanged() || save.unchangedSince != loading || !isTrusted(controller, chunkX, chunkZ, loading.lastRepair)) {
++                return false;
++            }
++            if (CHECK || BY_STATE_CHECK) {
++                OptCheck.count("sameState");
++                check(controller, chunkX, chunkZ, save.create(), save);
++            }
++            return true;
++        }
++        // Same state end
+         final Entry entry = this.entries.remove(CoordinateUtils.getChunkKey(chunkX, chunkZ));
+         if (entry == null || tag == null || entry.inhabitedTime != tag.getLongOr("InhabitedTime", 0L)) {
+             return false;
+@@ -67,33 +192,47 @@ final class StoredContents {
+         if (entry.first != hash.first || entry.second != hash.second) {
+             return false;
+         }
++        if (!isTrusted(controller, chunkX, chunkZ, entry.lastRepair)) { // Same state - moved
++            return false;
++        }
++        if (CHECK) {
++            OptCheck.count("skipSameSave");
++            check(controller, chunkX, chunkZ, tag, null); // Same state
++        }
++        return true;
++    }
++
++    private static boolean isTrusted(final MoonriseRegionFileIO.RegionDataController controller, final int chunkX, final int chunkZ, final long lastRepair) throws IOException { // Same state
+         // The file may have been removed or repaired since, also while or after it was closed and opened again, and then the chunk must be written.
+         // The same after an I/O error: what was read may not have reached the disk
+         final RegionFile regionFile = ((ChunkSystemRegionFileStorage)controller.getCache()).moonrise$getRegionFileIfExists(chunkX, chunkZ);
+         if (regionFile == null || !regionFile.hasChunk(new ChunkPos(chunkX, chunkZ))
+-            || ((ChunkSystemRegionFile)regionFile).moonrise$getLastRepair() != entry.lastRepair
++            || ((ChunkSystemRegionFile)regionFile).moonrise$getLastRepair() != lastRepair
+             || ((ChunkSystemRegionFile)regionFile).moonrise$hasFailed()) {
+             if (CHECK) {
+                 OptCheck.count("skipSameSave.repaired");
+             }
+             return false;
+         }
+-        if (CHECK) {
+-            OptCheck.count("skipSameSave");
+-            check(controller, chunkX, chunkZ, tag);
+-        }
+         return true;
+     }
+ 
+-    private static void check(final MoonriseRegionFileIO.RegionDataController controller, final int chunkX, final int chunkZ, final CompoundTag tag) throws IOException {
++    private static void check(final MoonriseRegionFileIO.RegionDataController controller, final int chunkX, final int chunkZ, final CompoundTag tag, final Save save) throws IOException { // Same state
+         final MoonriseRegionFileIO.RegionDataController.ReadData data = controller.readData(chunkX, chunkZ);
+-        final CompoundTag stored = data.result() == MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA
++        CompoundTag stored = data.result() == MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA
+             ? controller.finishRead(chunkX, chunkZ, data) : data.syncRead();
+         final CompoundTag expected = tag.copy();
+         expected.remove("LastUpdate");
+         if (stored != null) {
+             stored.remove("LastUpdate");
+         }
++        // Same state start - the palette of another program can have blocks which are not used, and the like
++        if (save != null && stored != null && !expected.equals(stored)) {
++            OptCheck.count("sameState.otherForm");
++            stored = SerializableChunkData.parse(save.world, save.world.palettedContainerFactory(), stored).write();
++            stored.remove("LastUpdate");
++        }
++        // Same state end
+         if (!expected.equals(stored)) {
+             OptCheck.fail("skipSameSave", "the file has something else for chunk " + chunkX + " " + chunkZ);
+         }
+@@ -139,6 +278,10 @@ final class StoredContents {
+         private String[] names = new String[32];
+         private Tag[] values = new Tag[32];
+         private int used;
++        // Same state start
++        private boolean leaveOutSections;
++        private final long[] lightValues = new long[BY_STATE ? 16 * 16 * 16 / 2 / Long.BYTES : 0];
++        // Same state end
+ 
+         /** state * key + value, value must be below the prime. The result is the prime + 2 or less, which is fine as the next state. */
+         private static long next(final long state, final long key, final long value) {
+@@ -156,6 +299,20 @@ final class StoredContents {
+             this.first = 1L;
+             this.second = 1L;
+             this.compound(tag, true);
++            // Same state start
++            this.finish();
++        }
++
++        void withoutSections(final CompoundTag tag) {
++            this.first = 1L;
++            this.second = 1L;
++            this.leaveOutSections = true;
++            this.compound(tag, true);
++            this.leaveOutSections = false;
++        }
++
++        void finish() {
++            // Same state end
+             this.first = this.first >= PRIME ? this.first - PRIME : this.first;
+             this.second = this.second >= PRIME ? this.second - PRIME : this.second;
+         }
+@@ -165,7 +322,7 @@ final class StoredContents {
+             int to = from;
+             for (final Iterator<? extends Map.Entry<String, Tag>> iterator = entries(tag); iterator.hasNext();) {
+                 final Map.Entry<String, Tag> entry = iterator.next();
+-                if (root && entry.getKey().equals("LastUpdate")) {
++                if (root && (entry.getKey().equals("LastUpdate") || this.leaveOutSections && entry.getKey().equals("sections"))) { // Same state
+                     continue;
+                 }
+                 if (to == this.names.length) {
+@@ -258,12 +415,113 @@ final class StoredContents {
+             }
+         }
+ 
++        // Same state start
++        void sections(final SerializableChunkData data) {
++            final java.util.List<SerializableChunkData.SectionData> sections = data.sectionData();
++            this.add(sections.size());
++            for (int i = 0, size = sections.size(); i < size; ++i) {
++                final SerializableChunkData.SectionData section = sections.get(i);
++                final net.minecraft.world.level.chunk.LevelChunkSection blocks = section.chunkSection();
++                final ca.spottedleaf.moonrise.patches.starlight.storage.StarlightSectionData states = (ca.spottedleaf.moonrise.patches.starlight.storage.StarlightSectionData)(Object)section;
++                this.add(section.y() & 0xFFFFFFFFL);
++                this.add(blocks == null ? 0L : 1L);
++                if (blocks != null) {
++                    this.container(blocks.getStates());
++                    this.container((net.minecraft.world.level.chunk.PalettedContainer<?>)blocks.getBiomes());
++                }
++                this.add(states.starlight$getBlockLightState() & 0xFFFFFFFFL);
++                this.light(section.blockLight());
++                this.add(states.starlight$getSkyLightState() & 0xFFFFFFFFL);
++                this.light(section.skyLight());
++            }
++        }
++
++        private void light(final net.minecraft.world.level.chunk.DataLayer light) {
++            this.add(light == null ? 0L : 1L);
++            if (light != null) {
++                this.bytes(light.getData());
++            }
++        }
++
++        /** The palette and the values in it. The same blocks in another palette are taken for a change. */
++        private <T> void container(final net.minecraft.world.level.chunk.PalettedContainer<T> container) {
++            final net.minecraft.world.level.chunk.PalettedContainer.Data<T> data = container.data;
++            final net.minecraft.world.level.chunk.Palette<T> palette = data.palette();
++            this.add(data.storage().getBits());
++            if (palette instanceof net.minecraft.world.level.chunk.GlobalPalette) {
++                this.add(0L); // the values are the ids
++            } else {
++                final int size = palette.getSize();
++                this.add(size);
++                for (int i = 0; i < size; ++i) {
++                    this.add(container.strategy.globalMap().getIdOrThrow(palette.valueFor(i)));
++                }
++            }
++            this.longs(data.storage().getRaw());
++        }
++
++        /** The powers 1 to 16 of the keys, the highest one first. */
++        private static final long[] FIRST_POWERS = powers(FIRST_KEY), SECOND_POWERS = powers(SECOND_KEY);
++        private static final long LOW_HALF = 0xFFFFFFFFL;
++
++        private static long[] powers(final long key) {
++            final long[] ret = new long[17];
++            ret[16] = 1L;
++            for (int i = 15; i >= 0; --i) {
++                final long power = next(ret[i + 1], key, 0L);
++                ret[i] = power >= PRIME ? power - PRIME : power;
++            }
++            return ret;
++        }
++
++        /** high * 2^64 + middle * 2^32 + low, for less than 2^61, 2^38 and 2^38, below the prime + 3. */
++        private static long reduce(final long high, final long middle, final long low) {
++            // 2^61 is 1
++            final long sum = (high << 3 & PRIME) + (high >>> 58) + ((middle & (1L << 29) - 1L) << 32) + (middle >>> 29) + low;
++            return (sum & PRIME) + (sum >>> 61);
++        }
++
++        // Adds 16 numbers at once: the low 60 bits of 15 longs, and their high 4 bits. Gives the same as adding one after the other, but
++        // the products do not wait for each other, and there is one reduction for all of them.
++        private void block(final long[] values, final int from) {
++            long firstHigh = Math.multiplyHigh(this.first, FIRST_POWERS[0]), firstPart = this.first * FIRST_POWERS[0];
++            long secondHigh = Math.multiplyHigh(this.second, SECOND_POWERS[0]), secondPart = this.second * SECOND_POWERS[0];
++            long firstMiddle = firstPart >>> 32, firstLow = firstPart & LOW_HALF;
++            long secondMiddle = secondPart >>> 32, secondLow = secondPart & LOW_HALF;
++            long highBits = 0L;
++            for (int i = 0; i < 15; ++i) {
++                final long value = values[from + i];
++                final long number = value & LOW_BITS;
++                highBits = highBits << 4 | value >>> 60;
++                final long firstPower = FIRST_POWERS[i + 1], secondPower = SECOND_POWERS[i + 1];
++                firstHigh += Math.multiplyHigh(number, firstPower);
++                firstPart = number * firstPower;
++                firstMiddle += firstPart >>> 32;
++                firstLow += firstPart & LOW_HALF;
++                secondHigh += Math.multiplyHigh(number, secondPower);
++                secondPart = number * secondPower;
++                secondMiddle += secondPart >>> 32;
++                secondLow += secondPart & LOW_HALF;
++            }
++            this.first = reduce(firstHigh, firstMiddle, firstLow + highBits);
++            this.second = reduce(secondHigh, secondMiddle, secondLow + highBits);
++        }
++        // Same state end
++
+         // a long does not fit into one number: the low 60 bits are one, and the high 4 bits of up to 15 longs are another one
+ 
+         private void longs(final long[] values) {
+             this.add(values.length);
++            // Same state start
++            int start = 0;
++            if (BY_STATE) {
++                for (; start + 15 <= values.length; start += 15) {
++                    this.block(values, start);
++                }
++            }
++            // Same state end
+             long first = this.first, second = this.second;
+-            for (int i = 0; i < values.length;) {
++            for (int i = start; i < values.length;) { // Same state
+                 long high = 0L;
+                 for (final int end = Math.min(i + 15, values.length); i < end; ++i) {
+                     final long value = values[i];
+@@ -280,6 +538,13 @@ final class StoredContents {
+ 
+         private void bytes(final byte[] values) {
+             this.add(values.length);
++            // Same state start
++            if (BY_STATE && values.length == this.lightValues.length * Long.BYTES) {
++                java.nio.ByteBuffer.wrap(values).order(ByteOrder.LITTLE_ENDIAN).asLongBuffer().get(this.lightValues);
++                this.longs(this.lightValues);
++                return;
++            }
++            // Same state end
+             long first = this.first, second = this.second;
+             final int longs = values.length >> 3;
+             for (int i = 0; i < longs;) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 96ac37e91d02d032328b5c8079be495ef053ab11..fd4b43f8cb3c4901282224177bfcfc91795f4bf7 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -14,6 +14,7 @@ import ca.spottedleaf.moonrise.common.util.TickThread;
+ import ca.spottedleaf.moonrise.common.util.WorldUtil;
+ import ca.spottedleaf.moonrise.patches.chunk_system.level.chunk.ChunkData;
+ import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
++import ca.spottedleaf.moonrise.patches.chunk_system.io.StoredContents;
+ import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel;
+ import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
+ import ca.spottedleaf.moonrise.patches.chunk_system.level.chunk.ChunkSystemChunkHolder;
+@@ -1843,10 +1844,11 @@ public final class NewChunkHolder {
+ 
+             final Completable<CompoundTag> completable = new Completable<>();
+ 
++            final StoredContents.Save save = StoredContents.BY_STATE ? new StoredContents.Save(this.world, this.chunkX, this.chunkZ, chunkData) : null; // Same state
+             final Runnable run = () -> {
+                 final CompoundTag data;
+                 try {
+-                    data = chunkData.write();
++                    data = save != null ? save.run() : chunkData.write(); // Same state - null if the region file has the same
+                 } catch (final Throwable thr) {
+                     LOGGER.error("Failed to save chunk data (" + NewChunkHolder.this.chunkX + "," + NewChunkHolder.this.chunkZ + ") in world '" + WorldUtil.getWorldName(NewChunkHolder.this.world) + "'", thr);
+ 
+@@ -1868,7 +1870,7 @@ public final class NewChunkHolder {
+             task.queue();
+ 
+             MoonriseRegionFileIO.scheduleSave(
+-                this.world, this.chunkX, this.chunkZ, completable, task, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, Priority.NORMAL
++                this.world, this.chunkX, this.chunkZ, completable, task, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, Priority.NORMAL, save // Same state
+             );
+             if (chunkSave != null) {
+                 chunkSave[0] = completable;
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+index 7463cf5bf871033a0e5f6d54dd0d427c474d7cd4..bcefdf2775e95d438f9df4137dff0ba3066fe132 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+@@ -8,6 +8,7 @@ import ca.spottedleaf.concurrentutil.util.Priority;
+ import ca.spottedleaf.moonrise.common.PlatformHooks;
+ import ca.spottedleaf.moonrise.patches.chunk_system.ChunkSystemConverters;
+ import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
++import ca.spottedleaf.moonrise.patches.chunk_system.io.StoredContents;
+ import ca.spottedleaf.moonrise.patches.chunk_system.level.poi.PoiChunk;
+ import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler;
+ import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder;
+@@ -339,13 +340,20 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+             }
+ 
+             try {
++                final StoredContents.Loading loading = MoonriseRegionFileIO.startLoading(this.world, this.chunkX, this.chunkZ, data); // Same state
+                 // run converters
+                 final CompoundTag converted = this.world.getChunkSource().chunkMap.upgradeChunkTag(data);
+ 
+                 // unpack the data
++                final boolean[] repaired = new boolean[1]; // Same state
+                 final SerializableChunkData chunkData = SerializableChunkData.parse(
+-                    this.world, this.world.palettedContainerFactory(), converted
++                    this.world, this.world.palettedContainerFactory(), converted, repaired // Same state
+                 );
++                // Same state start - before anything can change it
++                if (loading != null && chunkData != null && !repaired[0]) {
++                    loading.finish(chunkData);
++                }
++                // Same state end
+ 
+                 if (chunkData == null) {
+                     LOGGER.error("Deserialized chunk for task: " + this.toString() + " produced null, chunk data will be lost?");
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index 854ff1305025c622540463be17da211be4b26173..666fe9f89a2d3bcdfcf6319dbb80532486c36916 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -125,9 +125,18 @@ public record SerializableChunkData(
+     private static final boolean JUST_CORRUPT_IT = Boolean.getBoolean("Paper.ignoreWorldDataVersion");
+     // Paper end - Do not let the server load chunks from newer versions
+ 
++    // Same state start
+     public static SerializableChunkData parse(
+         final LevelHeightAccessor levelHeight, final PalettedContainerFactory containerFactory, final CompoundTag chunkData
+     ) {
++        return parse(levelHeight, containerFactory, chunkData, new boolean[1]);
++    }
++
++    /** @param repaired its first value is set to true if a section was damaged, and has something else than the data now */
++    public static SerializableChunkData parse(
++        final LevelHeightAccessor levelHeight, final PalettedContainerFactory containerFactory, final CompoundTag chunkData, final boolean[] repaired
++    ) {
++        // Same state end
+         net.minecraft.server.level.ServerLevel serverLevel = (net.minecraft.server.level.ServerLevel) levelHeight; // Paper - Anti-Xray This is is seemingly only called from ChunkMap, where, we have a server level. We'll fight this later if needed.
+         if (chunkData.getString("Status").isEmpty()) {
+             return null;
+@@ -207,7 +216,7 @@ public record SerializableChunkData(
+                                 return direct != null ? direct :
+                                 // Direct chunk read end
+                                 antiXrayBlockStateCodec.parse(NbtOps.INSTANCE, container) // Paper - Anti-Xray
+-                                .promotePartial(msg -> logErrors(chunkPos, y, msg))
++                                .promotePartial(msg -> { repaired[0] = true; logErrors(chunkPos, y, msg); }) // Same state
+                                 .getOrThrow(SerializableChunkData.ChunkReadException::new); }
+                         )
+                         .orElseGet(containerFactory::createForBlockStates);
+@@ -219,7 +228,7 @@ public record SerializableChunkData(
+                                 return direct != null ? direct :
+                                 // Direct chunk read end
+                                 biomesCodec.parse(NbtOps.INSTANCE, container)
+-                                .promotePartial(msg -> logErrors(chunkPos, y, msg))
++                                .promotePartial(msg -> { repaired[0] = true; logErrors(chunkPos, y, msg); }) // Same state
+                                 .getOrThrow(SerializableChunkData.ChunkReadException::new); }
+                         )
+                         .orElseGet(containerFactory::createForBiomes);
+@@ -547,7 +556,16 @@ public record SerializableChunkData(
+         );
+     }
+ 
++    // Same state start
+     public CompoundTag write() {
++        final CompoundTag tag = this.writeWithoutSections();
++        this.writeSections(tag);
++        return tag;
++    }
++
++    /** Everything but the blocks, biomes and light, which are nearly all of the data. */
++    public CompoundTag writeWithoutSections() {
++    // Same state end
+         CompoundTag tag = NbtUtils.addCurrentDataVersion(new CompoundTag());
+         tag.putInt("xPos", this.chunkPos.x());
+         tag.putInt("yPos", this.minSectionY);
+@@ -561,6 +579,13 @@ public record SerializableChunkData(
+             tag.put("UpgradeData", this.upgradeData.write());
+         }
+ 
++        // Same state start
++        this.writeOthers(tag);
++        return tag;
++    }
++
++    public void writeSections(final CompoundTag tag) {
++        // Same state end
+         ListTag sectionTags = new ListTag();
+         Codec<PalettedContainer<BlockState>> blockStatesCodec = this.containerFactory.blockStatesContainerCodec();
+         Codec<PalettedContainerRO<Holder<Biome>>> biomeCodec = this.containerFactory.biomeContainerCodec();
+@@ -606,6 +631,11 @@ public record SerializableChunkData(
+         }
+ 
+         tag.put("sections", sectionTags);
++    // Same state start
++    }
++
++    private void writeOthers(final CompoundTag tag) {
++        // Same state end
+         if (this.lightCorrect) {
+             tag.putBoolean("isLightOn", true);
+         }
+@@ -638,8 +668,8 @@ public record SerializableChunkData(
+             tag.putInt(ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil.STARLIGHT_VERSION_TAG, ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil.STARLIGHT_LIGHT_VERSION);
+         }
+         // Paper end - starlight
+-        return tag;
+-    }
++    } // Same state
++
+ 
+     private static void saveTicks(final CompoundTag levelData, final ChunkAccess.PackedTicks ticksForSerialization) {
+         // Direct chunk write start

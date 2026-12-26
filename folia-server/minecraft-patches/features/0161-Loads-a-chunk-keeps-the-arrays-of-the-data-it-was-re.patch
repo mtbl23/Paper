@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:59:59 -0500
+Subject: [PATCH] Loads: a chunk keeps the arrays of the data it was read from
+
+The block and light arrays were copied when a chunk was read, and the data was
+garbage right after that. Now the chunk takes them, if the data was read from the
+region file for this load. The data of a save that is not done yet is still
+copied, as the write reads it at the same time.
+
+Switches: -Dopt.takeLoadedArrays.off=true copies always,
+-Dopt.takeLoadedArrays.check=true fails if an array that a chunk has taken is
+written to a file or taken twice.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index 3961597c19905c238903c19ab7a562caac3466a0..b2919a169d7f07f948e4f30a80baaf93ed3fa4f1 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -1301,7 +1301,10 @@ public final class MoonriseRegionFileIO {
+                     } else
+                     // Same state end
+                     // Skip same save end
++                    { // Take loaded arrays
+                     writeData = this.regionDataController.startWrite(this.chunkX, this.chunkZ, inProgressWrite.value);
++                    net.minecraft.world.level.chunk.storage.LoadedArrays.checkWritten(inProgressWrite.value); // Take loaded arrays
++                    } // Take loaded arrays
+                     } // Same state
+                 } catch (final Throwable thr) {
+                     failedWrite = thr instanceof IOException;
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+index 52383460c4b5a94d7ecaabd36b10802a72dd2495..5b63d2a527073a393799bd6c24c6682da837f4c7 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+@@ -75,8 +75,16 @@ public final class StoredContents { // Same state - public
+             this.lastRepair = lastRepair;
+         }
+ 
++        /** Whether the data was read from the region file for this load, so that no one else has it. */
++        public boolean ownsData() { // Take loaded arrays
++            return this.source == null;
++        }
++
+         /** To be called with the result of reading the data, before anything can change it. */
+         public void finish(final SerializableChunkData data) {
++            if (this.hash == null) {
++                return; // to be written in the current format
++            }
+             this.inhabitedTime = data.inhabitedTime();
+             this.hash.sections(data);
+             this.hash.finish();
+@@ -94,7 +102,7 @@ public final class StoredContents { // Same state - public
+         }
+         ret.source = null;
+         if (net.minecraft.nbt.NbtUtils.getDataVersion(tag) != DATA_VERSION) {
+-            return null; // to be written in the current format
++            return ret; // without a hash
+         }
+         ret.hash = new Hash();
+         ret.hash.withoutSections(tag);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+index bcefdf2775e95d438f9df4137dff0ba3066fe132..13169ff2bf24c27992a3f70feb3bb42e36fa1d4b 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+@@ -347,7 +347,8 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+                 // unpack the data
+                 final boolean[] repaired = new boolean[1]; // Same state
+                 final SerializableChunkData chunkData = SerializableChunkData.parse(
+-                    this.world, this.world.palettedContainerFactory(), converted, repaired // Same state
++                    this.world, this.world.palettedContainerFactory(), converted, repaired, // Same state
++                    loading != null && loading.ownsData() && net.minecraft.world.level.chunk.storage.LoadedArrays.ENABLED // Take loaded arrays
+                 );
+                 // Same state start - before anything can change it
+                 if (loading != null && chunkData != null && !repaired[0]) {
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 5a77e5a35ed9c7018c0a903af926cc1eaac81399..97cdc3d05cc1d257b558537af91b81d43ba372d6 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -363,12 +363,19 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+ 
+     @VisibleForTesting
+     public static <T> DataResult<PalettedContainer<T>> unpack(final Strategy<T> strategy, final PalettedContainerRO.PackedData<T> discData, final T defaultValue, final T @Nullable [] presetValues) { // Paper - Anti-Xray
+-        List<T> paletteEntries = discData.paletteEntries();
++        // Take loaded arrays start
++        return unpack(strategy, discData.paletteEntries(), discData.storage().map(LongStream::toArray).orElse(null), discData.bitsPerEntry(), defaultValue, presetValues);
++    }
++
++    /** @param data is used by the container from now on */
++    public static <T> DataResult<PalettedContainer<T>> unpack(final Strategy<T> strategy, final List<T> paletteEntries, final long @Nullable [] data, final int bitsPerEntry,
++                                                              final T defaultValue, final T @Nullable [] presetValues) {
++        // Take loaded arrays end
+         int entryCount = strategy.entryCount();
+         Configuration storedConfiguration = strategy.getConfigurationForPaletteSize(paletteEntries.size());
+         int bitsOnDisc = storedConfiguration.bitsInStorage();
+-        if (discData.bitsPerEntry() != -1 && bitsOnDisc != discData.bitsPerEntry()) {
+-            return DataResult.error(() -> "Invalid bit count, calculated " + bitsOnDisc + ", but container declared " + discData.bitsPerEntry());
++        if (bitsPerEntry != -1 && bitsOnDisc != bitsPerEntry) { // Take loaded arrays
++            return DataResult.error(() -> "Invalid bit count, calculated " + bitsOnDisc + ", but container declared " + bitsPerEntry); // Take loaded arrays
+         }
+ 
+         BitStorage storage;
+@@ -377,13 +384,10 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+             palette = storedConfiguration.createPalette(strategy, paletteEntries);
+             storage = new ZeroBitStorage(entryCount);
+         } else {
+-            Optional<LongStream> dataOpt = discData.storage();
+-            if (dataOpt.isEmpty()) {
++            if (data == null) { // Take loaded arrays
+                 return DataResult.error(() -> "Missing values for non-zero storage");
+             }
+ 
+-            long[] data = dataOpt.get().toArray();
+-
+             try {
+                 if (!storedConfiguration.alwaysRepack() && storedConfiguration.bitsInMemory() == bitsOnDisc) {
+                     palette = storedConfiguration.createPalette(strategy, paletteEntries);
+diff --git a/net/minecraft/world/level/chunk/storage/DirectChunkReader.java b/net/minecraft/world/level/chunk/storage/DirectChunkReader.java
+index 4992762007ca9b8d685c8050959ea9fb42929418..2adc78cbe2a2c633d17fe4fb8fd82bb2b03bf899 100644
+--- a/net/minecraft/world/level/chunk/storage/DirectChunkReader.java
++++ b/net/minecraft/world/level/chunk/storage/DirectChunkReader.java
+@@ -5,8 +5,6 @@ import io.papermc.paper.optcheck.OptCheck;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.List;
+-import java.util.Optional;
+-import java.util.stream.LongStream;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Holder;
+ import net.minecraft.nbt.CompoundTag;
+@@ -22,7 +20,6 @@ import net.minecraft.world.level.block.Block;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.PalettedContainer;
+ import net.minecraft.world.level.chunk.PalettedContainerFactory;
+-import net.minecraft.world.level.chunk.PalettedContainerRO;
+ import net.minecraft.world.level.chunk.Strategy;
+ import net.minecraft.world.level.material.Fluid;
+ import net.minecraft.world.ticks.SavedTick;
+@@ -40,18 +37,19 @@ final class DirectChunkReader {
+     private DirectChunkReader() {}
+ 
+     static @Nullable PalettedContainer<BlockState> blockStates(
+-        final CompoundTag tag, final PalettedContainerFactory factory, final BlockState @Nullable [] presetValues, final Codec<PalettedContainer<BlockState>> codec
++        final CompoundTag tag, final PalettedContainerFactory factory, final BlockState @Nullable [] presetValues, final Codec<PalettedContainer<BlockState>> codec,
++        final boolean takeArrays // Take loaded arrays
+     ) {
+-        return ENABLED ? container(tag, factory.blockStatesStrategy(), KnownTags.BLOCK_STATES, factory.defaultBlockState(), presetValues, codec) : null;
++        return ENABLED ? container(tag, factory.blockStatesStrategy(), KnownTags.BLOCK_STATES, factory.defaultBlockState(), presetValues, codec, takeArrays) : null; // Take loaded arrays
+     }
+ 
+-    static @Nullable PalettedContainer<Holder<Biome>> biomes(final CompoundTag tag, final PalettedContainerFactory factory) {
+-        return ENABLED ? container(tag, factory.biomeStrategy(), factory.biomeTags(), factory.defaultBiome(), null, factory.biomeContainerRWCodec()) : null;
++    static @Nullable PalettedContainer<Holder<Biome>> biomes(final CompoundTag tag, final PalettedContainerFactory factory, final boolean takeArrays) { // Take loaded arrays
++        return ENABLED ? container(tag, factory.biomeStrategy(), factory.biomeTags(), factory.defaultBiome(), null, factory.biomeContainerRWCodec(), takeArrays) : null; // Take loaded arrays
+     }
+ 
+     private static <T> @Nullable PalettedContainer<T> container(
+         final CompoundTag tag, final Strategy<T> strategy, final KnownTags<T> known, final T defaultValue, final T @Nullable [] presetValues,
+-        final Codec<PalettedContainer<T>> codec
++        final Codec<PalettedContainer<T>> codec, final boolean takeArrays // Take loaded arrays
+     ) {
+         if (!(tag.get("palette") instanceof ListTag palette) || palette.isEmpty()) {
+             return null;
+@@ -69,8 +67,10 @@ final class DirectChunkReader {
+             }
+             values.add(value);
+         }
+-        final Optional<LongStream> longs = data == null ? Optional.empty() : Optional.of(Arrays.stream(((LongArrayTag)data).getAsLongArray())); // is copied
+-        final PalettedContainer<T> ret = PalettedContainer.unpack(strategy, new PalettedContainerRO.PackedData<>(values, longs), defaultValue, presetValues)
++        // Take loaded arrays start
++        final long[] stored = data == null ? null : ((LongArrayTag)data).getAsLongArray();
++        final PalettedContainer<T> ret = PalettedContainer.unpack(strategy, values, stored == null ? null : takeArrays ? LoadedArrays.take(stored) : stored.clone(), -1, defaultValue, presetValues)
++        // Take loaded arrays end
+             .result().orElse(null);
+         if (CHECK && ret != null) {
+             OptCheck.count("directChunkRead.container");
+diff --git a/net/minecraft/world/level/chunk/storage/LoadedArrays.java b/net/minecraft/world/level/chunk/storage/LoadedArrays.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..14a0a849430e5e7e29f845944a60054caecbdc1a
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/storage/LoadedArrays.java
+@@ -0,0 +1,55 @@
++package net.minecraft.world.level.chunk.storage;
++
++import com.google.common.collect.MapMaker;
++import io.papermc.paper.optcheck.OptCheck;
++import java.util.Map;
++import net.minecraft.nbt.ByteArrayTag;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.LongArrayTag;
++import net.minecraft.nbt.Tag;
++
++/**
++ * A chunk that is read from its region file keeps the block and light arrays of the data instead of copies. The data is read for this
++ * chunk alone and is garbage after that. This is not so for the data of a save that is not done yet: the write still reads it.
++ */
++public final class LoadedArrays {
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.takeLoadedArrays.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.takeLoadedArrays.check");
++    /** By identity. */
++    private static final Map<Object, Boolean> TAKEN = CHECK ? new MapMaker().weakKeys().makeMap() : Map.of();
++
++    private LoadedArrays() {}
++
++    static <T> T take(final T array) {
++        if (CHECK) {
++            OptCheck.count("takeLoadedArrays");
++            if (TAKEN.put(array, Boolean.TRUE) != null) {
++                OptCheck.fail("takeLoadedArrays", "two chunks have the same array");
++            }
++        }
++        return array;
++    }
++
++    /** To be called with data that is being written: no chunk may change it. */
++    public static void checkWritten(final CompoundTag data) {
++        if (!CHECK || data == null) {
++            return;
++        }
++        OptCheck.count("takeLoadedArrays.written");
++        for (final Tag section : data.getListOrEmpty("sections")) {
++            if (section instanceof CompoundTag tag) {
++                check(tag.get("BlockLight"));
++                check(tag.get("SkyLight"));
++                check(tag.getCompoundOrEmpty("block_states").get("data"));
++                check(tag.getCompoundOrEmpty("biomes").get("data"));
++            }
++        }
++    }
++
++    private static void check(final Tag tag) {
++        final Object array = tag instanceof LongArrayTag longs ? longs.getAsLongArray() : tag instanceof ByteArrayTag bytes ? bytes.getAsByteArray() : null;
++        if (array != null && TAKEN.containsKey(array)) {
++            OptCheck.fail("takeLoadedArrays", "a loaded chunk uses an array that is being written");
++        }
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index 666fe9f89a2d3bcdfcf6319dbb80532486c36916..7c9add52bc59aba57e1783806494e1e14c4df11a 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -129,12 +129,13 @@ public record SerializableChunkData(
+     public static SerializableChunkData parse(
+         final LevelHeightAccessor levelHeight, final PalettedContainerFactory containerFactory, final CompoundTag chunkData
+     ) {
+-        return parse(levelHeight, containerFactory, chunkData, new boolean[1]);
++        return parse(levelHeight, containerFactory, chunkData, new boolean[1], false);
+     }
+ 
+-    /** @param repaired its first value is set to true if a section was damaged, and has something else than the data now */
++    /** @param repaired its first value is set to true if a section was damaged, and has something else than the data now
++     *  @param takeArrays whether the chunk can keep the arrays of the data, because no one else will use them */
+     public static SerializableChunkData parse(
+-        final LevelHeightAccessor levelHeight, final PalettedContainerFactory containerFactory, final CompoundTag chunkData, final boolean[] repaired
++        final LevelHeightAccessor levelHeight, final PalettedContainerFactory containerFactory, final CompoundTag chunkData, final boolean[] repaired, final boolean takeArrays // Take loaded arrays
+     ) {
+         // Same state end
+         net.minecraft.server.level.ServerLevel serverLevel = (net.minecraft.server.level.ServerLevel) levelHeight; // Paper - Anti-Xray This is is seemingly only called from ChunkMap, where, we have a server level. We'll fight this later if needed.
+@@ -212,7 +213,7 @@ public record SerializableChunkData(
+                         .map(
+                             container -> {
+                                 // Direct chunk read start
+-                                final PalettedContainer<BlockState> direct = DirectChunkReader.blockStates(container, containerFactory, presetBlockStates, antiXrayBlockStateCodec);
++                                final PalettedContainer<BlockState> direct = DirectChunkReader.blockStates(container, containerFactory, presetBlockStates, antiXrayBlockStateCodec, takeArrays); // Take loaded arrays
+                                 return direct != null ? direct :
+                                 // Direct chunk read end
+                                 antiXrayBlockStateCodec.parse(NbtOps.INSTANCE, container) // Paper - Anti-Xray
+@@ -224,7 +225,7 @@ public record SerializableChunkData(
+                         .map(
+                             container -> {
+                                 // Direct chunk read start
+-                                final PalettedContainer<Holder<Biome>> direct = DirectChunkReader.biomes(container, containerFactory);
++                                final PalettedContainer<Holder<Biome>> direct = DirectChunkReader.biomes(container, containerFactory, takeArrays); // Take loaded arrays
+                                 return direct != null ? direct :
+                                 // Direct chunk read end
+                                 biomesCodec.parse(NbtOps.INSTANCE, container)
+@@ -237,8 +238,10 @@ public record SerializableChunkData(
+                     section = null;
+                 }
+ 
+-                DataLayer blockLight = sectionTag.getByteArray("BlockLight").map(DataLayer::new).orElse(null);
+-                DataLayer skyLight = sectionTag.getByteArray("SkyLight").map(DataLayer::new).orElse(null);
++                // Take loaded arrays start - what is not taken is copied here instead of in loadStarlightLightData
++                DataLayer blockLight = sectionTag.getByteArray("BlockLight").map(bytes -> new DataLayer(takeArrays ? LoadedArrays.take(bytes) : bytes.clone())).orElse(null);
++                DataLayer skyLight = sectionTag.getByteArray("SkyLight").map(bytes -> new DataLayer(takeArrays ? LoadedArrays.take(bytes) : bytes.clone())).orElse(null);
++                // Take loaded arrays end
+                 // Paper start - starlight
+                 SerializableChunkData.SectionData serializableChunkData = new SerializableChunkData.SectionData(y, section, blockLight, skyLight);
+                 if (sectionTag.contains(ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil.BLOCKLIGHT_STATE_TAG)) {
+@@ -307,7 +310,7 @@ public record SerializableChunkData(
+ 
+                 if (blockState >= 0) {
+                     if (blockLight != null) {
+-                        blockNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(ca.spottedleaf.moonrise.common.util.MixinWorkarounds.clone(blockLight.getData()), blockState); // clone for data safety
++                        blockNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(blockLight.getData(), blockState); // Take loaded arrays - belongs to this chunk
+                     } else {
+                         blockNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(null, blockState);
+                     }
+@@ -315,7 +318,7 @@ public record SerializableChunkData(
+ 
+                 if (skyState >= 0 && hasSkyLight) {
+                     if (skyLight != null) {
+-                        skyNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(ca.spottedleaf.moonrise.common.util.MixinWorkarounds.clone(skyLight.getData()), skyState); // clone for data safety
++                        skyNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(skyLight.getData(), skyState); // Take loaded arrays - belongs to this chunk
+                     } else {
+                         skyNibbles[y - minSection] = new ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray(null, skyState);
+                     }

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:00:00 -0500
+Subject: [PATCH] Loads: small maps for the compounds of the data
+
+Every compound had room for 12 entries, but most of those in a chunk are the
+blocks of a palette and their properties, with one to three. The maps of these
+were the largest part of what loading a chunk allocates. They start with room for
+three now and grow when needed. The order of the entries can be another one, as
+it already was between data that was read and data that was made.
+
+Switch: -Dopt.smallLoadedCompounds.off=true
+
+diff --git a/ca/spottedleaf/moonrise/patches/nbt_rw/FastNBTParser.java b/ca/spottedleaf/moonrise/patches/nbt_rw/FastNBTParser.java
+index 221899319a68ea1b2a7424cbf832fea69af0dc72..31c39ae34911b710dc6e03fa9df11117132a3220 100644
+--- a/ca/spottedleaf/moonrise/patches/nbt_rw/FastNBTParser.java
++++ b/ca/spottedleaf/moonrise/patches/nbt_rw/FastNBTParser.java
+@@ -232,13 +232,16 @@ public final class FastNBTParser {
+     private static final int MAP_ENTRY_SIZE = 36;
+ 
+ 
++    // Small loaded compounds - most compounds of a chunk are blocks of a palette and their properties, with up to 3 entries. This is room for 3 instead of 12
++    private static final int INITIAL_ENTRIES = Boolean.getBoolean("opt.smallLoadedCompounds.off") ? 8 : 2;
++
+     private static CompoundTag parseMapTag(final AbstractBufferInputStream in, final NbtAccounter ctx) throws IOException {
+         ctx.pushDepth();
+ 
+         try {
+             ctx.accountBytes(CompoundTag.SELF_SIZE_IN_BYTES);
+ 
+-            final Map<String, Tag> ret = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(8, 0.8f); // Paper - Reduce memory footprint of CompoundTag
++            final Map<String, Tag> ret = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(INITIAL_ENTRIES, 0.8f); // Paper - Reduce memory footprint of CompoundTag // Small loaded compounds
+ 
+             byte type;
+             while ((type = in.readByte()) != NBT_TAG_END) {
