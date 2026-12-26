@@ -26,7 +26,7 @@ whichever way the pair is handled. With this patch on, .check of waypointOnce
 compares all but the angle.
 
 diff --git a/net/minecraft/server/waypoints/WaypointPairs.java b/net/minecraft/server/waypoints/WaypointPairs.java
-index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb4271469b92062e 100644
+index 0490e355bcba82e75294d81b1becb3a5df29048a..6195bc0d94140bf9b5ad579d6dd392610a471968 100644
 --- a/net/minecraft/server/waypoints/WaypointPairs.java
 +++ b/net/minecraft/server/waypoints/WaypointPairs.java
 @@ -71,6 +71,14 @@ final class WaypointPairs {
@@ -44,7 +44,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
      // waypoint steps start
      private static final boolean STEPS = !Boolean.getBoolean("opt.waypointSteps.off");
      private static final boolean STEPS_CHECK = Boolean.getBoolean("opt.waypointSteps.check");
-@@ -102,6 +110,7 @@ final class WaypointPairs {
+@@ -103,6 +111,7 @@ final class WaypointPairs {
          private boolean restart; // near, and the source got further than one block at once since the receiver was told
          private int outIndex = -1; // in the list of the source, -1: in no list
          private int inIndex = -1; // in the list of the receiver
@@ -52,7 +52,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
          private int outStep; // waypoint steps - while asleep: which of the lists of the source, see Links#steps
          private int inStep; // waypoint steps
          private boolean behind; // waypoint lazy - near, and the receiver has another place than the current one
-@@ -112,7 +121,7 @@ final class WaypointPairs {
+@@ -113,7 +122,7 @@ final class WaypointPairs {
          }
      }
  
@@ -61,7 +61,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
  
      /** Links in no particular order, or as a heap with the one that wakes up first at the start. A loop from the end to the start may remove the link it is at. */
      private static final class Links {
-@@ -235,6 +244,14 @@ final class WaypointPairs {
+@@ -240,6 +249,14 @@ final class WaypointPairs {
          private final Links inNear = new Links(false, false);
          private final Links inAsleep = new Links(false, true);
          private final Links inRest = new Links(false, false);
@@ -76,7 +76,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
  
          // for the pairs that are asleep, players only
          private double x;
-@@ -284,6 +301,7 @@ final class WaypointPairs {
+@@ -289,6 +306,7 @@ final class WaypointPairs {
                  case NEAR -> this.outNear;
                  case ASLEEP -> this.outAsleep;
                  case REST -> this.outRest;
@@ -84,7 +84,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              };
          }
  
-@@ -292,6 +310,7 @@ final class WaypointPairs {
+@@ -297,6 +315,7 @@ final class WaypointPairs {
                  case NEAR -> this.inNear;
                  case ASLEEP -> this.inAsleep;
                  case REST -> this.inRest;
@@ -92,7 +92,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              };
          }
  
-@@ -301,6 +320,7 @@ final class WaypointPairs {
+@@ -306,6 +325,7 @@ final class WaypointPairs {
  
          private boolean isUnused() {
              return !this.isSource && !this.isReceiver
@@ -100,7 +100,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
                  && this.outNear.size + this.outAsleep.size + this.outRest.size + this.inNear.size + this.inAsleep.size + this.inRest.size == 0;
          }
      }
-@@ -314,6 +334,10 @@ final class WaypointPairs {
+@@ -319,6 +339,10 @@ final class WaypointPairs {
      private boolean linked; // there are links; not while the locator bar is off
      private int lastMark;
      private long movements; // of sources into another block
@@ -111,7 +111,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
      private final ServerWaypointManager manager;
      private final @Nullable ServerWaypointManager reference; // only for the check
  
-@@ -351,6 +375,7 @@ final class WaypointPairs {
+@@ -356,6 +380,7 @@ final class WaypointPairs {
                  this.sourceMoved(node);
                  if (FAR_CHECK) checkAsleep(node.outAsleep);
                  this.updateRest(node.outRest, sourceRange(node));
@@ -119,7 +119,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              }
          }
          if (CHECK) this.repeat(other -> other.updateWaypoint(waypoint));
-@@ -367,6 +392,7 @@ final class WaypointPairs {
+@@ -372,6 +397,7 @@ final class WaypointPairs {
              this.disconnectAll(node.outNear);
              this.disconnectAll(node.outAsleep);
              this.disconnectAll(node.outRest);
@@ -127,7 +127,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              if (node.isSource) {
                  node.isSource = false;
                  this.waypoints.remove(waypoint);
-@@ -399,6 +425,7 @@ final class WaypointPairs {
+@@ -404,6 +430,7 @@ final class WaypointPairs {
              this.checkTraits(node);
              if (FAR_CHECK) checkAsleep(node.inAsleep);
              this.updateRest(node.inRest, receiverRange(node));
@@ -135,7 +135,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              if (!node.isReceiver) { // on the way into this world
                  this.connectSources(node, false);
                  this.forgetIfUnused(node);
-@@ -413,6 +440,7 @@ final class WaypointPairs {
+@@ -418,6 +445,7 @@ final class WaypointPairs {
              this.disconnectAll(node.inNear);
              this.disconnectAll(node.inAsleep);
              this.disconnectAll(node.inRest);
@@ -143,7 +143,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              if (node.isReceiver) {
                  node.isReceiver = false;
                  this.receivers.remove(node);
-@@ -428,6 +456,7 @@ final class WaypointPairs {
+@@ -433,6 +461,7 @@ final class WaypointPairs {
              this.disconnectAll(node.outNear);
              this.disconnectAll(node.outAsleep);
              this.disconnectAll(node.outRest);
@@ -151,7 +151,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              this.forgetIfUnused(node);
          }
          this.linked = false;
-@@ -471,6 +500,7 @@ final class WaypointPairs {
+@@ -476,6 +505,7 @@ final class WaypointPairs {
          final Node node = this.nodes.get(player);
          if (node != null) {
              this.wakeInView(node.inAsleep, false);
@@ -159,7 +159,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
          }
      }
  
-@@ -480,6 +510,7 @@ final class WaypointPairs {
+@@ -485,6 +515,7 @@ final class WaypointPairs {
       */
      void tellReceiver(final ServerPlayer player) {
          final Node node = this.nodes.get(player);
@@ -167,7 +167,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
          if (node == null || node.toldAt == this.movements) {
              if (LAZY_CHECK && node != null) this.checkTold(node); // waypoint lazy
              return;
-@@ -531,6 +562,15 @@ final class WaypointPairs {
+@@ -536,6 +567,15 @@ final class WaypointPairs {
              this.tellNearReceivers(node);
          }
          this.movedNodes.clear();
@@ -183,7 +183,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
          if (LAZY) this.lookAtWaiting(); // waypoint lazy
          // waypoint seen start
          if (this.ending) {
-@@ -554,13 +594,14 @@ final class WaypointPairs {
+@@ -559,13 +599,14 @@ final class WaypointPairs {
  
          if (CHECK) this.compare();
          if (LAZY_CHECK) this.checkWaiting(); // waypoint lazy
@@ -199,7 +199,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              this.traitsChanged(player);
              for (final Link link : near) {
                  this.update(link);
-@@ -615,6 +656,7 @@ final class WaypointPairs {
+@@ -620,6 +661,7 @@ final class WaypointPairs {
              for (int i = node.outNear.size - 1; i >= 0; i--) {
                  this.setKind(node.outNear.links[i], Kind.REST);
              }
@@ -207,7 +207,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              this.wakeAll(node.outAsleep);
          }
          node.plainSource = plain;
-@@ -627,6 +669,7 @@ final class WaypointPairs {
+@@ -632,6 +674,7 @@ final class WaypointPairs {
                  tell(link);
                  this.setKind(link, Kind.REST);
              }
@@ -215,7 +215,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              this.wakeAll(node.inAsleep);
          }
          node.plainReceiver = plain;
-@@ -844,6 +887,72 @@ final class WaypointPairs {
+@@ -849,6 +892,72 @@ final class WaypointPairs {
      }
      // waypoint lazy end
  
@@ -288,7 +288,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
      // ---- pairs that are asleep
  
      /** Before anything is done about a movement: counts it, and wakes up the pairs that it can matter to. */
-@@ -852,7 +961,19 @@ final class WaypointPairs {
+@@ -857,7 +966,19 @@ final class WaypointPairs {
          final double dz = node.player.getZ() - node.z;
          node.x = node.player.getX();
          node.z = node.player.getZ();
@@ -309,7 +309,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
          if (!(node.walked < MAX_WALKED)) {
              this.wakeAll(node.outAsleep); // what they wait for is counted from the old start
              this.wakeAll(node.inAsleep);
-@@ -865,16 +986,17 @@ final class WaypointPairs {
+@@ -870,16 +991,17 @@ final class WaypointPairs {
              this.wakeSteps(node.inAsleep, node.walked);
          } else { // waypoint steps
          while (node.outAsleep.size > 0 && node.outAsleep.links[0].sourceWake <= node.walked) {
@@ -329,7 +329,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
          }
      }
  
-@@ -888,7 +1010,7 @@ final class WaypointPairs {
+@@ -893,7 +1015,7 @@ final class WaypointPairs {
          for (long i = Math.max(asleep.step + 1, step - STEP_LISTS + 1); i <= step && asleep.size > 0; i++) {
              final Links list = asleep.steps[(int)i & STEP_LISTS - 1];
              while (list != null && list.size > 0) {
@@ -338,7 +338,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              }
          }
          asleep.step = step;
-@@ -928,7 +1050,7 @@ final class WaypointPairs {
+@@ -933,7 +1055,7 @@ final class WaypointPairs {
              }
          }
          for (int i = 0; i < this.waking.size(); i++) {
@@ -347,7 +347,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
          }
          this.waking.clear();
      }
-@@ -954,6 +1076,29 @@ final class WaypointPairs {
+@@ -959,6 +1081,29 @@ final class WaypointPairs {
          }
      }
  
@@ -377,7 +377,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
      /** Whether the pair, which is up to date and has no special case, can sleep, and if so, until when. */
      private static boolean canSleep(final Link link) {
          if (!FAR) {
-@@ -1074,7 +1219,7 @@ final class WaypointPairs {
+@@ -1079,7 +1224,7 @@ final class WaypointPairs {
              if (link.kind == Kind.ASLEEP) {
                  this.unlink(link); // its place in the heaps depends on what canSleep changes
              }
@@ -386,7 +386,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
          } else {
              kind = Kind.REST;
          }
-@@ -1088,6 +1233,7 @@ final class WaypointPairs {
+@@ -1093,6 +1238,7 @@ final class WaypointPairs {
          if (link.outIndex >= 0) {
              this.unlink(link);
          }
@@ -394,7 +394,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
          link.kind = kind;
          // waypoint steps start
          if (STEPS && kind == Kind.ASLEEP) {
-@@ -1140,7 +1286,7 @@ final class WaypointPairs {
+@@ -1145,7 +1291,7 @@ final class WaypointPairs {
          final int mark = ++this.lastMark;
          source.mark = mark;
          source.position = source.currentPosition();
@@ -403,7 +403,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              if (link.receiver.isReceiver) {
                  link.receiver.mark = mark;
                  this.connect(link, false);
-@@ -1161,7 +1307,7 @@ final class WaypointPairs {
+@@ -1166,7 +1312,7 @@ final class WaypointPairs {
      private void connectSources(final Node receiver, final boolean all) {
          final int mark = ++this.lastMark;
          receiver.mark = mark;
@@ -412,7 +412,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
              if (link.source.isSource) {
                  link.source.mark = mark;
                  if (all) {
-@@ -1250,10 +1396,10 @@ final class WaypointPairs {
+@@ -1255,10 +1401,10 @@ final class WaypointPairs {
      private void compare() {
          int connections = 0;
          for (final Node source : this.nodes.values()) {
@@ -425,7 +425,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
                      OptCheck.fail("waypointOnce", source.waypoint + " for " + link.receiver.player + ", " + link.kind + ": "
                          + WaypointTransmitter.describe(link.connection) + " instead of " + WaypointTransmitter.describe(expected));
                  }
-@@ -1285,7 +1431,7 @@ final class WaypointPairs {
+@@ -1290,7 +1436,7 @@ final class WaypointPairs {
      private void checkWaiting() {
          for (final Node source : this.nodes.values()) {
              int out = 0;
@@ -434,7 +434,7 @@ index e156edc1e9821759fe516e33c41d60664324529e..5274bc20128db79c2026101afb427146
                  if (!(link.connection instanceof WaypointTransmitter.EntityBlockConnection connection)) {
                      if (link.behind) OptCheck.fail("waypointLazy", "behind without a block position");
                      continue;
-@@ -1301,7 +1447,7 @@ final class WaypointPairs {
+@@ -1306,7 +1452,7 @@ final class WaypointPairs {
                  }
              }
              int in = 0;
