@@ -19,6 +19,10 @@ entities and biomes, because the player stays in the list of those who have the
 chunk (ChunkMap#getPlayers, World#getPlayersSeeingChunk, World#refreshChunk). For
 kept chunks changes are also sent if a neighbour is not loaded.
 
+Only the first change after a broadcast asks for the next one, so no chunk may be
+left with recorded changes. They are sent to everybody who has the chunk at the end
+of the tick, whatever its neighbours are, and thrown away when nobody has it.
+
 A change of the view distance lays the chunks of a client out anew, and another
 dimension or a respawn replaces the loader: then all kept chunks are forgotten. A
 teleport forgets those that are too far from the new place, before the new center
@@ -31,7 +35,8 @@ the new packet and is not now.
 
 -Dopt.keptChunks.off=true forgets at once, opt.keptChunks.ticks is the time.
 .check=true follows the blocks of kept chunks through all packets and compares
-when they come back.
+when they come back, and
+that no chunk of the region has recorded changes after the broadcast.
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/chunk/ChunkSystemChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/chunk/ChunkSystemChunkHolder.java
 index 7d049d750df88762566f13a9c4fc7574a2df4825..3f8d7cc7a0276d7c462642785b2a08401b141c26 100644
@@ -48,7 +53,7 @@ index 7d049d750df88762566f13a9c4fc7574a2df4825..3f8d7cc7a0276d7c462642785b2a0840
  
      public LevelChunk moonrise$getFullChunk();
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
-index 368fe94d60ab2496fc3621d00bb7b2cdd5f990ec..fd9dc8bc58465624f956918c27b163f0f4129f24 100644
+index 368fe94d60ab2496fc3621d00bb7b2cdd5f990ec..241035c93ea75ab563f39ed9747ceeab08c77560 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
 @@ -448,9 +448,159 @@ public final class RegionizedPlayerChunkLoader {
@@ -159,7 +164,7 @@ index 368fe94d60ab2496fc3621d00bb7b2cdd5f990ec..fd9dc8bc58465624f956918c27b163f0
 +                    for (int n = 0; n < 4096; ++n) {
 +                        final int x = n & 15, y = n >> 8, z = n >> 4 & 15;
 +                        final net.minecraft.world.level.block.state.BlockState has = this.sections[i].get(x, y, z), wants = chunk.getSections()[i].getBlockState(x, y, z);
-+                        if (has != wants && !holder.isChangePending(i, x, y, z)) {
++                        if (has != wants && !(holder.isChangePending(i, x, y, z) && ((ServerLevel)chunk.getLevel()).getCurrentWorldData().chunkHoldersToBroadcast.contains(holder))) { // on the way only if a broadcast comes
 +                            io.papermc.paper.optcheck.OptCheck.fail("keptChunks", player + " has " + has + " instead of " + wants + " in chunk " + chunk.getPos() + " at " + x + " " + ((i + this.minSection << 4) + y) + " " + z);
 +                        }
 +                    }
@@ -268,10 +273,18 @@ index f943a67365d04b72002e88386d7a8d2291b4d48e..fa0b7c1b190a84da667de45ed88facb4
          }
      }
 diff --git a/net/minecraft/server/level/ChunkHolder.java b/net/minecraft/server/level/ChunkHolder.java
-index 80f217544e92aa5384d427b495283f81eeea870b..6b7294c86facbdb75b18d5bac7673cbc3e2273ea 100644
+index 80f217544e92aa5384d427b495283f81eeea870b..5be07257c53bda401794c7ab2ef37d2510e7e231 100644
 --- a/net/minecraft/server/level/ChunkHolder.java
 +++ b/net/minecraft/server/level/ChunkHolder.java
-@@ -104,6 +104,26 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+@@ -97,6 +97,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+             throw new IllegalStateException("Already sent chunk " + this.pos + " in world '" + ca.spottedleaf.moonrise.common.util.WorldUtil.getWorldName(this.getChunkMap().level) + "' to player " + player);
+         }
+         // Small holders start
++        if (this.playersSentChunkTo.size() == 0) this.clearChanges(); // kept chunks
+         if (SMALL && this.playersSentChunkTo.size() == 0) {
+             this.playersSentChunkTo = NO_PLAYERS;
+         }
+@@ -104,6 +105,44 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
          // Small holders end
      }
  
@@ -286,6 +299,24 @@ index 80f217544e92aa5384d427b495283f81eeea870b..6b7294c86facbdb75b18d5bac7673cbc
 +        }
 +    }
 +
++    /**
++     * Nobody is left to be told, and who comes later is sent the chunk as it is then. Changes that stay recorded without a broadcast to come would be the end of all
++     * updates, because only the first change after a broadcast asks for the next one.
++     */
++    public final void clearChanges() {
++        this.hasChangedSections = false;
++        if (this.changedBlocksPerSection != null) {
++            java.util.Arrays.fill(this.changedBlocksPerSection, null);
++        }
++        this.skyChangedLightSectionFilter.clear();
++        this.blockChangedLightSectionFilter.clear();
++    }
++
++    /** For changes that are recorded: whoever has the chunk is told, also if a neighbour was unloaded or the last player who kept it outside the view has it in the view since. */
++    public final @Nullable LevelChunk getChunkToBroadcast() {
++        return this.playersSentChunkTo.size() == 0 ? null : this.moonrise$getFullChunk();
++    }
++
 +    /** Only for the check. */
 +    public final boolean isChangePending(final int section, final int x, final int y, final int z) {
 +        return this.changedBlocksPerSection != null && this.changedBlocksPerSection[section] != null
@@ -298,7 +329,7 @@ index 80f217544e92aa5384d427b495283f81eeea870b..6b7294c86facbdb75b18d5bac7673cbc
      @Override
      public final boolean moonrise$hasChunkBeenSent() {
          return this.playersSentChunkTo.size() != 0;
-@@ -219,7 +239,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+@@ -219,7 +258,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
      public @Nullable LevelChunk getChunkToSend() {
          // Paper start - rewrite chunk system
          final LevelChunk ret = this.moonrise$getFullChunk();
@@ -307,7 +338,7 @@ index 80f217544e92aa5384d427b495283f81eeea870b..6b7294c86facbdb75b18d5bac7673cbc
              return ret;
          }
          return null;
-@@ -378,6 +398,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+@@ -378,6 +417,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
      }
  
      private void broadcast(final List<ServerPlayer> players, final Packet<?> packet) {
@@ -315,6 +346,70 @@ index 80f217544e92aa5384d427b495283f81eeea870b..6b7294c86facbdb75b18d5bac7673cbc
          players.forEach(player -> player.connection.send(packet));
      }
  
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 7e867c3ab5036782e817960cfb51b055ffa01954..420ce73602d6c904aa75375293c5f5066df083c1 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -558,16 +558,42 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         profiler.push("broadcast");
+ 
+         for (ChunkHolder chunkHolder : regionizedWorldData.chunkHoldersToBroadcast) { // Folia - region threading - note: do not need to thread check, as getChunkToSend is only non-null when the chunkholder is loaded
+-            LevelChunk chunk = chunkHolder.getChunkToSend(); // Paper - rewrite chunk system
++            // kept chunks start - no holder may be left with changes, see ChunkHolder#clearChanges
++            LevelChunk chunk = chunkHolder.getChunkToBroadcast();
+             if (chunk != null) {
+                 chunkHolder.broadcastChanges(chunk);
++            } else {
++                chunkHolder.clearChanges();
+             }
++            // kept chunks end
+         }
+ 
+         regionizedWorldData.chunkHoldersToBroadcast.clear(); // Folia - region threading
++        if (KEPT_CHECK) this.checkNoChangesLeft(); // kept chunks
+         profiler.pop();
+     }
+ 
++    // kept chunks start
++    private static final boolean KEPT_CHECK = Boolean.getBoolean("opt.keptChunks.check");
++
++    /** Only for the check: after the broadcast no chunk of this region has recorded changes, whoever has it or had it. */
++    private void checkNoChangesLeft() {
++        for (final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder holder : ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler().chunkHolderManager.getChunkHolders()) {
++            if (holder.vanillaChunkHolder.hasChangesToBroadcast() && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, holder.chunkX, holder.chunkZ)) {
++                io.papermc.paper.optcheck.OptCheck.fail("keptChunks", "changes of chunk " + holder.vanillaChunkHolder.getPos() + " left after the broadcast, for " + holder.vanillaChunkHolder.moonrise$getPlayers(false));
++            }
++        }
++        io.papermc.paper.optcheck.OptCheck.count("keptChunks broadcast");
++    }
++
++    /** Only for the check: recorded changes without a broadcast to come. */
++    private void checkBroadcastComes(final @Nullable ChunkHolder chunk) {
++        if (chunk != null && chunk.hasChangesToBroadcast() && !this.level.getCurrentWorldData().chunkHoldersToBroadcast.contains(chunk)) {
++            io.papermc.paper.optcheck.OptCheck.fail("keptChunks", "changes of chunk " + chunk.getPos() + " without a broadcast, for " + chunk.moonrise$getPlayers(false));
++        }
++    }
++    // kept chunks end
++
+     private void tickChunks(final ProfilerFiller profiler) {
+         io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData = this.level.getCurrentWorldData(); // Folia - region threading
+         final ca.spottedleaf.leafprofiler.RegionizedProfiler.Handle foliaProfiler = io.papermc.paper.threadedregions.TickRegionScheduler.getProfiler(); // Folia - profiler
+@@ -722,6 +748,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         if (chunk != null && chunk.blockChanged(pos)) {
+             this.level.getCurrentWorldData().chunkHoldersToBroadcast.add(chunk); // Folia - region threading
+         }
++        if (KEPT_CHECK) this.checkBroadcastComes(chunk); // kept chunks
+     }
+ 
+     @Override
+@@ -731,6 +758,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+             if (chunk != null && chunk.sectionLightChanged(layer, pos.y())) {
+                 ServerChunkCache.this.level.getCurrentWorldData().chunkHoldersToBroadcast.add(chunk); // Folia - region threading
+             }
++            if (KEPT_CHECK) this.checkBroadcastComes(chunk); // kept chunks
+         }; // Folia - region threading
+         // Folia start - region threading
+         io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
 diff --git a/net/minecraft/server/network/PlayerChunkSender.java b/net/minecraft/server/network/PlayerChunkSender.java
 index 76dc60dd93260292f9cd4b1d9759cf20e8023f78..f08459e3a5fb18d62d7d47f9efea5c673b200e75 100644
 --- a/net/minecraft/server/network/PlayerChunkSender.java
