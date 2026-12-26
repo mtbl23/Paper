@@ -375,6 +375,10 @@ public final class RegionLoad extends JavaPlugin implements Listener {
             final World world = this.levels[0].getWorld();
             world.setGameRule(org.bukkit.GameRules.ADVANCE_TIME, false);
             world.setGameRule(org.bukkit.GameRules.ADVANCE_WEATHER, false);
+            if ("false".equals(System.getProperty("load.locatorbar"))) {
+                world.setGameRule(org.bukkit.GameRules.LOCATOR_BAR, false);
+                this.getLogger().info("locator bar off");
+            }
             world.setFullTime(18000L); // midnight: monsters spawn on the surface
             world.setStorm(false);
             up.countDown();

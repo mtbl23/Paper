@@ -76,6 +76,8 @@ Put `RegionLoad.jar` next to `run_load.sh`. The first run of a server jar downlo
     # report; -v adds a line per player and per region
     java -cp RegionLoad.jar lab.load.Report -v runs/*-24-*
 
+`locatorbar=false` switches the game rule LOCATOR_BAR off in the overworld, so that players are not told where the others are.
+
 `farm=true` builds a small zombie spawner farm (spawner, fall shaft, 81 hoppers, chest) and a hopper line in the air at 3008, 200, 3008,
 puts player 0 next to it and adds `farm ...` lines to the summary.
 
