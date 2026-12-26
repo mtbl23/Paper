@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:29:58 -0500
+Subject: [PATCH] Players: skip the search for things to touch when there are
+ none
+
+Only items, orbs, arrows and a few mobs do something when a player
+touches them. Count them per chunk like the other classes that are
+searched for, and do not collect the entities around without any.
+
+-Dopt.touchSearch.off=true, -Dopt.touchSearch.check=true
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java
+index 01d1dcf396a9d005b5f7ef6ff59a74b45a37763c..9802217f001102bea041fd7fa58a8ddce91943f5 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityPresence.java
+@@ -140,7 +140,29 @@ public final class EntityPresence {
+         LivingEntity.class,
+         Mob.class,
+         net.minecraft.world.Container.class,
++        ReactsToTouch.class,
+     };
++
++    /** Player touch search: stands for every class that does something when a player touches it, see {@link Entity#playerTouch(Player)}. */
++    public static final class ReactsToTouch {
++        private ReactsToTouch() {
++        }
++
++        private static boolean is(final Class<?> type) {
++            try {
++                for (Class<?> clazz = type; clazz != null && clazz != Entity.class; clazz = clazz.getSuperclass()) {
++                    for (final java.lang.reflect.Method method : clazz.getDeclaredMethods()) {
++                        if (method.getName().equals("playerTouch")) {
++                            return true;
++                        }
++                    }
++                }
++            } catch (final LinkageError error) {
++                return true; // a class of a plugin with a missing dependency
++            }
++            return false;
++        }
++    }
+     private static final ClassValue<Integer> SEARCHED_INDEX = new ClassValue<>() {
+         @Override
+         protected Integer computeValue(final Class<?> type) {
+@@ -151,7 +173,7 @@ public final class EntityPresence {
+     private static final ClassValue<int[]> SEARCHED_BY = new ClassValue<>() {
+         @Override
+         protected int[] computeValue(final Class<?> type) {
+-            return java.util.stream.IntStream.range(0, SEARCHED.length).filter(i -> SEARCHED[i].isAssignableFrom(type)).toArray();
++            return java.util.stream.IntStream.range(0, SEARCHED.length).filter(i -> SEARCHED[i] == ReactsToTouch.class ? ReactsToTouch.is(type) : SEARCHED[i].isAssignableFrom(type)).toArray();
+         }
+     };
+ 
+diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
+index 325ab14130d838be8bd96f272b689162feb3af28..d618d2d8bc9036f8d2cf59f7d2bbf78e706d4898 100644
+--- a/net/minecraft/world/entity/player/Player.java
++++ b/net/minecraft/world/entity/player/Player.java
+@@ -507,7 +507,14 @@ public abstract class Player extends Avatar implements ContainerUser {
+                 pickupArea = this.getBoundingBox().inflate(1.0, 0.5, 1.0);
+             }
+ 
+-            List<Entity> entities = this.level().getEntities(this, pickupArea);
++            // Player touch search start - most often nothing near does anything when touched
++            final boolean nothingToTouch = SKIP_TOUCH_SEARCH && ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this.level())
++                .moonrise$getEntityLookup().isNoneIn(ca.spottedleaf.moonrise.patches.chunk_system.level.entity.EntityPresence.ReactsToTouch.class, pickupArea);
++            List<Entity> entities = nothingToTouch && !CHECK_TOUCH_SEARCH ? List.of() : this.level().getEntities(this, pickupArea);
++            if (CHECK_TOUCH_SEARCH) {
++                this.checkTouchSearch(nothingToTouch, entities);
++            }
++            // Player touch search end
+             List<Entity> orbs = Lists.newArrayList();
+ 
+             for (Entity entity : entities) {
+@@ -526,6 +533,27 @@ public abstract class Player extends Avatar implements ContainerUser {
+         this.handleShoulderEntities();
+     }
+ 
++    // Player touch search start
++    private static final boolean SKIP_TOUCH_SEARCH = !Boolean.getBoolean("opt.touchSearch.off");
++    private static final boolean CHECK_TOUCH_SEARCH = Boolean.getBoolean("opt.touchSearch.check");
++
++    private void checkTouchSearch(final boolean nothingToTouch, final List<Entity> entities) {
++        io.papermc.paper.optcheck.OptCheck.count("touchSearch." + (nothingToTouch ? "none" : "searched"));
++        if (nothingToTouch) {
++            for (final Entity entity : entities) {
++                try {
++                    final Class<?> reacts = entity.getClass().getMethod("playerTouch", Player.class).getDeclaringClass();
++                    if (reacts != Entity.class) {
++                        io.papermc.paper.optcheck.OptCheck.fail("touchSearch", this + " touches " + entity);
++                    }
++                } catch (final NoSuchMethodException ex) {
++                    throw new IllegalStateException(ex);
++                }
++            }
++        }
++    }
++    // Player touch search end
++
+     // Paper start - Rework map holder tracking
+     private void checkInventoryMaps() {
+         // checkStillInInventory must not modify inventoryMaps, this iterator does not detect concurrent modification
