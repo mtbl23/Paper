@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 04:02:24 -0500
+Subject: [PATCH] Entity tracker: do not repeat a health that did not change
+
+Damage that is healed or taken back before the tracker looks marks the health of
+a player as changed, and everybody was sent the same number again. The others are
+now sent the rest of the changed values, or nothing. The player itself is sent
+everything as before.
+
+EXACT: a client changes the health of another player only when it is told.
+
+-Dopt.sameHealth.off=true sends it. .check=true keeps what each viewer was sent.
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 1062bf28ae2893640f0d38bf0452361837316c72..64d357b4af2971ef331978e80ba7a544c15d9f0c 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -106,6 +106,7 @@ public class ServerEntity {
+         this.lastSentYHeadRot = Mth.packDegrees(entity.getYHeadRot());
+         this.wasOnGround = entity.onGround();
+         this.trackedDataValues = entity.getEntityData().getNonDefaultValues();
++        if (entity instanceof ServerPlayer player) this.sentHealth = player.getEntityData().get(LivingEntity.DATA_HEALTH_ID); // same health
+     }
+ 
+     // Paper start - fix desync when a player is added to the tracker
+@@ -765,6 +766,7 @@ public class ServerEntity {
+     public void removePairing(final ServerPlayer player) {
+         if (this.entity instanceof AbstractMinecart) this.syncViewerRemoved(player); // parked sync
+         this.movementViewerRemoved(player); // push velocity
++        if (SAME_HEALTH_CHECK) this.checkedHealth.remove(player.connection); // same health
+         if (this.newViewers != null) this.newViewers.remove(player); // new viewer sync
+         if (NEW_VIEWER_SYNC_CHECK) this.checkedBases.remove(player.connection); // new viewer sync
+         if (this.checkedAttributes != null) this.checkedAttributes.remove(player.connection); // same attributes
+@@ -850,6 +852,7 @@ public class ServerEntity {
+         Packet<ClientGamePacketListener> packet = this.entity.getAddEntityPacket(this);
+         broadcast.accept(packet);
+         this.movementViewerAdded(player); // push velocity
++        if (SAME_HEALTH_CHECK) this.healthViewerAdded(player); // same health
+         // new viewer sync start
+         if (NEW_VIEWER_SYNC_CHECK) {
+             final CheckedBase known = new CheckedBase();
+@@ -1015,11 +1018,71 @@ public class ServerEntity {
+     }
+     // same attributes end
+ 
++    // same health start
++    private static final boolean SAME_HEALTH = !Boolean.getBoolean("opt.sameHealth.off");
++    private static final boolean SAME_HEALTH_CHECK = Boolean.getBoolean("opt.sameHealth.check");
++    private float sentHealth; // of a player: what everybody has who sees this player. A new viewer is sent the values of the last time that something was sent
++    private final Map<Object, Float> checkedHealth = SAME_HEALTH_CHECK ? new java.util.WeakHashMap<>() : Map.of(); // only for the check: by viewer
++
++    /** Damage that is healed or taken back in the same tick marks the health, but it is the same again. The player itself always gets everything. */
++    private boolean sendWithoutSameHealth(final List<SynchedEntityData.DataValue<?>> values) {
++        if (!(this.entity instanceof ServerPlayer player)) {
++            return false;
++        }
++        for (int i = 0; i < values.size(); i++) {
++            if (values.get(i).id() == LivingEntity.DATA_HEALTH_ID.id()) {
++                final float health = (Float) values.get(i).value();
++                final boolean same = Float.compare(health, this.sentHealth) == 0;
++                this.sentHealth = health;
++                if (SAME_HEALTH_CHECK) this.checkHealth(health, same);
++                if (!same) {
++                    return false;
++                }
++                player.connection.send(new ClientboundSetEntityDataPacket(this.entity.getId(), values));
++                if (values.size() > 1) {
++                    final List<SynchedEntityData.DataValue<?>> others = new ArrayList<>(values);
++                    others.remove(i);
++                    this.synchronizer.sendToTrackingPlayers(new ClientboundSetEntityDataPacket(this.entity.getId(), others));
++                }
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private void checkHealth(final float health, final boolean leftOut) {
++        for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
++            final Float known = this.checkedHealth.get(connection);
++            io.papermc.paper.optcheck.OptCheck.count(known == null ? "sameHealth viewer without the entity" : leftOut ? "sameHealth" : "sameHealth sent");
++            if (known != null && !leftOut) {
++                this.checkedHealth.put(connection, health);
++            } else if (known != null && Float.compare(known, health) != 0) {
++                io.papermc.paper.optcheck.OptCheck.fail("sameHealth", connection.getPlayer() + " has " + known + " instead of " + health + " of " + this.entity);
++            }
++        }
++    }
++
++    private void healthViewerAdded(final ServerPlayer player) {
++        if (this.entity instanceof ServerPlayer) {
++            float health = 1.0F; // the default, which is not sent
++            if (this.trackedDataValues != null) {
++                for (final SynchedEntityData.DataValue<?> value : this.trackedDataValues) {
++                    if (value.id() == LivingEntity.DATA_HEALTH_ID.id()) {
++                        health = (Float) value.value();
++                    }
++                }
++            }
++            this.checkedHealth.put(player.connection, health);
++        }
++    }
++    // same health end
++
+     private void sendDirtyEntityData() {
+         SynchedEntityData entityData = this.entity.getEntityData();
+         List<SynchedEntityData.DataValue<?>> packedValues = entityData.packDirty();
+         if (packedValues != null) {
+             this.trackedDataValues = entityData.getNonDefaultValues();
++            if (!SAME_HEALTH || !this.sendWithoutSameHealth(packedValues)) // same health
+             this.synchronizer.sendToTrackingPlayersAndSelf(new ClientboundSetEntityDataPacket(this.entity.getId(), packedValues));
+         }
+ 
