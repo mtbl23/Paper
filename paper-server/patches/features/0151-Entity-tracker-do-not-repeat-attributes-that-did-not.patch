@@ -8,9 +8,10 @@ its attribute modifiers away and puts the same ones back. That marks the
 attributes as changed, and everybody who sees the entity was sent them again.
 Those with the same base and the same modifiers in the same order as last time
 are now left out. Maximum health, maximum absorption and scale are always
-sent, because the client does more than to store them, and the player itself
-is always sent all of them, because its client changes some on its own. When a
-viewer is added while an attribute waits to be sent, that one is sent.
+sent, because the client does more than to store them. The player itself is
+always sent all of them, and everybody those of a ravager, because there the
+client changes some on its own. When a viewer is added while an attribute
+waits to be sent, that one is sent.
 
 The set of changed attributes is filled and emptied as before.
 
@@ -33,10 +34,10 @@ index 703da05c356f1d4aa260c4eab9c4c1c7f3b4b865..0dc4560ea70cadbaaf1738fc9e794c52
          this.attributes = attributes;
      }
 diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
-index 0c393acfa5b068ed75a581b608be858485d65624..5412e645cd90a30176cbb4f9126c7139cae168fe 100644
+index 8c49552fa49173896d2b45a23f46a1de1a0b2798..627096179fd69b712647dc8e7fd787af3eebd5a0 100644
 --- a/net/minecraft/server/level/ServerEntity.java
 +++ b/net/minecraft/server/level/ServerEntity.java
-@@ -449,6 +449,7 @@ public class ServerEntity {
+@@ -469,6 +469,7 @@ public class ServerEntity {
      public void removePairing(final ServerPlayer player) {
          this.entity.stopSeenByPlayer(player);
          if (this.entity instanceof AbstractMinecart) this.syncViewerRemoved(player); // parked sync
@@ -44,7 +45,7 @@ index 0c393acfa5b068ed75a581b608be858485d65624..5412e645cd90a30176cbb4f9126c7139
          if (this.entity instanceof ServerPlayer source) this.level.getWaypointManager().beforeUntracked(source, player); // waypoint lazy
          player.connection.send(new ClientboundRemoveEntitiesPacket(this.entity.getId()));
      }
-@@ -477,6 +478,7 @@ public class ServerEntity {
+@@ -497,6 +498,7 @@ public class ServerEntity {
          }
  
          if (this.entity instanceof LivingEntity livingEntity) {
@@ -52,7 +53,7 @@ index 0c393acfa5b068ed75a581b608be858485d65624..5412e645cd90a30176cbb4f9126c7139
              Collection<AttributeInstance> attributes = livingEntity.getAttributes().getSyncableAttributes();
              if (!attributes.isEmpty()) {
                  // CraftBukkit start - If sending own attributes send scaled health instead of current maximum health
-@@ -484,6 +486,10 @@ public class ServerEntity {
+@@ -504,6 +506,10 @@ public class ServerEntity {
                      ((ServerPlayer) this.entity).getBukkitEntity().injectScaledMaxHealth(attributes, false);
                  }
                  // CraftBukkit end
@@ -63,7 +64,7 @@ index 0c393acfa5b068ed75a581b608be858485d65624..5412e645cd90a30176cbb4f9126c7139
                  broadcast.accept(new ClientboundUpdateAttributesPacket(this.entity.getId(), attributes));
              }
          }
-@@ -537,6 +543,88 @@ public class ServerEntity {
+@@ -557,6 +563,89 @@ public class ServerEntity {
          return Mth.unpackDegrees(this.lastSentYHeadRot);
      }
  
@@ -88,7 +89,8 @@ index 0c393acfa5b068ed75a581b608be858485d65624..5412e645cd90a30176cbb4f9126c7139
 +
 +    /**
 +     * An effect that is renewed, such as that of a beacon, takes its modifiers away and puts the same ones back, which marks the attributes as changed.
-+     * Only the player itself is sent such attributes again, because its client also changes them on its own (sprinting).
++     * The player itself is sent all of them again, because its client also changes them on its own (sprinting), and so is everybody for a ravager (see its
++     * aiStep, which sets the speed on the client as well).
 +     */
 +    private void sendAttributes(final ClientboundUpdateAttributesPacket packet) {
 +        final List<ClientboundUpdateAttributesPacket.AttributeSnapshot> changed = new ArrayList<>(packet.getValues().size());
@@ -96,7 +98,7 @@ index 0c393acfa5b068ed75a581b608be858485d65624..5412e645cd90a30176cbb4f9126c7139
 +            this.sentAttributes = new java.util.HashMap<>();
 +        }
 +        for (final ClientboundUpdateAttributesPacket.AttributeSnapshot attribute : packet.getValues()) {
-+            if (!isSame(this.sentAttributes.put(attribute.attribute(), attribute), attribute) || hasSideEffects(attribute.attribute())) {
++            if (!isSame(this.sentAttributes.put(attribute.attribute(), attribute), attribute) || hasSideEffects(attribute.attribute()) || this.entity instanceof net.minecraft.world.entity.monster.Ravager) {
 +                changed.add(attribute);
 +            } else if (SAME_ATTRIBUTES_CHECK) {
 +                this.checkAttribute(attribute);
@@ -152,7 +154,7 @@ index 0c393acfa5b068ed75a581b608be858485d65624..5412e645cd90a30176cbb4f9126c7139
      private void sendDirtyEntityData() {
          SynchedEntityData entityData = this.entity.getEntityData();
          List<SynchedEntityData.DataValue<?>> packedValues = entityData.packDirty();
-@@ -553,6 +641,11 @@ public class ServerEntity {
+@@ -573,6 +662,11 @@ public class ServerEntity {
                      serverPlayer.getBukkitEntity().injectScaledMaxHealth(attributes, false);
                  }
                  // CraftBukkit end
