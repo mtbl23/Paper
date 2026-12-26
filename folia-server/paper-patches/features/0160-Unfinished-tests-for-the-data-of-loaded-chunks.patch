@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:43:58 -0500
+Subject: [PATCH] Unfinished: tests for the data of loaded chunks and their
+ times
+
+Never compiled or run. They belong to the patches 0160-0164.
+
+diff --git a/src/test/java/io/papermc/paper/world/LoadedChunkDataTest.java b/src/test/java/io/papermc/paper/world/LoadedChunkDataTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..67b5034d55a4cae562c254f41a026358b2201a2b
+--- /dev/null
++++ b/src/test/java/io/papermc/paper/world/LoadedChunkDataTest.java
+@@ -0,0 +1,90 @@
++package io.papermc.paper.world;
++
++import ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser;
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
++import java.lang.reflect.Constructor;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.math.BigInteger;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Random;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.ListTag;
++import net.minecraft.nbt.LongArrayTag;
++import net.minecraft.nbt.NbtIo;
++import org.bukkit.support.environment.Normal;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++@Normal
++public class LoadedChunkDataTest {
++
++    private static final BigInteger PRIME = BigInteger.ONE.shiftLeft(61).subtract(BigInteger.ONE);
++
++    /** The hash of a chunk adds 16 numbers at once. It must be the polynomial its bound for collisions is proven for. */
++    @Test
++    public void hashIsThePolynomial() throws ReflectiveOperationException {
++        final Class<?> type = Class.forName("ca.spottedleaf.moonrise.patches.chunk_system.io.StoredContents$Hash");
++        final Constructor<?> constructor = type.getDeclaredConstructor();
++        constructor.setAccessible(true);
++        final Method root = type.getDeclaredMethod("root", CompoundTag.class);
++        root.setAccessible(true);
++        final String[][] names = {{"FIRST_KEY", "first"}, {"SECOND_KEY", "second"}};
++        final Random random = new Random(7L);
++        for (int round = 0; round < 1000; round++) {
++            final long[] values = new long[round < 900 ? random.nextInt(70) : 256];
++            for (int i = 0; i < values.length; i++) {
++                values[i] = round % 3 == 0 ? -1L : random.nextLong();
++            }
++            final CompoundTag tag = new CompoundTag();
++            tag.put("x", new LongArrayTag(values));
++            final Object hash = constructor.newInstance();
++            root.invoke(hash, tag);
++
++            // the first coefficient, the entries of the compound, the length and characters of the name, the type and the length
++            final List<Long> numbers = new ArrayList<>(List.of(1L, 1L, 1L, (long) 'x', 12L, (long) values.length));
++            long high = 0L;
++            for (int i = 0; i < values.length; i++) {
++                numbers.add(values[i] & (1L << 60) - 1L);
++                high = high << 4 | values[i] >>> 60;
++                if (i % 15 == 14 || i == values.length - 1) {
++                    numbers.add(high);
++                    high = 0L;
++                }
++            }
++            for (final String[] half : names) {
++                final Field key = type.getDeclaredField(half[0]);
++                final Field result = type.getDeclaredField(half[1]);
++                key.setAccessible(true);
++                result.setAccessible(true);
++                BigInteger expected = BigInteger.ZERO;
++                for (final long number : numbers) {
++                    expected = expected.multiply(BigInteger.valueOf(key.getLong(null))).add(BigInteger.valueOf(number)).mod(PRIME);
++                }
++                assertEquals(expected.longValue(), result.getLong(hash), "length " + values.length);
++            }
++        }
++    }
++
++    @Test
++    public void compoundsOfAnySizeAreRead() throws Exception {
++        final CompoundTag root = new CompoundTag();
++        final ListTag list = new ListTag();
++        for (int size = 0; size < 40; size++) {
++            final CompoundTag tag = new CompoundTag();
++            for (int i = 0; i < size; i++) {
++                tag.putInt("key" + i, i);
++            }
++            list.add(tag);
++        }
++        root.put("list", list);
++        final ByteArrayOutputStream out = new ByteArrayOutputStream();
++        NbtIo.write(root, new DataOutputStream(out));
++        assertEquals(root, FastNBTParser.nbtIoRead(new DataInputStream(new ByteArrayInputStream(out.toByteArray()))));
++    }
++}
+diff --git a/src/test/java/net/minecraft/world/level/chunk/storage/ChunkTimesTest.java b/src/test/java/net/minecraft/world/level/chunk/storage/ChunkTimesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a6399e53762b797e8902c4e91395dbb864c5abc
+--- /dev/null
++++ b/src/test/java/net/minecraft/world/level/chunk/storage/ChunkTimesTest.java
+@@ -0,0 +1,99 @@
++package net.minecraft.world.level.chunk.storage;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.DataInputStream;
++import java.io.IOException;
++import java.util.Random;
++import java.util.zip.DeflaterOutputStream;
++import java.util.zip.InflaterInputStream;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.NbtIo;
++import org.bukkit.support.environment.Normal;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++@Normal
++public class ChunkTimesTest {
++
++    private static final int OFFSET = 5;
++
++    private static CompoundTag chunk(final Random random, final int size) {
++        final CompoundTag ret = new CompoundTag();
++        final byte[] data = new byte[size];
++        for (int i = 0; i < size; i++) {
++            data[i] = (byte) random.nextInt(1 + random.nextInt(256));
++        }
++        ret.putLong("InhabitedTime", random.nextLong());
++        ret.putByteArray("data", data);
++        ret.putLong("LastUpdate", random.nextLong());
++        ret.putString("Status", "minecraft:full");
++        return ret;
++    }
++
++    private static byte[] write(final CompoundTag chunk) throws IOException {
++        final ByteArrayOutputStream out = new ByteArrayOutputStream();
++        out.write(new byte[OFFSET]);
++        assertTrue(ChunkTimes.write(chunk, out));
++        return out.toByteArray();
++    }
++
++    /** As any other program reads it. The stream compares the sum at its end. */
++    private static CompoundTag read(final byte[] bytes) throws IOException {
++        final byte[] data = new InflaterInputStream(new ByteArrayInputStream(bytes, OFFSET, bytes.length - OFFSET)).readAllBytes();
++        return NbtIo.read(new DataInputStream(new ByteArrayInputStream(data)));
++    }
++
++    @Test
++    public void replacedTimesAreReadByEveryone() throws IOException {
++        final Random random = new Random(5L);
++        for (int round = 0; round < 300; round++) {
++            final CompoundTag chunk = chunk(random, random.nextInt(round % 10 == 0 ? 200_000 : 3000));
++            final byte[] bytes = write(chunk);
++            assertEquals(chunk, read(bytes));
++            for (int i = 0; i < 4; i++) {
++                final long before = ChunkTimes.mark(bytes, OFFSET, bytes.length - OFFSET);
++                assertNotEquals(0L, before);
++                final long lastUpdate = i == 0 ? -1L : i == 1 ? 0L : random.nextLong();
++                final long inhabitedTime = i == 0 ? -1L : i == 1 ? 0L : random.nextLong();
++                ChunkTimes.replace(bytes, OFFSET, bytes.length - OFFSET, lastUpdate, inhabitedTime);
++                chunk.putLong("LastUpdate", lastUpdate);
++                chunk.putLong("InhabitedTime", inhabitedTime);
++                assertEquals(chunk, read(bytes));
++                assertNotEquals(before, ChunkTimes.mark(bytes, OFFSET, bytes.length - OFFSET));
++            }
++        }
++    }
++
++    @Test
++    public void otherStreamsHaveNoMark() throws IOException {
++        final CompoundTag chunk = chunk(new Random(6L), 2000);
++        final ByteArrayOutputStream out = new ByteArrayOutputStream();
++        try (java.io.DataOutputStream data = new java.io.DataOutputStream(new DeflaterOutputStream(out))) {
++            NbtIo.write(chunk, data);
++        }
++        assertEquals(0L, ChunkTimes.mark(out.toByteArray(), 0, out.size()));
++        assertEquals(0L, ChunkTimes.mark(new byte[3], 0, 3));
++
++        chunk.remove("InhabitedTime");
++        final ByteArrayOutputStream none = new ByteArrayOutputStream();
++        assertFalse(ChunkTimes.write(chunk, none));
++        assertEquals(0, none.size());
++    }
++
++    @Test
++    public void aDamagedStreamHasAnotherMark() throws IOException {
++        final byte[] bytes = write(chunk(new Random(8L), 500));
++        final long mark = ChunkTimes.mark(bytes, OFFSET, bytes.length - OFFSET);
++        for (int bit = OFFSET * 8; bit < bytes.length * 8; bit++) {
++            bytes[bit >> 3] ^= (byte) (1 << (bit & 7));
++            assertNotEquals(mark, ChunkTimes.mark(bytes, OFFSET, bytes.length - OFFSET));
++            bytes[bit >> 3] ^= (byte) (1 << (bit & 7));
++        }
++        assertEquals(mark, ChunkTimes.mark(bytes, OFFSET, bytes.length - OFFSET));
++    }
++}
