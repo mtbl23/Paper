@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 06:22:53 -0500
+Subject: [PATCH] Entity tracker: a parked minecart beside a piston is sent its
+ position from the start on
+
+A client can run a piston for a step more than the server and lift a minecart
+that was not moved here. The flag was only set when the piston was stopped, which
+is after the update of that tick, so the client had it up to 0.45 blocks too high
+until the next one, 3 ticks later or more. Now the ticks start anew when the
+piston starts, and the same positions are sent as without the change.
+
+The search is made once for every block that starts to move. It looks at the
+chunks within 4 blocks, which belong to the region of the piston, and reads no
+entity if none of them has a minecart.
+
+diff --git a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+index e88676ee172d2ee20f50fb508d69c9b4f5ab489f..14a2225f938ac5981b55329656b0cf6c6af9cc68 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
++++ b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+@@ -121,10 +121,18 @@ public abstract class AbstractMinecart extends VehicleEntity {
+         }
+     }
+ 
+-    /** A piston was stopped before its end. A client can have run it for a step more, and then moved minecarts that were not moved here. */
+-    public static void pistonStopped(final Level level, final BlockPos pos) {
++    /**
++     * A block that a piston moves starts beside this minecart, or was stopped before its end. A client can run it for a step more than the server and then
++     * move minecarts that were not moved here. So they are sent their position as usual from the start on: only when the piston stops is too late for
++     * the update in between.
++     * The search stays within 4 blocks, so in the chunks next to that of the piston, which belong to the same region.
++     */
++    public static void pistonBeside(final Level level, final BlockPos pos, final boolean starts) {
+         for (final AbstractMinecart minecart : level.getEntitiesOfClass(AbstractMinecart.class, new net.minecraft.world.phys.AABB(pos).inflate(1.5))) {
+             minecart.changedOnClient = true;
++            if (starts) {
++                minecart.checkedMove = true;
++            }
+         }
+     }
+     // parked sync end
+diff --git a/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java b/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java
+index d8813afc4f9960f89a26254c84146659c690823f..2910062cc4cc75c1e2d23ccaf1cc5d8690d200cd 100644
+--- a/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java
++++ b/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java
+@@ -275,7 +275,7 @@ public class PistonMovingBlockEntity extends BlockEntity {
+ 
+     public void finalTick() {
+         if (this.level != null && (this.progressO < 1.0F || this.level.isClientSide())) {
+-            net.minecraft.world.entity.vehicle.minecart.AbstractMinecart.pistonStopped(this.level, this.worldPosition); // parked sync
++            net.minecraft.world.entity.vehicle.minecart.AbstractMinecart.pistonBeside(this.level, this.worldPosition, false); // parked sync
+             this.progress = 1.0F;
+             this.progressO = this.progress;
+             this.level.removeBlockEntity(this.worldPosition);
+@@ -332,6 +332,7 @@ public class PistonMovingBlockEntity extends BlockEntity {
+             }
+         } else {
+             float newProgress = entity.progress + 0.5F;
++            if (entity.progress == 0.0F && !level.isClientSide()) net.minecraft.world.entity.vehicle.minecart.AbstractMinecart.pistonBeside(level, pos, true); // parked sync
+             moveCollidedEntities(level, pos, newProgress, entity);
+             moveStuckEntities(level, pos, newProgress, entity);
+             entity.progress = newProgress;
