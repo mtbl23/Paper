@@ -1,0 +1,570 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:33:15 -0500
+Subject: [PATCH] Saves: replace the times of a chunk that did not change
+ otherwise
+
+InhabitedTime of a chunk near a player changes with every tick, and because of it
+the whole chunk was turned into data and compressed again although nothing else
+had changed. Now the two times of a chunk are the last entries of its data, in a
+block of the deflate format that is not compressed. The stream is a normal zlib
+stream, any program can read it as before.
+
+When the state of the chunk is as it was after loading but for InhabitedTime, the
+I/O thread reads the stored stream, replaces the two numbers and corrects the
+checksum. It writes the result to new sectors before the header, as every write.
+It does so only if the stream is the very one the chunk was loaded from, by length
+and CRC-32C, and the file was not repaired and had no error. Otherwise the whole
+chunk is written. Chunks written before this patch are written in whole once.
+
+Only for region files with deflate, and only with the comparison of states.
+
+Switches: -Dopt.chunkTimes.off=true writes the whole chunk in the old order,
+-Dopt.chunkTimes.check=true reads the chunk again after replacing the times and
+compares it with the data that a whole write would have had.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index b2919a169d7f07f948e4f30a80baaf93ed3fa4f1..514fbaa62e2503ba1532e59acd5c6218c312b852 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -1191,7 +1191,7 @@ public final class MoonriseRegionFileIO {
+ 
+             // Skip same save start
+             if (compoundTag != null && this.regionDataController.storedContents != null) {
+-                this.regionDataController.storedContents.read(this.chunkX, this.chunkZ, compoundTag, readData.lastRepair());
++                this.regionDataController.storedContents.read(this.chunkX, this.chunkZ, compoundTag, readData.lastRepair(), readData.mark()); // Chunk times
+             }
+             // Skip same save end
+ 
+@@ -1294,6 +1294,12 @@ public final class MoonriseRegionFileIO {
+                     // Skip same save start
+                     if (this.regionDataController.storedContents == null
+                         || !this.regionDataController.storedContents.isStored(this.regionDataController, this.chunkX, this.chunkZ, inProgressWrite.value, inProgressWrite.save)) { // Same state
++                    // Chunk times start
++                    if (inProgressWrite.save != null && inProgressWrite.save.hasNewTimes()) {
++                        writeData = this.replaceTimes(inProgressWrite);
++                    } else
++                    // Chunk times end
++                    {
+                     // Same state start
+                     inProgressWrite.createData();
+                     if (inProgressWrite.throwable != null) {
+@@ -1305,6 +1311,7 @@ public final class MoonriseRegionFileIO {
+                     writeData = this.regionDataController.startWrite(this.chunkX, this.chunkZ, inProgressWrite.value);
+                     net.minecraft.world.level.chunk.storage.LoadedArrays.checkWritten(inProgressWrite.value); // Take loaded arrays
+                     } // Take loaded arrays
++                    } // Chunk times
+                     } // Same state
+                 } catch (final Throwable thr) {
+                     failedWrite = thr instanceof IOException;
+@@ -1333,6 +1340,23 @@ public final class MoonriseRegionFileIO {
+             }
+         }
+ 
++        // Chunk times start
++        /** Everything is done by the I/O thread. If the file has other data than the chunk was loaded from it writes the whole chunk. */
++        private RegionDataController.WriteData replaceTimes(final InProgressWrite inProgressWrite) {
++            return new RegionDataController.WriteData(null, RegionDataController.WriteData.WriteResult.WRITE, null, (final RegionFile regionFile) -> {
++                if (this.regionDataController.storedContents.replaceTimes(this.regionDataController, this.chunkX, this.chunkZ, regionFile, inProgressWrite.save)) {
++                    return;
++                }
++                inProgressWrite.createData();
++                if (inProgressWrite.throwable != null) {
++                    LOGGER.error("Serialization task for chunk data failed: " + this.toString(), inProgressWrite.throwable);
++                    return;
++                }
++                this.regionDataController.finishWrite(this.chunkX, this.chunkZ, this.regionDataController.startWrite(this.chunkX, this.chunkZ, inProgressWrite.value));
++            });
++        }
++        // Chunk times end
++
+         private void scheduleWriteIO(final InProgressWrite inProgressWrite) {
+             final PrioritisedExecutor.PrioritisedTask task;
+             synchronized (this) {
+@@ -1634,7 +1658,7 @@ public final class MoonriseRegionFileIO {
+ 
+         // recalculateCount is the regionfile's header recalculation count at the time of the read, used to detect
+         // whether the header was recalculated between readData() and finishRead()
+-        public static record ReadData(ReadResult result, DataInputStream input, CompoundTag syncRead, int recalculateCount, long lastRepair) { // Skip same save - lastRepair
++        public static record ReadData(ReadResult result, DataInputStream input, CompoundTag syncRead, int recalculateCount, long lastRepair, long mark) { // Skip same save - lastRepair // Chunk times - mark
+             public static enum ReadResult {
+                 NO_DATA,
+                 HAS_DATA,
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+index 5b63d2a527073a393799bd6c24c6682da837f4c7..3a3ccee9ac5b419d59fb651ef389131303385270 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/StoredContents.java
+@@ -68,9 +68,11 @@ public final class StoredContents { // Same state - public
+         private long first;
+         private long second;
+         private long inhabitedTime;
++        private long mark; // Chunk times - of the stream in the file, or 0
+         private volatile boolean finished; // written after the hashes
+ 
+-        private Loading(final CompoundTag tag, final long lastRepair) {
++        private Loading(final CompoundTag tag, final long lastRepair, final long mark) { // Chunk times
++            this.mark = mark; // Chunk times
+             this.source = new java.lang.ref.WeakReference<>(tag);
+             this.lastRepair = lastRepair;
+         }
+@@ -116,6 +118,7 @@ public final class StoredContents { // Same state - public
+         private final int chunkZ;
+         private final SerializableChunkData data;
+         private volatile Loading unchangedSince;
++        private boolean newTimes; // Chunk times - written before the field above
+ 
+         public Save(final net.minecraft.server.level.ServerLevel world, final int chunkX, final int chunkZ, final SerializableChunkData data) {
+             this.world = world;
+@@ -129,12 +132,14 @@ public final class StoredContents { // Same state - public
+             final StoredContents stored = MoonriseRegionFileIO.getControllerFor(this.world, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA).storedContents();
+             final Loading loading = stored.loaded.get(CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ));
+             final CompoundTag ret = this.data.writeWithoutSections();
+-            if (loading != null && loading.finished && loading.inhabitedTime == this.data.inhabitedTime()) {
++            final boolean newTimes = loading != null && loading.finished && loading.inhabitedTime != this.data.inhabitedTime(); // Chunk times
++            if (loading != null && loading.finished && (!newTimes || loading.mark != 0L)) { // Chunk times
+                 final Hash hash = new Hash();
+                 hash.withoutSections(ret);
+                 hash.sections(this.data);
+                 hash.finish();
+                 if (hash.first == loading.first && hash.second == loading.second) {
++                    this.newTimes = newTimes; // Chunk times
+                     this.unchangedSince = loading;
+                     return null;
+                 }
+@@ -143,10 +148,18 @@ public final class StoredContents { // Same state - public
+             return ret;
+         }
+ 
++        /** Whether there is no data, because it is not needed. */
+         boolean isUnchanged() {
+             return this.unchangedSince != null;
+         }
+ 
++        // Chunk times start
++        /** Whether nothing but the times has changed. */
++        boolean hasNewTimes() {
++            return this.unchangedSince != null && this.newTimes;
++        }
++        // Chunk times end
++
+         CompoundTag create() {
+             return this.data.write();
+         }
+@@ -155,13 +168,13 @@ public final class StoredContents { // Same state - public
+ 
+     private final ConcurrentChainedLong2ReferenceHashTable<Entry> entries = new ConcurrentChainedLong2ReferenceHashTable<>();
+ 
+-    void read(final int chunkX, final int chunkZ, final CompoundTag tag, final long lastRepair) {
++    void read(final int chunkX, final int chunkZ, final CompoundTag tag, final long lastRepair, final long mark) { // Chunk times
+         // Same state start
+         if (BY_STATE) {
+             if (this.loaded.size() >= MAX_ENTRIES) {
+                 this.loaded.clear();
+             }
+-            this.loaded.put(CoordinateUtils.getChunkKey(chunkX, chunkZ), new Loading(tag, lastRepair));
++            this.loaded.put(CoordinateUtils.getChunkKey(chunkX, chunkZ), new Loading(tag, lastRepair, mark)); // Chunk times
+             return;
+         }
+         // Same state end
+@@ -182,8 +195,18 @@ public final class StoredContents { // Same state - public
+             final Loading loading = this.loaded.remove(CoordinateUtils.getChunkKey(chunkX, chunkZ));
+             // another one if there was a write in the meantime, or none
+             if (save == null || !save.isUnchanged() || save.unchangedSince != loading || !isTrusted(controller, chunkX, chunkZ, loading.lastRepair)) {
++                // Chunk times start
++                if (save != null) {
++                    save.newTimes = false; // all of it has to be written
++                }
++                // Chunk times end
++                return false;
++            }
++            // Chunk times start
++            if (save.newTimes) {
+                 return false;
+             }
++            // Chunk times end
+             if (CHECK || BY_STATE_CHECK) {
+                 OptCheck.count("sameState");
+                 check(controller, chunkX, chunkZ, save.create(), save);
+@@ -210,6 +233,42 @@ public final class StoredContents { // Same state - public
+         return true;
+     }
+ 
++    // Chunk times start
++    /** Writes the new times of a chunk that is as in the file otherwise. */
++    boolean replaceTimes(final MoonriseRegionFileIO.RegionDataController controller, final int chunkX, final int chunkZ, final RegionFile regionFile, final Save save) throws IOException {
++        final Loading loading = save.unchangedSince;
++        if (((ChunkSystemRegionFile)regionFile).moonrise$getLastRepair() != loading.lastRepair || ((ChunkSystemRegionFile)regionFile).moonrise$hasFailed()) {
++            return false;
++        }
++        final long mark = regionFile.moonrise$writeTimes(new ChunkPos(chunkX, chunkZ), loading.mark, save.data.lastUpdateTime(), save.data.inhabitedTime());
++        if (mark == 0L) {
++            if (CHUNK_TIMES_CHECK) {
++                OptCheck.count("chunkTimes.other");
++            }
++            return false;
++        }
++        if (CHUNK_TIMES_CHECK) {
++            OptCheck.count("chunkTimes");
++            final CompoundTag stored = controller.finishRead(chunkX, chunkZ, controller.readData(chunkX, chunkZ));
++            if (stored == null || stored.getLongOr("LastUpdate", -1L) != save.data.lastUpdateTime()) {
++                OptCheck.fail("chunkTimes", "wrong times for chunk " + chunkX + " " + chunkZ);
++            }
++            check(controller, chunkX, chunkZ, save.create(), save);
++        }
++        // the chunk may be saved again
++        final Loading ret = new Loading(null, loading.lastRepair, mark);
++        ret.source = null;
++        ret.first = loading.first;
++        ret.second = loading.second;
++        ret.inhabitedTime = save.data.inhabitedTime();
++        ret.finished = true;
++        this.loaded.put(CoordinateUtils.getChunkKey(chunkX, chunkZ), ret);
++        return true;
++    }
++
++    private static final boolean CHUNK_TIMES_CHECK = Boolean.getBoolean("opt.chunkTimes.check");
++    // Chunk times end
++
+     private static boolean isTrusted(final MoonriseRegionFileIO.RegionDataController controller, final int chunkX, final int chunkZ, final long lastRepair) throws IOException { // Same state
+         // The file may have been removed or repaired since, also while or after it was closed and opened again, and then the chunk must be written.
+         // The same after an I/O error: what was read may not have reached the disk
+@@ -330,7 +389,7 @@ public final class StoredContents { // Same state - public
+             int to = from;
+             for (final Iterator<? extends Map.Entry<String, Tag>> iterator = entries(tag); iterator.hasNext();) {
+                 final Map.Entry<String, Tag> entry = iterator.next();
+-                if (root && (entry.getKey().equals("LastUpdate") || this.leaveOutSections && entry.getKey().equals("sections"))) { // Same state
++                if (root && (entry.getKey().equals("LastUpdate") || this.leaveOutSections && (entry.getKey().equals("sections") || entry.getKey().equals("InhabitedTime")))) { // Chunk times - it is compared on its own // Same state
+                     continue;
+                 }
+                 if (to == this.names.length) {
+diff --git a/net/minecraft/world/level/chunk/storage/ChunkTimes.java b/net/minecraft/world/level/chunk/storage/ChunkTimes.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cee2dc7f92d1bf6ccad213887ce886ed5e94fc8f
+--- /dev/null
++++ b/net/minecraft/world/level/chunk/storage/ChunkTimes.java
+@@ -0,0 +1,180 @@
++package net.minecraft.world.level.chunk.storage;
++
++import java.io.BufferedOutputStream;
++import java.io.DataOutputStream;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.VarHandle;
++import java.nio.ByteOrder;
++import java.nio.charset.StandardCharsets;
++import java.util.zip.CRC32C;
++import java.util.zip.Deflater;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.LongTag;
++import net.minecraft.nbt.NbtIo;
++import net.minecraft.nbt.Tag;
++
++/**
++ * Most chunks near a player change nothing but InhabitedTime. The two times of a chunk are written as the last entries of its data, in a block of
++ * the zlib format that is not compressed, so that they can be replaced without compressing the chunk again. It is a zlib stream as any other, and
++ * a program that does not know this reads it as before.
++ *
++ * <p>The end of such a stream is always {@link #TAIL} bytes long: the header of the last block, the two entries, the end of the compound and the
++ * Adler-32 sum of all data. The bytes are at a known distance from the end of the data, and that is all it takes to correct the sum.</p>
++ */
++public final class ChunkTimes {
++    public static final boolean ENABLED = !Boolean.getBoolean("opt.chunkTimes.off");
++
++    private static final String LAST_UPDATE = "LastUpdate";
++    private static final String INHABITED_TIME = "InhabitedTime";
++    private static final VarHandle LONG = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
++    private static final VarHandle INT = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
++    private static final int BLOCK_HEADER = 5;
++    private static final int ADLER = 4;
++    private static final int ADLER_BASE = 65521;
++    private static final int LAST_UPDATE_AT = BLOCK_HEADER + 1 + 2 + LAST_UPDATE.length();
++    private static final int INHABITED_TIME_AT = LAST_UPDATE_AT + Long.BYTES + 1 + 2 + INHABITED_TIME.length();
++    private static final int ADLER_AT = INHABITED_TIME_AT + Long.BYTES + 1;
++    private static final int TAIL = ADLER_AT + ADLER;
++    /** With 0 for the times and the sum. */
++    private static final byte[] TEMPLATE = new byte[TAIL];
++
++    static {
++        final int length = ADLER_AT - BLOCK_HEADER;
++        TEMPLATE[0] = 1; // the last block, not compressed
++        TEMPLATE[1] = (byte)length;
++        TEMPLATE[3] = (byte)~length;
++        TEMPLATE[4] = (byte)-1;
++        name(BLOCK_HEADER, LAST_UPDATE);
++        name(LAST_UPDATE_AT + Long.BYTES, INHABITED_TIME);
++    }
++
++    private ChunkTimes() {}
++
++    private static void name(final int at, final String name) {
++        TEMPLATE[at] = Tag.TAG_LONG;
++        TEMPLATE[at + 2] = (byte)name.length();
++        System.arraycopy(name.getBytes(StandardCharsets.US_ASCII), 0, TEMPLATE, at + 3, name.length());
++    }
++
++    /** Writes the chunk with its times at the end. Gives false without having written anything if it has no such times. */
++    static boolean write(final CompoundTag chunk, final OutputStream out) throws IOException {
++        if (!(chunk.get(LAST_UPDATE) instanceof LongTag lastUpdate) || !(chunk.get(INHABITED_TIME) instanceof LongTag inhabitedTime)) {
++            return false;
++        }
++        final CompoundTag others = new CompoundTag(new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(chunk.size(), 0.8f));
++        for (final String name : chunk.keySet()) {
++            if (!name.equals(LAST_UPDATE) && !name.equals(INHABITED_TIME)) {
++                others.put(name, chunk.get(name));
++            }
++        }
++        final Body body = new Body(out);
++        try (body) {
++            final DataOutputStream data = new DataOutputStream(new BufferedOutputStream(body));
++            NbtIo.write(others, data);
++            data.flush();
++            body.finish(lastUpdate.longValue(), inhabitedTime.longValue());
++        }
++        return true;
++    }
++
++    /** Compresses all but the last byte, which is the end of the compound. */
++    private static final class Body extends OutputStream {
++        private final OutputStream out;
++        private final Deflater deflater = new Deflater();
++        private final byte[] buffer = new byte[8192];
++        private final byte[] single = new byte[1];
++        private int last = -1;
++
++        private Body(final OutputStream out) {
++            this.out = out;
++        }
++
++        @Override
++        public void write(final int value) throws IOException {
++            this.write(new byte[] {(byte)value}, 0, 1);
++        }
++
++        @Override
++        public void write(final byte[] bytes, final int offset, final int length) throws IOException {
++            if (length == 0) {
++                return;
++            }
++            if (this.last != -1) {
++                this.single[0] = (byte)this.last;
++                this.compress(this.single, 0, 1);
++            }
++            this.compress(bytes, offset, length - 1);
++            this.last = bytes[offset + length - 1] & 0xFF;
++        }
++
++        private void compress(final byte[] bytes, final int offset, final int length) throws IOException {
++            this.deflater.setInput(bytes, offset, length);
++            while (!this.deflater.needsInput()) {
++                this.out.write(this.buffer, 0, this.deflater.deflate(this.buffer, 0, this.buffer.length));
++            }
++        }
++
++        private void finish(final long lastUpdate, final long inhabitedTime) throws IOException {
++            if (this.last != Tag.TAG_END) {
++                throw new IllegalStateException("Not the end of a compound: " + this.last);
++            }
++            // ends at a whole byte
++            for (int written = this.buffer.length; written == this.buffer.length;) {
++                written = this.deflater.deflate(this.buffer, 0, this.buffer.length, Deflater.SYNC_FLUSH);
++                this.out.write(this.buffer, 0, written);
++            }
++            final byte[] tail = TEMPLATE.clone();
++            LONG.set(tail, LAST_UPDATE_AT, lastUpdate);
++            LONG.set(tail, INHABITED_TIME_AT, inhabitedTime);
++            int low = this.deflater.getAdler() & 0xFFFF, high = this.deflater.getAdler() >>> 16;
++            for (int i = BLOCK_HEADER; i < ADLER_AT; ++i) {
++                low = (low + (tail[i] & 0xFF)) % ADLER_BASE;
++                high = (high + low) % ADLER_BASE;
++            }
++            INT.set(tail, ADLER_AT, high << 16 | low);
++            this.out.write(tail);
++        }
++
++        @Override
++        public void close() {
++            this.deflater.end();
++        }
++    }
++
++    /** What identifies the exact bytes of a stream that ends with times, or 0 for any other stream. */
++    static long mark(final byte[] bytes, final int offset, final int length) {
++        final int tail = offset + length - TAIL;
++        if (length <= TAIL) {
++            return 0L;
++        }
++        for (int i = 0; i < ADLER_AT; ++i) {
++            if ((i < LAST_UPDATE_AT || i >= LAST_UPDATE_AT + Long.BYTES) && (i < INHABITED_TIME_AT || i >= INHABITED_TIME_AT + Long.BYTES) && bytes[tail + i] != TEMPLATE[i]) {
++                return 0L;
++            }
++        }
++        final CRC32C crc = new CRC32C();
++        crc.update(bytes, offset, length);
++        return 1L << 63 | (long)length << 32 | crc.getValue();
++    }
++
++    /** Replaces the times in a stream that has a mark. */
++    static void replace(final byte[] bytes, final int offset, final int length, final long lastUpdate, final long inhabitedTime) {
++        final int tail = offset + length - TAIL;
++        final int sum = (int)INT.get(bytes, tail + ADLER_AT);
++        long low = sum & 0xFFFF, high = sum >>> 16;
++        // the first half of the sum has every byte once, the second one as often as the number of bytes from it to the end
++        for (int i = LAST_UPDATE_AT; i < ADLER_AT; ++i) {
++            low -= bytes[tail + i] & 0xFF;
++            high -= (long)(bytes[tail + i] & 0xFF) * (ADLER_AT - i);
++        }
++        LONG.set(bytes, tail + LAST_UPDATE_AT, lastUpdate);
++        LONG.set(bytes, tail + INHABITED_TIME_AT, inhabitedTime);
++        for (int i = LAST_UPDATE_AT; i < ADLER_AT; ++i) {
++            low += bytes[tail + i] & 0xFF;
++            high += (long)(bytes[tail + i] & 0xFF) * (ADLER_AT - i);
++        }
++        INT.set(bytes, tail + ADLER_AT, Math.floorMod(high, ADLER_BASE) << 16 | Math.floorMod(low, ADLER_BASE));
++    }
++}
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFile.java b/net/minecraft/world/level/chunk/storage/RegionFile.java
+index b2d74866c312b51c272318155de8e39b812b9b9d..f45dadd1492c1c7eefa5b39951a7df6429dad1c7 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFile.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFile.java
+@@ -75,6 +75,40 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+         return FAILED.contains(this.key);
+     }
+ 
++    // Chunk times start
++    private long lastMark;
++
++    /** The {@link ChunkTimes#mark} of the last stream that was given by getChunkDataInputStream. To be used with the lock of the file. */
++    final long lastMark() {
++        return this.lastMark;
++    }
++
++    /** Replaces the times of a chunk if the file still has the exact stream with this mark, and gives the new mark, or else 0. */
++    public final synchronized long moonrise$writeTimes(final ChunkPos pos, final long mark, final long lastUpdate, final long inhabitedTime) throws IOException {
++        final int offset = this.getOffset(pos);
++        final int length = (int)(mark >>> 32) & Integer.MAX_VALUE;
++        if (offset == 0 || getNumSectors(offset) * SECTOR_BYTES < CHUNK_HEADER_SIZE + length) {
++            return 0L;
++        }
++        final ByteBuffer buffer = ByteBuffer.allocate(CHUNK_HEADER_SIZE + length);
++        try {
++            this.read(buffer, (long)getSectorNumber(offset) * SECTOR_BYTES);
++        } catch (final IOException ex) {
++            LOGGER.warn("Can't read chunk {} in {} again to write its times, writing all of it", pos, this.path.toAbsolutePath(), ex);
++            return 0L;
++        }
++        buffer.flip();
++        if (buffer.remaining() != CHUNK_HEADER_SIZE + length || buffer.getInt(0) != length + 1 || buffer.get(4) != RegionFileVersion.VERSION_DEFLATE.getId()
++            || ChunkTimes.mark(buffer.array(), CHUNK_HEADER_SIZE, length) != mark) {
++            return 0L;
++        }
++        ChunkTimes.replace(buffer.array(), CHUNK_HEADER_SIZE, length, lastUpdate, inhabitedTime);
++        JvmProfiler.INSTANCE.onRegionFileWrite(this.info, pos, RegionFileVersion.VERSION_DEFLATE, length + 1);
++        this.write(pos, buffer);
++        return ChunkTimes.mark(buffer.array(), CHUNK_HEADER_SIZE, length);
++    }
++    // Chunk times end
++
+     private int read(final ByteBuffer buffer, final long position) throws IOException {
+         try {
+             return this.file.read(buffer, position);
+@@ -487,6 +521,16 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+         final RegionFile.ChunkBuffer buffer = ((RegionFile)(Object)this).new ChunkBuffer(pos);
+         ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemChunkBuffer)buffer).moonrise$setWriteOnClose(false);
+ 
++        // Chunk times start
++        if (ChunkTimes.ENABLED && this.version == RegionFileVersion.VERSION_DEFLATE && ca.spottedleaf.moonrise.patches.chunk_system.storage.RegionFileRecovery.isChunkStorage(this.info)
++            && ChunkTimes.write(data, buffer)) {
++            buffer.close();
++            return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData(
++                data, ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
++                null, ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemChunkBuffer)buffer)::moonrise$write
++            );
++        }
++        // Chunk times end
+         final DataOutputStream out = new DataOutputStream(this.version.wrap(buffer));
+ 
+         return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData(
+@@ -644,6 +688,7 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+     // Paper end - rewrite chunk system
+ 
+     private synchronized @Nullable DataInputStream getChunkDataInputStream(final ChunkPos pos, final boolean allowRecalc) throws IOException { // Paper - rewrite chunk system
++        this.lastMark = 0L; // Chunk times
+         int offset = this.getOffset(pos);
+         if (offset == 0) {
+             return null;
+@@ -697,6 +742,11 @@ public class RegionFile implements AutoCloseable, ca.spottedleaf.moonrise.patche
+             return this.recalculateAndRetry(pos, allowRecalc); // Paper - rewrite chunk system
+         } else {
+             JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, this.version, streamLength);
++            // Chunk times start
++            if (ChunkTimes.ENABLED && versionId == RegionFileVersion.VERSION_DEFLATE.getId()) {
++                this.lastMark = ChunkTimes.mark(buffer.array(), buffer.position(), streamLength);
++            }
++            // Chunk times end
+             // Paper start - rewrite chunk system
+             final DataInputStream ret = this.createChunkInputStream(pos, versionId, createStream(buffer, streamLength));
+             // do not recalculate for custom compression, as the data is likely valid but unsupported
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+index ac125ad2237f0672caad2ee073c90c260bbf6a9a..3f96d39bb14ead1865f9d5cb3afd6f503c46929a 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+@@ -93,9 +93,15 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+ 
+         // note: not required to keep regionfile loaded after this call, as the write param takes a regionfile as input
+         // (and, the regionfile parameter is unused for writing until the write call)
+-        final ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData writeData = ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemRegionFile)regionFile).moonrise$startWrite(compound, pos);
++        ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData writeData; // Chunk times
+ 
+         try { // Paper - implement RegionFileSizeException
++        // Chunk times start - it may be written already
++        writeData = ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemRegionFile)regionFile).moonrise$startWrite(compound, pos);
++        if (writeData.output() == null) {
++            return writeData;
++        }
++        // Chunk times end
+         try {
+             NbtIo.write(compound, writeData.output());
+         } finally {
+@@ -143,27 +149,30 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+         // retrieve the count after reading under the regionfile lock, so that it matches the header the data was read with
+         final int recalculateCount;
+         final long lastRepair; // Skip same save
++        final long mark; // Chunk times
+         final DataInputStream input;
+         if (regionFile == null) {
+             recalculateCount = 0;
+             lastRepair = 0L; // Skip same save
++            mark = 0L; // Chunk times
+             input = null;
+         } else {
+             synchronized (regionFile) {
+                 input = regionFile.getChunkDataInputStream(new ChunkPos(chunkX, chunkZ));
+                 recalculateCount = ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemRegionFile)regionFile).moonrise$getRecalculateCount();
+                 lastRepair = ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemRegionFile)regionFile).moonrise$getLastRepair(); // Skip same save
++                mark = regionFile.lastMark(); // Chunk times
+             }
+         }
+ 
+         if (input == null) {
+             return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData(
+-                ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.NO_DATA, null, null, recalculateCount, lastRepair // Skip same save
++                ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.NO_DATA, null, null, recalculateCount, lastRepair, 0L // Skip same save // Chunk times
+             );
+         }
+ 
+         final ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData ret = new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData(
+-            ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA, input, null, recalculateCount, lastRepair // Skip same save
++            ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA, input, null, recalculateCount, lastRepair, mark // Skip same save // Chunk times
+         );
+ 
+         if (!(input instanceof ca.spottedleaf.moonrise.patches.chunk_system.util.stream.ExternalChunkStreamMarker)) {
+@@ -179,7 +188,7 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+         }
+ 
+         return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData(
+-            ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.SYNC_READ, null, syncRead, recalculateCount, lastRepair // Skip same save
++            ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.SYNC_READ, null, syncRead, recalculateCount, lastRepair, 0L // Skip same save // Chunk times
+         );
+     }
+ 

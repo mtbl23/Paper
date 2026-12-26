@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:33:16 -0500
+Subject: [PATCH] Region files: a setting for the level of deflate
+
+-Dopt.regionDeflateLevel=1 to 9 sets how much work is spent on the compression of
+chunks. Without it nothing changes, that is level 6. The format stays the same,
+so files of any level can be read by every version and mixed in one world.
+
+diff --git a/net/minecraft/world/level/chunk/storage/ChunkTimes.java b/net/minecraft/world/level/chunk/storage/ChunkTimes.java
+index cee2dc7f92d1bf6ccad213887ce886ed5e94fc8f..e8aed8193110b679314656f817101f402da95b87 100644
+--- a/net/minecraft/world/level/chunk/storage/ChunkTimes.java
++++ b/net/minecraft/world/level/chunk/storage/ChunkTimes.java
+@@ -82,7 +82,7 @@ public final class ChunkTimes {
+     /** Compresses all but the last byte, which is the end of the compound. */
+     private static final class Body extends OutputStream {
+         private final OutputStream out;
+-        private final Deflater deflater = new Deflater();
++        private final Deflater deflater = RegionFileVersion.createDeflater(); // Deflate level
+         private final byte[] buffer = new byte[8192];
+         private final byte[] single = new byte[1];
+         private int last = -1;
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFileVersion.java b/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
+index 2dac66514278317deb2d6bf222888a885c0479b8..87a6ab6f06de1dd312b87937de0ea3277b5faef3 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFileVersion.java
+@@ -28,7 +28,7 @@ public class RegionFileVersion {
+     );
+     public static final RegionFileVersion VERSION_DEFLATE = register(
+         new RegionFileVersion(
+-            2, "deflate", in -> new FastBufferedInputStream(new InflaterInputStream(in)), out -> new BufferedOutputStream(new DeflaterOutputStream(out))
++            2, "deflate", in -> new FastBufferedInputStream(new InflaterInputStream(in)), out -> new BufferedOutputStream(deflate(out)) // Deflate level
+         )
+     );
+     public static final RegionFileVersion VERSION_NONE = register(new RegionFileVersion(3, "none", FastBufferedInputStream::new, BufferedOutputStream::new));
+@@ -61,6 +61,28 @@ public class RegionFileVersion {
+         this.outputWrapper = outputWrapper;
+     }
+ 
++    // Deflate level start
++    /** From 1, the fastest, to 9, the smallest. The default of zlib is 6. Any level can be read by anyone. */
++    static java.util.zip.Deflater createDeflater() {
++        final int level = Integer.getInteger("opt.regionDeflateLevel", java.util.zip.Deflater.DEFAULT_COMPRESSION);
++        return new java.util.zip.Deflater(level >= 1 && level <= 9 ? level : java.util.zip.Deflater.DEFAULT_COMPRESSION);
++    }
++
++    private static OutputStream deflate(final OutputStream out) {
++        final java.util.zip.Deflater deflater = createDeflater();
++        return new DeflaterOutputStream(out, deflater) {
++            @Override
++            public void close() throws IOException {
++                try {
++                    super.close();
++                } finally {
++                    deflater.end(); // it is only done for the own one of the stream
++                }
++            }
++        };
++    }
++    // Deflate level end
++
+     private static RegionFileVersion register(final RegionFileVersion version) {
+         VERSIONS.put(version.id, version);
+         if (version.optionName != null) {
