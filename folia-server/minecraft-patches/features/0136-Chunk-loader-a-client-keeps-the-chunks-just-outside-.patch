@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 04:25:29 -0500
+Subject: [PATCH] Chunk loader: a client keeps the chunks just outside its view
+
+Walking back and forth over a chunk border unloads the chunks on one side and
+sends them again a moment later. A client keeps every chunk within max(2, view
+distance) + 3 of its center, as a square, until it is told to forget it. The view
+is up to 1 further than the view distance, so one more row in each direction can
+stay. The server now forgets a chunk when it leaves the square of the view distance
++ 2, or after 600 ticks outside the view. When it comes back earlier, nothing is
+sent.
+
+For the server such a chunk is not sent: no entities, no locator bar, and
+Player#isChunkSent, PlayerChunkUnloadEvent and PlayerChunkLoadEvent are as before.
+No ticket is added, the player has one for these chunks anyway, so nothing loads or
+ticks because of it. The client is told all changes of blocks, light, block
+entities and biomes, because the player stays in the list of those who have the
+chunk (ChunkMap#getPlayers, World#getPlayersSeeingChunk, World#refreshChunk). For
+kept chunks changes are also sent if a neighbour is not loaded.
+
+A change of the view distance lays the chunks of a client out anew, and another
+dimension or a respawn replaces the loader: then all kept chunks are forgotten. A
+teleport forgets those that are too far from the new place, before the new center
+is sent.
+
+A chunk that comes back is as current as one that never left the view. What the
+server never tells about chunks in the view (the age of a cactus, blocks changed
+without an update, blocks that a plugin only showed to the player) was made good by
+the new packet and is not now.
+
+-Dopt.keptChunks.off=true forgets at once, opt.keptChunks.ticks is the time.
+.check=true follows the blocks of kept chunks through all packets and compares
+when they come back.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/chunk/ChunkSystemChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/chunk/ChunkSystemChunkHolder.java
+index 7d049d750df88762566f13a9c4fc7574a2df4825..3f8d7cc7a0276d7c462642785b2a08401b141c26 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/chunk/ChunkSystemChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/chunk/ChunkSystemChunkHolder.java
+@@ -19,6 +19,9 @@ public interface ChunkSystemChunkHolder {
+ 
+     public boolean moonrise$hasChunkBeenSent(final ServerPlayer to);
+ 
++    // kept chunks - the player is among those that this chunk was sent to, but has it outside the view
++    public void moonrise$setKept(final ServerPlayer player, final boolean kept);
++
+     public List<ServerPlayer> moonrise$getPlayers(final boolean onlyOnWatchDistanceEdge);
+ 
+     public LevelChunk moonrise$getFullChunk();
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 368fe94d60ab2496fc3621d00bb7b2cdd5f990ec..fd9dc8bc58465624f956918c27b163f0f4129f24 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -448,9 +448,159 @@ public final class RegionizedPlayerChunkLoader {
+         }
+         // crowd viewers end
+ 
++        // kept chunks start
++        /*
++         * Chunks that left the view and that the client still has. For the server they are not sent: no entities, no locator bar, no tickets, and the events
++         * and the API say so. The client is told their changes like those of a chunk in the view, so that nothing has to be sent when they come back.
++         * The client keeps a chunk while it is within max(2, view distance) + 3 of the center, as a square, whatever it draws (ClientChunkCache). It lays the
++         * chunks out anew when the view distance changes, and has none in another dimension or after a respawn, for which this loader is replaced.
++         */
++        private static final boolean KEEP_CHUNKS = !Boolean.getBoolean("opt.keptChunks.off");
++        private static final boolean KEEP_CHUNKS_CHECK = Boolean.getBoolean("opt.keptChunks.check");
++        // From the center, in addition to the view distance. Chunks in the view are up to 1 further than it, this is one more in each direction. The player has
++        // a ticket for these chunks (see loadTicketCleanup), so they are loaded without the client having them
++        private static final int KEEP_DISTANCE = 2;
++        private static final int KEEP_TICKS = Integer.getInteger("opt.keptChunks.ticks", 600);
++        private final it.unimi.dsi.fastutil.longs.Long2LongLinkedOpenHashMap keptChunks = new it.unimi.dsi.fastutil.longs.Long2LongLinkedOpenHashMap(); // to the tick of this loader, oldest first
++        private long keptTick;
++
++        private ChunkSystemChunkHolder getSentHolder(final int chunkX, final int chunkZ) {
++            return (ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
++                .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder;
++        }
++
++        private void keepChunk(final int chunkX, final int chunkZ) {
++            this.keptChunks.put(CoordinateUtils.getChunkKey(chunkX, chunkZ), this.keptTick);
++            this.getSentHolder(chunkX, chunkZ).moonrise$setKept(this.player, true);
++            if (KEEP_CHUNKS_CHECK) {
++                this.checkedChunks.put(CoordinateUtils.getChunkKey(chunkX, chunkZ), new CheckedChunk(((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ)));
++            }
++        }
++
++        /** The client still has this chunk, it only comes back to the view. */
++        private boolean takeKeptChunk(final int chunkX, final int chunkZ) {
++            final long key = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++            if (!this.keptChunks.containsKey(key)) {
++                return false;
++            }
++            this.keptChunks.remove(key);
++            this.getSentHolder(chunkX, chunkZ).moonrise$setKept(this.player, false);
++            if (KEEP_CHUNKS_CHECK) {
++                this.checkedChunks.remove(key).compare(this.player, ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ));
++            }
++            return true;
++        }
++
++        /** Has to come before the packets with the new center and the new view distance, and before the tickets are removed. */
++        private void forgetKeptChunk(final long key) {
++            final int chunkX = CoordinateUtils.getChunkX(key);
++            final int chunkZ = CoordinateUtils.getChunkZ(key);
++            final ChunkSystemChunkHolder holder = this.getSentHolder(chunkX, chunkZ);
++            holder.moonrise$setKept(this.player, false);
++            holder.moonrise$removeReceivedChunk(this.player);
++            this.checkedChunks.remove(key);
++            this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
++        }
++
++        private void forgetKeptChunks(final int centerX, final int centerZ, final int distance) {
++            if (this.keptChunks.isEmpty()) {
++                return;
++            }
++            for (final it.unimi.dsi.fastutil.longs.LongIterator iterator = this.keptChunks.keySet().iterator(); iterator.hasNext();) {
++                final long key = iterator.nextLong();
++                if (Math.max(Math.abs(CoordinateUtils.getChunkX(key) - centerX), Math.abs(CoordinateUtils.getChunkZ(key) - centerZ)) > distance) {
++                    iterator.remove();
++                    this.forgetKeptChunk(key);
++                }
++            }
++        }
++
++        private void forgetOldKeptChunks() {
++            ++this.keptTick;
++            while (!this.keptChunks.isEmpty() && this.keptTick - this.keptChunks.get(this.keptChunks.firstLongKey()) > KEEP_TICKS) {
++                final long key = this.keptChunks.firstLongKey();
++                this.keptChunks.removeFirstLong();
++                this.forgetKeptChunk(key);
++            }
++        }
++
++        // only for the check: the blocks that the client has of the kept chunks, by the packets it was sent
++        private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<CheckedChunk> checkedChunks = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
++
++        private static final class CheckedChunk {
++            private final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState>[] sections;
++            private final int minSection;
++
++            @SuppressWarnings("unchecked")
++            private CheckedChunk(final LevelChunk chunk) {
++                this.minSection = chunk.getMinSectionY();
++                this.sections = new net.minecraft.world.level.chunk.PalettedContainer[chunk.getSections().length];
++                for (int i = 0; i < this.sections.length; ++i) {
++                    this.sections[i] = chunk.getSections()[i].getStates().copy();
++                }
++            }
++
++            private void set(final net.minecraft.core.BlockPos pos, final net.minecraft.world.level.block.state.BlockState state) {
++                this.sections[(pos.getY() >> 4) - this.minSection].set(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15, state);
++            }
++
++            private void compare(final ServerPlayer player, final LevelChunk chunk) {
++                io.papermc.paper.optcheck.OptCheck.count("keptChunks");
++                final net.minecraft.server.level.ChunkHolder holder = ((ChunkSystemServerLevel)chunk.getLevel()).moonrise$getChunkTaskScheduler().chunkHolderManager
++                    .getChunkHolder(chunk.locX, chunk.locZ).vanillaChunkHolder;
++                for (int i = 0; i < this.sections.length; ++i) {
++                    for (int n = 0; n < 4096; ++n) {
++                        final int x = n & 15, y = n >> 8, z = n >> 4 & 15;
++                        final net.minecraft.world.level.block.state.BlockState has = this.sections[i].get(x, y, z), wants = chunk.getSections()[i].getBlockState(x, y, z);
++                        if (has != wants && !holder.isChangePending(i, x, y, z)) {
++                            io.papermc.paper.optcheck.OptCheck.fail("keptChunks", player + " has " + has + " instead of " + wants + " in chunk " + chunk.getPos() + " at " + x + " " + ((i + this.minSection << 4) + y) + " " + z);
++                        }
++                    }
++                }
++            }
++        }
++
++        public static void checkSentAgain(final ServerPlayer player, final LevelChunk chunk) {
++            final PlayerChunkLoaderData loader = ((ChunkSystemServerPlayer)player).moonrise$getChunkLoader();
++            if (KEEP_CHUNKS_CHECK && loader != null) {
++                loader.checkedChunks.replace(CoordinateUtils.getChunkKey(chunk.locX, chunk.locZ), new CheckedChunk(chunk));
++            }
++        }
++
++        public static void checkSent(final ServerPlayer player, final Packet<?> packet) {
++            final PlayerChunkLoaderData loader = ((ChunkSystemServerPlayer)player).moonrise$getChunkLoader();
++            if (!KEEP_CHUNKS_CHECK || loader == null || loader.checkedChunks.isEmpty()) {
++                return;
++            }
++            if (packet instanceof net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket update) {
++                final CheckedChunk checked = loader.checkedChunks.get(CoordinateUtils.getChunkKey(update.getPos()));
++                if (checked != null) {
++                    io.papermc.paper.optcheck.OptCheck.count("keptChunks change");
++                    checked.set(update.getPos(), update.getBlockState());
++                }
++            } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket update) {
++                update.runUpdates((pos, state) -> {
++                    final CheckedChunk checked = loader.checkedChunks.get(CoordinateUtils.getChunkKey(pos));
++                    if (checked != null) {
++                        io.papermc.paper.optcheck.OptCheck.count("keptChunks change");
++                        checked.set(pos, state);
++                    }
++                });
++            }
++        }
++        // kept chunks end
++
+         private void sendChunk(final int chunkX, final int chunkZ) {
+             if (this.sentChunks.add(CoordinateUtils.getChunkKey(chunkX, chunkZ))) {
+                 this.onSentChunksChange(chunkX, chunkZ); // crowd viewers
++                // kept chunks start
++                if (this.takeKeptChunk(chunkX, chunkZ)) {
++                    final LevelChunk chunk = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
++                    PlatformHooks.get().onChunkWatch(this.world, chunk, this.player);
++                    PlayerChunkSender.onChunkSent(this.player.connection, this.world, chunk);
++                    return;
++                }
++                // kept chunks end
+                 ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                         .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$addReceivedChunk(this.player);
+ 
+@@ -475,9 +625,15 @@ public final class RegionizedPlayerChunkLoader {
+             PlatformHooks.get().onChunkUnWatch(this.world, new ChunkPos(chunkX, chunkZ), this.player);
+             // Note: Check PlayerChunkSender#dropChunk for other logic
+             // Note: drop isAlive() check so that chunks properly unload client-side when the player dies
++            // kept chunks start
++            if (KEEP_CHUNKS) {
++                this.keepChunk(chunkX, chunkZ); // the caller forgets those that are too far away
++            } else {
++            // kept chunks end
+             ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                 .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$removeReceivedChunk(this.player);
+             this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
++            } // kept chunks
+             // Paper start - PlayerChunkUnloadEvent
+             if (io.papermc.paper.event.packet.PlayerChunkUnloadEvent.getHandlerList().getRegisteredListeners().length > 0) {
+                 new io.papermc.paper.event.packet.PlayerChunkUnloadEvent(player.getBukkitEntity().getWorld().getChunkAt(new ChunkPos(chunkX, chunkZ).longKey()), player.getBukkitEntity()).callEvent();
+@@ -683,6 +839,7 @@ public final class RegionizedPlayerChunkLoader {
+             if (this.removed) {
+                 throw new IllegalStateException("Ticking removed player chunk loader");
+             }
++            this.forgetOldKeptChunks(); // kept chunks
+             // update rate limits
+             final double loadRate = this.getMaxChunkLoadRate();
+             final double genRate = this.getMaxChunkGenRate();
+@@ -988,6 +1145,11 @@ public final class RegionizedPlayerChunkLoader {
+                 throw new IllegalStateException();
+             }
+ 
++            // kept chunks start - with another view distance the client lays out its chunks anew
++            final boolean keep = sendViewDistance == this.lastSendDistance && loadViewDistance == this.lastLoadDistance;
++            this.forgetKeptChunks(currentChunkX, currentChunkZ, keep ? sendViewDistance + KEEP_DISTANCE : -1);
++            // kept chunks end
++
+             // update VDs for client
+             // this should be after the distance map updates, as they will send unload packets
+             if (this.lastSentChunkRadius != sendViewDistance) {
+@@ -1098,6 +1260,7 @@ public final class RegionizedPlayerChunkLoader {
+             this.removed = true;
+             // sends the chunk unload packets
+             this.broadcastMap.remove();
++            this.forgetKeptChunks(0, 0, -1); // kept chunks
+             // cleans up loading/generating tickets
+             this.loadTicketCleanup.remove();
+             // cleans up ticking tickets
+diff --git a/io/papermc/paper/FeatureHooks.java b/io/papermc/paper/FeatureHooks.java
+index f943a67365d04b72002e88386d7a8d2291b4d48e..fa0b7c1b190a84da667de45ed88facb4f6910f03 100644
+--- a/io/papermc/paper/FeatureHooks.java
++++ b/io/papermc/paper/FeatureHooks.java
+@@ -60,6 +60,7 @@ public final class FeatureHooks {
+             player.connection.send(refreshPackets.computeIfAbsent(shouldModify, s -> { // Use connection to prevent creating firing event
+                 return new ClientboundLevelChunkWithLightPacket(chunk, chunk.getLevel().getLightEngine(), null, null, (Boolean) s);
+             }));
++            ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData.checkSentAgain(player, chunk); // kept chunks
+             // Paper end - Anti-Xray
+         }
+     }
+diff --git a/net/minecraft/server/level/ChunkHolder.java b/net/minecraft/server/level/ChunkHolder.java
+index 80f217544e92aa5384d427b495283f81eeea870b..6b7294c86facbdb75b18d5bac7673cbc3e2273ea 100644
+--- a/net/minecraft/server/level/ChunkHolder.java
++++ b/net/minecraft/server/level/ChunkHolder.java
+@@ -104,6 +104,26 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+         // Small holders end
+     }
+ 
++    // kept chunks start
++    private int keptBy; // players who have this chunk outside their view, all in playersSentChunkTo
++
++    @Override
++    public final void moonrise$setKept(final ServerPlayer player, final boolean kept) {
++        this.keptBy += kept ? 1 : -1;
++        if (this.keptBy < 0 || !this.playersSentChunkTo.contains(player)) {
++            throw new IllegalStateException("Chunk " + this.pos + " kept by " + this.keptBy + " after " + player);
++        }
++    }
++
++    /** Only for the check. */
++    public final boolean isChangePending(final int section, final int x, final int y, final int z) {
++        return this.changedBlocksPerSection != null && this.changedBlocksPerSection[section] != null
++            && this.changedBlocksPerSection[section].contains(SectionPos.sectionRelativePos(new BlockPos(x, y, z)));
++    }
++
++    private static final boolean KEPT_CHECK = Boolean.getBoolean("opt.keptChunks.check");
++    // kept chunks end
++
+     @Override
+     public final boolean moonrise$hasChunkBeenSent() {
+         return this.playersSentChunkTo.size() != 0;
+@@ -219,7 +239,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+     public @Nullable LevelChunk getChunkToSend() {
+         // Paper start - rewrite chunk system
+         final LevelChunk ret = this.moonrise$getFullChunk();
+-        if (ret != null && this.isRadiusLoaded(1)) {
++        if (ret != null && (this.keptBy != 0 || this.isRadiusLoaded(1))) { // kept chunks - these have no ticket for all neighbours, and no change may be lost
+             return ret;
+         }
+         return null;
+@@ -378,6 +398,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+     }
+ 
+     private void broadcast(final List<ServerPlayer> players, final Packet<?> packet) {
++        if (KEPT_CHECK) players.forEach(player -> ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData.checkSent(player, packet)); // kept chunks
+         players.forEach(player -> player.connection.send(packet));
+     }
+ 
+diff --git a/net/minecraft/server/network/PlayerChunkSender.java b/net/minecraft/server/network/PlayerChunkSender.java
+index 76dc60dd93260292f9cd4b1d9759cf20e8023f78..f08459e3a5fb18d62d7d47f9efea5c673b200e75 100644
+--- a/net/minecraft/server/network/PlayerChunkSender.java
++++ b/net/minecraft/server/network/PlayerChunkSender.java
+@@ -83,6 +83,13 @@ public class PlayerChunkSender {
+         final boolean shouldModify = level.chunkPacketBlockController.shouldModify(connection.player, chunk);
+         connection.send(net.minecraft.server.level.SharedChunkPackets.get(connection, level, chunk, shouldModify));
+         // Paper end - Anti-Xray
++        // kept chunks start
++        onChunkSent(connection, level, chunk);
++    }
++
++    /** What the server does when a chunk comes into the view of a player, whether it had to be sent or not. */
++    public static void onChunkSent(final ServerGamePacketListenerImpl connection, final ServerLevel level, final LevelChunk chunk) {
++        // kept chunks end
+         // Paper start - PlayerChunkLoadEvent
+         if (io.papermc.paper.event.packet.PlayerChunkLoadEvent.getHandlerList().getRegisteredListeners().length > 0) {
+             new io.papermc.paper.event.packet.PlayerChunkLoadEvent(new org.bukkit.craftbukkit.CraftChunk(chunk), connection.getPlayer().getBukkitEntity()).callEvent();
