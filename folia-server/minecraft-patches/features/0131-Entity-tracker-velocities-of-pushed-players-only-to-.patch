@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:58:29 -0500
+Subject: [PATCH] Entity tracker: velocities of pushed players only to who
+ shows them
+
+Every push told all viewers the velocity of the pushed player. A client never
+moves another player by it: the horizontal speed up to 0.1 swings the cape, and
+the rest is only the direction of sprint particles and the first tick of gliding
+or in water. With the regular update after a push the velocity is now sent only
+if that swing would differ by more than 0.02 of the 0.1, or the velocity by more
+than 0.5 blocks per tick. This holds for each viewer, by what it was sent last.
+
+The client of a player who touches the pushed one pushes it too, on its own and
+without an end. Those clients are still told the velocity after every push, in
+the same tick.
+
+Not concerned: the player's own velocity, which never went this way (knockback,
+explosions, wind charges, riptide and plugins send it at once, with
+PlayerVelocityEvent where there was one), everything that is not
+Entity#push(Entity), a player who glides or is in water or lava, mobs and items.
+After any velocity that is sent to everybody this starts anew from that one, and
+who starts to see a player is told the velocity of that moment.
+
+SAME LOOK: the cape swings up to 0.7 degrees more or less.
+
+-Dopt.pushVelocity.off=true tells everybody, as does opt.pushedPlayers.off.
+.check=true keeps what each viewer was sent last and compares after every push.
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index fa82b3b8bff6b4d9e6dcd216e366e15563e66cea..9fb7f9b4110f69f787f5acc576d987181f859817 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -100,6 +100,7 @@ public class ServerEntity {
+         this.interpolationTracker = entity.getInterpolation().interpolationTracker();
+         this.positionCodec.setBase(entity.trackingPosition());
+         this.lastSentMovement = entity.getDeltaMovement();
++        this.viewersMovement = this.lastSentMovement; // push velocity
+         this.lastSentYRot = Mth.packDegrees(entity.getYRot());
+         this.lastSentXRot = Mth.packDegrees(entity.getXRot());
+         this.lastSentYHeadRot = Mth.packDegrees(entity.getYHeadRot());
+@@ -243,6 +244,7 @@ public class ServerEntity {
+         }
+         if (player.needsSync || !player.getAttributes().getAttributesToSync().isEmpty() || player.isInWater() || player.isInLava() || player.isFallFlying()) {
+             player.pushedByEntity = false;
++            player.pushedByPlayers.clear(); // push velocity
+             player.needsSync = true;
+             return false;
+         }
+@@ -260,6 +262,109 @@ public class ServerEntity {
+     }
+     // pushed players end
+ 
++    // push velocity start
++    static final boolean PUSH_VELOCITY = !Boolean.getBoolean("opt.pushVelocity.off") && !Boolean.getBoolean("opt.pushedPlayers.off");
++    private static final boolean PUSH_VELOCITY_CHECK = PUSH_VELOCITY && Boolean.getBoolean("opt.pushVelocity.check");
++    // What a client does with the velocity of another player: the swing of the cape takes the horizontal speed up to 0.1 (AbstractClientPlayer#updateBob)
++    private static final double SHOWN_SPEED = 0.1;
++    private static final double SHOWN_SPEED_TOLERANCE = 0.02;
++    // All of it matters for the direction of sprint particles and for the first tick of gliding or in water
++    private static final double VELOCITY_TOLERANCE = 0.5;
++    private Vec3 viewersMovement = Vec3.ZERO; // what every viewer has who is not in otherMovements
++    private java.util.@Nullable Map<net.minecraft.server.network.ServerPlayerConnection, Vec3> otherMovements;
++
++    private static boolean isShownAlike(final Vec3 known, final Vec3 movement) {
++        return Math.abs(Math.min(SHOWN_SPEED, known.horizontalDistance()) - Math.min(SHOWN_SPEED, movement.horizontalDistance())) <= SHOWN_SPEED_TOLERANCE
++            && known.distanceToSqr(movement) <= VELOCITY_TOLERANCE * VELOCITY_TOLERANCE;
++    }
++
++    private void sendMovementTo(final net.minecraft.server.network.ServerPlayerConnection connection, final Vec3 movement) {
++        connection.send(new ClientboundSetEntityMotionPacket(this.entity.getId(), movement));
++        if (this.otherMovements == null) {
++            this.otherMovements = new java.util.LinkedHashMap<>();
++        }
++        this.otherMovements.put(connection, movement);
++        if (PUSH_VELOCITY_CHECK) this.checkedMovements.put(connection, movement);
++    }
++
++    /**
++     * The client of a player who touches this one pushes it too, on its own and without an end, so that client is told the velocity after every push, as
++     * before. For all other clients the velocity stays what it is.
++     */
++    private void sendMovementToPushing() {
++        final java.util.Set<ServerPlayer> pushing = ((ServerPlayer) this.entity).pushedByPlayers;
++        if (!pushing.isEmpty()) {
++            for (final ServerPlayer player : pushing) {
++                if (!this.entity.isPassenger() && this.trackedPlayers.contains(player.connection)) { // nobody is told the velocity of a passenger
++                    this.sendMovementTo(player.connection, this.entity.getDeltaMovement());
++                }
++            }
++            pushing.clear();
++        }
++    }
++
++    /** With the regular update after a push: only who would show another speed is told the velocity. */
++    private void sendPushMovement() {
++        final Vec3 movement = this.entity.getDeltaMovement();
++        if (!isShownAlike(this.viewersMovement, movement)) {
++            this.lastSentMovement = movement;
++            this.synchronizer.sendToTrackingPlayers(new ClientboundSetEntityMotionPacket(this.entity.getId(), movement));
++            this.setViewersMovement(movement);
++        } else {
++            this.sendOtherMovements(movement);
++        }
++        if (PUSH_VELOCITY_CHECK) this.checkMovements(movement);
++    }
++
++    private void sendOtherMovements(final Vec3 movement) {
++        if (this.otherMovements != null) {
++            for (final Map.Entry<net.minecraft.server.network.ServerPlayerConnection, Vec3> other : this.otherMovements.entrySet()) {
++                if (!isShownAlike(other.getValue(), movement)) {
++                    other.getKey().send(new ClientboundSetEntityMotionPacket(this.entity.getId(), movement));
++                    other.setValue(movement);
++                    if (PUSH_VELOCITY_CHECK) this.checkedMovements.put(other.getKey(), movement);
++                }
++            }
++        }
++    }
++
++    private void setViewersMovement(final Vec3 movement) {
++        this.viewersMovement = movement;
++        this.otherMovements = null;
++        if (PUSH_VELOCITY_CHECK) this.trackedPlayers.forEach(connection -> this.checkedMovements.put(connection, movement));
++    }
++
++    /** The packet that adds the player carries the velocity of now, see getLastSentMovement: what the others were sent last can be old. */
++    private void movementViewerAdded(final ServerPlayer player) {
++        if (PUSH_VELOCITY && this.entity instanceof ServerPlayer) {
++            if (this.otherMovements == null) {
++                this.otherMovements = new java.util.LinkedHashMap<>();
++            }
++            this.otherMovements.put(player.connection, this.entity.getDeltaMovement());
++            if (PUSH_VELOCITY_CHECK) this.checkedMovements.put(player.connection, this.entity.getDeltaMovement());
++        }
++    }
++
++    private void movementViewerRemoved(final ServerPlayer player) {
++        if (this.otherMovements != null) {
++            this.otherMovements.remove(player.connection);
++        }
++        if (PUSH_VELOCITY_CHECK) this.checkedMovements.remove(player.connection);
++    }
++
++    private final Map<Object, Vec3> checkedMovements = PUSH_VELOCITY_CHECK ? new java.util.WeakHashMap<>() : Map.of(); // only for the check: what each viewer was sent last
++
++    private void checkMovements(final Vec3 movement) {
++        for (final net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
++            final Vec3 known = this.checkedMovements.get(connection);
++            io.papermc.paper.optcheck.OptCheck.count(known == null ? "pushVelocity viewer without the entity" : "pushVelocity"); // a plugin cancelled PlayerTrackEntityEvent
++            if (known != null && !isShownAlike(known, movement)) {
++                io.papermc.paper.optcheck.OptCheck.fail("pushVelocity", connection.getPlayer() + " has " + known + " instead of " + movement + " of " + this.entity);
++            }
++        }
++    }
++    // push velocity end
++
+     public void sendChanges() {
+         this.syncTick++; // parked sync
+         // Paper start - optimise collisions
+@@ -311,6 +416,7 @@ public class ServerEntity {
+         if (PUSHED_PLAYERS_CHECK) {
+             if (pushed) this.checkPush(update); else this.pushWaits = 0;
+         }
++        if (PUSH_VELOCITY && pushed) this.sendMovementToPushing(); // push velocity
+         if (update) {
+             if (pushed) ((ServerPlayer) this.entity).pushedByEntity = false;
+         // pushed players end
+@@ -351,6 +457,10 @@ public class ServerEntity {
+                     packet = this.createMovePacket(position, yRotn, xRotn, shouldSendPosition, shouldSendRotation);
+                 }
+ 
++                // push velocity start
++                final boolean pushOnly = PUSH_VELOCITY && pushed && !this.entity.needsSync && !this.trackDelta;
++                if (pushOnly) this.sendPushMovement(); else
++                // push velocity end
+                 if (pushed || this.entity.needsSync || this.trackDelta || this.entity instanceof LivingEntity livingEntity && livingEntity.isFallFlying()) {
+                     Vec3 movement = this.entity.getDeltaMovement();
+                     double diff = movement.distanceToSqr(this.lastSentMovement);
+@@ -370,8 +480,10 @@ public class ServerEntity {
+                                 );
+                         } else {
+                             this.synchronizer.sendToTrackingPlayers(new ClientboundSetEntityMotionPacket(this.entity.getId(), this.lastSentMovement));
++                            if (PUSH_VELOCITY && this.entity instanceof ServerPlayer) this.setViewersMovement(this.lastSentMovement); // push velocity
+                         }
+                     }
++                    if (PUSH_VELOCITY) this.sendOtherMovements(movement); // push velocity
+                 }
+ 
+                 if (packet != null) {
+@@ -432,6 +544,7 @@ public class ServerEntity {
+             this.lastSync = null; // parked sync
+             if (PARKED_SYNC_CHECK) this.checkSync(null, false); // parked sync
+             this.synchronizer.sendToTrackingPlayersAndSelf(new ClientboundSetEntityMotionPacket(this.entity));
++            if (PUSH_VELOCITY && this.entity instanceof ServerPlayer) this.setViewersMovement(this.entity.getDeltaMovement()); // push velocity
+         }
+     }
+ 
+@@ -513,6 +626,7 @@ public class ServerEntity {
+ 
+     public void removePairing(final ServerPlayer player) {
+         if (this.entity instanceof AbstractMinecart) this.syncViewerRemoved(player); // parked sync
++        this.movementViewerRemoved(player); // push velocity
+         if (this.checkedAttributes != null) this.checkedAttributes.remove(player.connection); // same attributes
+         // Paper start - Rework map holder tracking
+         if (this.mapFrameViewers.remove(player)) {
+@@ -595,6 +709,7 @@ public class ServerEntity {
+ 
+         Packet<ClientGamePacketListener> packet = this.entity.getAddEntityPacket(this);
+         broadcast.accept(packet);
++        this.movementViewerAdded(player); // push velocity
+         this.syncViewerAdded(player); // parked sync - here, because a client can also be sent an entity anew that it already sees
+         if (this.trackedDataValues != null) {
+             broadcast.accept(new ClientboundSetEntityDataPacket(this.entity.getId(), this.trackedDataValues));
+@@ -651,6 +766,7 @@ public class ServerEntity {
+     }
+ 
+     public Vec3 getLastSentMovement() {
++        if (PUSH_VELOCITY && this.entity instanceof ServerPlayer) return this.entity.getDeltaMovement(); // push velocity
+         return this.lastSentMovement;
+     }
+ 
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index ea214d1609156797c362342a27c099eefbb1298c..36870aba0f8eec68fe58296ac80dd60199647ec2 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -218,6 +218,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     private static final boolean PUSHED_PLAYERS = !Boolean.getBoolean("opt.pushedPlayers.off");
+     /** Set when another entity pushed this player and nothing else asked the tracker for an update. The tracker clears it. Like needsSync it belongs to the region that owns the player. */
+     public boolean pushedByEntity;
++    /** The players among those who pushed this one since the tracker looked last. Only filled while ServerEntity leaves out velocities. */
++    public final java.util.Set<ServerPlayer> pushedByPlayers = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(2);
+ 
+     /**
+      * Entity#push(Entity) for a player. The push only changes a velocity on the server, the player moves when the player's own client says so. So there is no
+@@ -229,6 +231,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         if (PUSHED_PLAYERS && !needsSync && this.needsSync) {
+             this.needsSync = false;
+             this.pushedByEntity = true;
++            if (ServerEntity.PUSH_VELOCITY && by instanceof ServerPlayer player) {
++                this.pushedByPlayers.add(player);
++            }
+         }
+     }
+     // pushed players end
