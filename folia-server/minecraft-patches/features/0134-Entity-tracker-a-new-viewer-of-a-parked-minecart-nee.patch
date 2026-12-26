@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:59:12 -0500
+Subject: [PATCH] Entity tracker: a new viewer of a parked minecart needs less
+ time
+
+A player who starts to see a parked minecart was sent its position for 24 ticks,
+as long as everybody after a movement. That time is for clients that still run a
+piston. A new viewer only goes to the position, which takes 3 ticks. If the
+minecart was moved less than 24 ticks ago, the time of that movement counts for
+the new viewer as well. Now 6 ticks, which are 3 packets instead of 9.
+
+EXACT, as the patch that parks minecarts. opt.parkedSync.check covers it: whoever
+is left out has the same position, sent long enough after the last move.
+
+-Dopt.cartSettle.off=true waits 24 ticks.
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index e0c3b36a52c200e0e3a4deace4508641325c8a37..1062bf28ae2893640f0d38bf0452361837316c72 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -210,6 +210,9 @@ public class ServerEntity {
+     // Ticks that a viewer is still sent the same position. Enough for its client to be done with whatever moved the minecart: it takes 3 ticks to go to a
+     // position, and its pistons run 2 or 3
+     private static final int SYNC_SETTLE_TICKS = 24;
++    // The same for somebody who starts to see a minecart that has been parked for that long: the client only has to go to the position. It is sent now and in
++    // the next 2 updates. If something moves the minecart meanwhile, everybody starts over
++    private static final int NEW_VIEWER_SETTLE_TICKS = Boolean.getBoolean("opt.cartSettle.off") ? SYNC_SETTLE_TICKS : 6;
+     // It is still repeated this often. For what the server cannot know: a client that stood still for longer than the settle time runs a piston only after it
+     // took all of these positions, or runs a piston or shulker box for a tick longer than the server did
+     private static final int SYNC_REFRESH_TICKS = 100;
+@@ -273,7 +276,7 @@ public class ServerEntity {
+             if (this.settlingViewers == null) {
+                 this.settlingViewers = new java.util.LinkedHashMap<>();
+             }
+-            this.settlingViewers.put(player.connection, this.syncTick + SYNC_SETTLE_TICKS);
++            this.settlingViewers.put(player.connection, Math.max(this.syncSettledAt, this.syncTick + NEW_VIEWER_SETTLE_TICKS));
+         }
+         if (PARKED_SYNC_CHECK && this.entity instanceof AbstractMinecart) {
+             this.checkedSyncs.put(player.connection, new CheckedSync(null, this.syncTick));
