@@ -497,6 +497,9 @@ public final class RegionLoad extends JavaPlugin implements Listener {
                 w.write("region_threads " + FoliaSide.threads() + "\ngrid_exponent " + FoliaSide.grid() + "\n");
             }
             w.write("players " + PLAYERS + "\nconnected " + connected + "\nseed " + SEED + "\nwarm " + WARM + "\nseconds " + secs + "\ncpus " + Runtime.getRuntime().availableProcessors() + "\n");
+            final Map<Object, Integer> perLoop = new java.util.IdentityHashMap<>();
+            this.bots.stream().filter(b -> b.channel != null).forEach(b -> perLoop.merge(b.channel.eventLoop(), 1, Integer::sum));
+            w.write("players_per_network_thread " + perLoop.values() + "\n");
             w.write("script_errors " + this.errors.get() + "\nprocess_cpu_seconds " + process / 1e9 + "\ngc_ms " + gc + "\n");
             w.write("bytes_per_player_second " + bytes / secs / PLAYERS + "\npackets_per_player_second " + packets / secs / PLAYERS + "\n");
             w.write(this.network());
@@ -698,6 +701,13 @@ public final class RegionLoad extends JavaPlugin implements Listener {
         }
         if (TCP) {
             listening.close(); // one player per port
+            // the listener and the player each took the next event loop, so with 4 loops only every second one got players;
+            // a real server has one listener: go round until the next player gets the loop after this one
+            if (loops.eventLoopGroup() instanceof io.netty.util.concurrent.MultithreadEventExecutorGroup group) {
+                for (int i = 1; i < group.executorCount(); ++i) {
+                    group.next();
+                }
+            }
         }
         b.channel.eventLoop().submit(() -> {}).get(); // Connection sets its channel after passing the active event on
         b.channel.eventLoop().submit(() -> b.connection.setupCompression(this.server.getCompressionThreshold(), true)).get();
