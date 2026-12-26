@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mtbl23 <182822903+mtbl23@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:29:58 -0500
+Subject: [PATCH] Advancements: look up the biome of a player once per trigger
+
+Every biome that was not visited yet is a condition of its own, and each
+looked up the biome of the same place. The same for structures, where no
+structure reaches the chunk.
+
+-Dopt.locationMemo.off=true, -Dopt.locationMemo.check=true
+
+diff --git a/net/minecraft/advancements/predicates/LocationMemo.java b/net/minecraft/advancements/predicates/LocationMemo.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..be7c70c7a4cc733693650e147f9a090f777e0e6e
+--- /dev/null
++++ b/net/minecraft/advancements/predicates/LocationMemo.java
+@@ -0,0 +1,81 @@
++package net.minecraft.advancements.predicates;
++
++import io.papermc.paper.optcheck.OptCheck;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.Holder;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.level.biome.Biome;
++import net.minecraft.world.level.chunk.status.ChunkStatus;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * The biome at one place, and whether any structure reaches its chunk. Every biome a player has not visited yet is a condition of its own, and all
++ * of them ask for the same place. Remembered only while the conditions of one trigger are tested: they change nothing, and what the trigger awards
++ * comes after them.
++ */
++public final class LocationMemo {
++
++    private static final boolean ENABLED = !Boolean.getBoolean("opt.locationMemo.off");
++    private static final boolean CHECK = Boolean.getBoolean("opt.locationMemo.check");
++
++    private boolean active;
++    private @Nullable ServerLevel level;
++    private @Nullable BlockPos pos;
++    private @Nullable Holder<Biome> biome;
++    private @Nullable Boolean structures;
++
++    public void begin() {
++        this.active = ENABLED;
++    }
++
++    public void end() {
++        this.active = false;
++        this.level = null;
++        this.pos = null;
++        this.biome = null;
++        this.structures = null;
++    }
++
++    private void moveTo(final ServerLevel level, final BlockPos pos) {
++        if (this.level != level || !pos.equals(this.pos)) {
++            this.level = level;
++            this.pos = pos.immutable();
++            this.biome = null;
++            this.structures = null;
++        }
++    }
++
++    Holder<Biome> biome(final ServerLevel level, final BlockPos pos) {
++        if (!this.active) {
++            return level.getBiome(pos);
++        }
++        this.moveTo(level, pos);
++        if (this.biome == null) {
++            this.biome = level.getBiome(pos);
++        } else if (CHECK) {
++            OptCheck.count("locationMemo.biome");
++            if (level.getBiome(pos) != this.biome) {
++                OptCheck.fail("locationMemo", "biome " + this.biome + " at " + pos + " is " + level.getBiome(pos));
++            }
++        }
++        return this.biome;
++    }
++
++    /** False only if no structure at all has a reference in the chunk, which is where a search for any of them starts. */
++    boolean mayHaveStructure(final ServerLevel level, final BlockPos pos) {
++        if (!this.active) {
++            return true;
++        }
++        this.moveTo(level, pos);
++        if (this.structures == null) {
++            this.structures = !level.getChunk(pos.getX() >> 4, pos.getZ() >> 4, ChunkStatus.STRUCTURE_REFERENCES).getAllReferences().isEmpty();
++        }
++        if (CHECK && !this.structures) {
++            OptCheck.count("locationMemo.noStructure");
++            if (level.structureManager().getStructureWithPieceAt(pos, structure -> true).isValid()) {
++                OptCheck.fail("locationMemo", "structure at " + pos);
++            }
++        }
++        return this.structures;
++    }
++}
+diff --git a/net/minecraft/advancements/predicates/LocationPredicate.java b/net/minecraft/advancements/predicates/LocationPredicate.java
+index 7e619958c539f28c79bc1466dcd634273b6e8742..b447ad4470b15cc154c037fcf4b7a8d17113a596 100644
+--- a/net/minecraft/advancements/predicates/LocationPredicate.java
++++ b/net/minecraft/advancements/predicates/LocationPredicate.java
+@@ -42,6 +42,12 @@ public record LocationPredicate(
+     );
+ 
+     public boolean matches(final ServerLevel level, final double x, final double y, final double z) {
++        // Location memo start
++        return this.matches(level, x, y, z, null);
++    }
++
++    public boolean matches(final ServerLevel level, final double x, final double y, final double z, final @org.jspecify.annotations.Nullable LocationMemo memo) {
++        // Location memo end
+         if (this.position.isPresent() && !this.position.get().matches(x, y, z)) {
+             return false;
+         }
+@@ -52,8 +58,8 @@ public record LocationPredicate(
+ 
+         BlockPos pos = BlockPos.containing(x, y, z);
+         boolean loaded = level.isLoaded(pos);
+-        return (!this.biomes.isPresent() || loaded && this.biomes.get().contains(level.getBiome(pos)))
+-            && (!this.structures.isPresent() || loaded && level.structureManager().getStructureWithPieceAt(pos, this.structures.get()).isValid())
++        return (!this.biomes.isPresent() || loaded && this.biomes.get().contains(memo == null ? level.getBiome(pos) : memo.biome(level, pos)))
++            && (!this.structures.isPresent() || loaded && (memo == null || memo.mayHaveStructure(level, pos)) && level.structureManager().getStructureWithPieceAt(pos, this.structures.get()).isValid())
+             && (!this.smokey.isPresent() || loaded && this.smokey.get() == CampfireBlock.isSmokeyPos(level, pos))
+             && (!this.light.isPresent() || this.light.get().matches(level, pos))
+             && (!this.block.isPresent() || this.block.get().matches(level, pos))
+diff --git a/net/minecraft/advancements/predicates/entity/EntityLocationPredicate.java b/net/minecraft/advancements/predicates/entity/EntityLocationPredicate.java
+index 1718153a240f2b898dac3ec42abaa4e038ebca57..e5d681a9f87d067450e8b0022ca202f74e342ce9 100644
+--- a/net/minecraft/advancements/predicates/entity/EntityLocationPredicate.java
++++ b/net/minecraft/advancements/predicates/entity/EntityLocationPredicate.java
+@@ -12,6 +12,6 @@ public record EntityLocationPredicate(LocationPredicate predicate) implements En
+ 
+     @Override
+     public boolean matches(final Entity entity, final ServerLevel level, final @Nullable Vec3 position) {
+-        return this.predicate.matches(level, entity.getX(), entity.getY(), entity.getZ());
++        return this.predicate.matches(level, entity.getX(), entity.getY(), entity.getZ(), entity instanceof final net.minecraft.server.level.ServerPlayer player ? player.locationMemo : null); // Location memo
+     }
+ }
+diff --git a/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java b/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
+index b938e10fe5b5f3aae1d18ee769827535ed543a9c..0fbf0c979c60aea42508318f54d01d5ebe2fc745 100644
+--- a/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
++++ b/net/minecraft/advancements/triggers/SimpleCriterionTrigger.java
+@@ -24,6 +24,8 @@ public abstract class SimpleCriterionTrigger<T extends SimpleCriterionTrigger.Si
+             LootContext playerContext = null; // EntityPredicate.createContext(player, player); // Paper - Perf: lazily create LootContext for criterions
+             List<PlayerAdvancements.TriggerInstanceKey> matchedConditions = null;
+ 
++            player.locationMemo.begin(); // Location memo
++            try { // Location memo
+             for (Entry<PlayerAdvancements.TriggerInstanceKey, T> entry : listenersForType.entrySet()) {
+                 T value = entry.getValue();
+                 if (matcher.test(value)) {
+@@ -38,6 +40,8 @@ public abstract class SimpleCriterionTrigger<T extends SimpleCriterionTrigger.Si
+                 }
+             }
+ 
++            } finally { player.locationMemo.end(); } // Location memo
++
+             if (matchedConditions != null) {
+                 for (PlayerAdvancements.TriggerInstanceKey criterion : matchedConditions) {
+                     advancements.award(criterion.advancement(), criterion.criterion());
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 170c3e8962404544b94605b762a25c8f87d3638f..044d8cd83a3a05713334f570e9d62080489036b3 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -2612,6 +2612,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         return dx == 0.0 && dy == 0.0 && dz == 0.0;
+     }
+ 
++    /** Location memo: what the conditions of one advancement trigger found out about the place of this player. */
++    public final net.minecraft.advancements.predicates.LocationMemo locationMemo = new net.minecraft.advancements.predicates.LocationMemo();
++
+     @Override
+     public void awardStat(final Stat<?> stat, final int count) {
+         this.stats.increment(this, stat, count);
